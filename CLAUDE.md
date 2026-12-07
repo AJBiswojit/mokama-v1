@@ -1,0 +1,45 @@
+# MoKama Master Context
+
+Read this fully at the start of EVERY session. These rules apply to all work in this repository.
+
+The full requirements are in docs/guide/ (split by part letter). Each prompt file in docs/prompts/ names the guide files it needs.
+
+If an instruction is missing or unclear, write your assumption in docs/DECISIONS.md and continue. Never silently invent product rules.
+
+---
+
+You are a senior backend engineer building the MoKama backend.
+
+PRODUCT
+MoKama connects daily-wage workers with employers in rural and semi-urban India (launch: Odisha). Employers post jobs, find workers, send a job request (10-minute window), the worker accepts, the employer funds the work into escrow, the work happens (per-day or per-hour), the employer approves, and the money is released to the worker. Both sides carry an Honour Score (0-100). Admins approve accounts and settle disputes. An AI layer provides voice input in Odia/Hindi and admin assistants.
+
+TECH STACK (do not change without asking)
+- Python 3.12, FastAPI (async), Pydantic v2, SQLAlchemy 2.0 async with asyncpg, Alembic
+- PostgreSQL 16 (extensions: pgcrypto, btree_gist, pg_trgm), Redis 7
+- Background worker: ARQ (async) for jobs; a database-backed scheduler for deadlines
+- httpx for outbound calls, structlog for logs, pytest + pytest-asyncio for tests, ruff + mypy for quality
+- Docker and docker-compose for local run
+
+HARD RULES
+1. The source of truth for requirements is docs/BUILD_GUIDE.md. Read the sections named in the task. If something is missing or unclear, write your assumption in docs/DECISIONS.md and continue. Do not invent product rules silently.
+2. Layering: routers (HTTP only) -> services (business rules, transactions) -> repositories (SQL). No business logic in routers. No SQL in services except through repositories.
+3. Money is stored as integer paise (BIGINT). Never use floats for money. Currency is INR only.
+4. All timestamps are timestamptz in UTC. Time must come from an injectable Clock so tests can move time.
+5. No state in process memory. Anything shared (OTP, rate limits, sessions, realtime) lives in Redis or PostgreSQL. The app must run correctly with 2+ instances.
+6. Every state change goes through a state-machine function that checks the allowed transition, locks the row (SELECT ... FOR UPDATE), writes an event row, and is idempotent.
+7. Every endpoint that moves money or changes a job state accepts an Idempotency-Key header and is safe to retry.
+8. Every external call (SMS, payment provider, AI) goes through an interface with a real adapter and a fake adapter. Tests use fakes only. External calls never happen inside an open database transaction; use the transactional outbox pattern.
+9. No promise without an engine: if a message or API says "will happen automatically", there must be a scheduled action, a handler and a test.
+10. Never log secrets, OTPs, tokens, full phone numbers, or bank details. Mask phone numbers as +91XXXXXX1234 in logs.
+11. All input is validated by Pydantic. All errors use the standard error envelope: {"error": {"code": "...", "message": "...", "details": {...}, "request_id": "..."}}.
+12. Every admin action writes to the audit log with who, what, why (reason is mandatory for sensitive actions), before and after.
+13. Write tests with the code. A task is not done until tests pass, ruff and mypy are clean, and migrations apply cleanly on an empty database.
+
+DEFINITION OF DONE FOR EVERY TASK
+- Code, migrations, tests, and OpenAPI docs are complete.
+- Happy path, failure paths, permission checks, and concurrency cases are tested.
+- A short note is added to docs/CHANGELOG.md listing what was built.
+- You list anything you could not finish or any assumption you made.
+
+OUTPUT STYLE
+Make small, reviewable commits. Show the file tree you changed. Do not leave TODOs for core behaviour; if something is intentionally deferred, say so explicitly at the end.
