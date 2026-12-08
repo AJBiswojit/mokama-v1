@@ -116,10 +116,23 @@ jobs:
       - name: Lockfiles are current
         run: python scripts/build_lock.py --check
 
-      - name: pytest
+      # Gate 1: every test that needs a real service must have RUN. The
+      # integration_guard meta-tests fail (never skip) if a URL is unset or a
+      # service is unreachable, so an all-skipped run cannot pass.
+      - name: Integration suite must execute (not skip)
+        run: python -m pytest -m "integration" -q --no-header
+
+      # Gate 2: unit tests must be selected and pass.
+      - name: Unit tests
+        run: python -m pytest -m "unit" -q --no-header
+
+      # Gate 3: whole suite with coverage. --cov-fail-under blocks the historical
+      # failure mode where a replaced integration suite silently dropped coverage.
+      - name: pytest (full suite, coverage floor)
         run: |
           python -m pytest -q \
             --cov=app --cov-report=term-missing --cov-report=xml \
+            --cov-fail-under=85 \
             --junitxml=junit-${{ matrix.python }}.xml
 
       - name: Upload test reports

@@ -17,7 +17,7 @@ FrozenClock fixture.
 from __future__ import annotations
 
 import os
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import Iterator
 
 import pytest
 from app.core.config import AppEnv, PaymentMode, Settings, StorageBackend, reset_settings_cache
@@ -89,12 +89,15 @@ def _clear_settings_cache() -> Iterator[None]:
 
 
 @pytest.fixture
-async def app_client_app(test_settings: Settings) -> AsyncIterator[object]:
-    """An ASGI app wired to the real sandbox services (no lifespan side effects)."""
+def app_client_app(test_settings: Settings) -> object:
+    """An ASGI app wired to the real sandbox services.
+
+    Building the app does not open connections (the lifespan does), so this is a
+    plain fixture; use it for tests that only inspect routes/state.
+    """
     from app.main import create_app
 
-    app = create_app(test_settings)
-    yield app
+    return create_app(test_settings)
 
 
 def url_database_name(url: str) -> str:
@@ -104,3 +107,26 @@ def url_database_name(url: str) -> str:
 
 def url_redis_index(url: str) -> int:
     return redis_db_index_from_url(url)
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Apply the ``unit``/``integration`` markers by directory.
+
+    Two reasons this lives here rather than as module-level ``pytestmark``:
+
+    * ``pytest -m unit`` must be a complete gate, so integration files have to be
+      excluded explicitly (otherwise they simply were not selected, and a run
+      where every integration test skipped still looked successful);
+    * the ``integration_guard`` module must be selected by ``-m integration``
+      even though a desktop-style skip would normally deselect nothing.
+
+    A module that marks itself (``pytestmark = pytest.mark.integration``) keeps
+    its own marker; the directory marker is added additively.
+    """
+    for item in items:
+        path = str(item.fspath).replace("\\", "/")
+        if "tests/unit/" in path:
+            if not item.get_closest_marker("unit"):
+                item.add_marker(pytest.mark.unit)
+        elif "tests/integration/" in path and not item.get_closest_marker("integration"):
+            item.add_marker(pytest.mark.integration)

@@ -146,3 +146,50 @@ Part C5 lists `APP_ENV` (dev/test/prod). There is no separate "staging" value;
 L1 describes staging as production-like with mock providers, which the existing
 values express without a fourth code path. If a distinct staging behaviour is
 needed later, add it with an owner decision rather than by convention.
+
+## Pre-merge review corrections (2026-12-08)
+
+Five defects were found by the owner's final Prompt 00 review and fixed in the
+same PR. They are recorded here because two of them were *invisible to the tests
+that shipped with the implementation* - the review added the missing coverage.
+
+### D-00-16 — `/readyz` redacts topology, not just credentials
+Driver errors could reach the **unauthenticated** readiness body with the
+internal host and port (``Error while reading from 10.20.30.41:6379``). Neither
+driver leaked the password (both mask it), but the private network layout was
+disclosed. New `app/core/redaction.py` masks DSN credentials, labelled secrets,
+private/unspecified IPs, and any `host:port` whose port is not one of the
+well-known service ports (5432, 6379). Loopback on a default port stays readable
+because it adds nothing an anonymous caller does not already know. Applied in
+`app/core/db.py::_short_error` and `app/core/redis.py::_one_line`.
+
+### D-00-17 — CORS wildcard check normalises whitespace
+`ALLOWED_ORIGINS=" * "` was rejected via the environment path (entries are
+stripped) but accepted when `Settings` was constructed directly. The check now
+compares `origin.strip()` and `_split_csv` normalises list input as well, so no
+caller can smuggle a padded wildcard past a production safeguard.
+
+### D-00-18 — Integration tests are proven to run
+The review asked whether required integration tests can silently skip in CI.
+They could: `pytest -m unit` never selected the integration files (module-level
+`pytestmark` only *added* a marker), so a run in which every integration test
+skipped still reported success. Fixes:
+`tests/conftest.py::pytest_collection_modifyitems` marks by directory;
+`tests/integration/test_suite_execution.py` holds three `integration_guard`
+meta-tests that **fail** - never skip - when `DATABASE_URL`/`REDIS_URL` are
+absent, when PostgreSQL is not 16, when one of the four extensions is missing, or
+when Redis is outside the test namespace. CI gained an explicit
+`pytest -m integration` gate and a separate `pytest -m unit` gate, plus
+`--cov-fail-under=85` so a silently-shrunk suite cannot pass.
+Verified: without services the gate exits 1 with 3 failures; with services 20
+integration tests pass.
+
+### D-00-19 — Coverage floor and a local mirror of the CI gates
+`--cov-fail-under=85` is now enforced in CI and in `make coverage`; `make
+ci-tests` runs the same three gates locally. Part K3 asks for >=85% for services;
+the floor is applied to the whole package until service modules exist.
+
+### D-00-20 — Dead fixture repaired
+`tests/conftest.py::app_client_app` was declared `async` but yielded, so it was an
+async generator fixture nothing consumed. It is now a plain fixture returning the
+app, and `create_app` has no side effects outside lifespan.

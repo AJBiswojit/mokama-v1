@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.core.config import Settings
+from app.core.redaction import redact_diagnostic
 
 #: Extensions the schema depends on (Part C2 / Part M2, created in Prompt 02).
 REQUIRED_EXTENSIONS: tuple[str, ...] = ("pgcrypto", "btree_gist", "pg_trgm", "citext")
@@ -122,6 +123,11 @@ async def check_database(engine: AsyncEngine, settings: Settings) -> DependencyC
 
 
 def _short_error(exc: BaseException) -> str:
-    """One-line, credential-free description suitable for an HTTP body."""
-    message = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
-    return message[:300]
+    """One-line, credential-free, topology-free description suitable for a public body.
+
+    ``/readyz`` is unauthenticated, so the message is redacted (see
+    :mod:`app.core.redaction`) rather than returned raw. The full exception is
+    still visible in the server log, where operators have an authenticated view.
+    """
+    message = str(exc) if str(exc).strip() else type(exc).__name__
+    return redact_diagnostic(message)

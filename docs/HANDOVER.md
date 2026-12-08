@@ -1,8 +1,8 @@
 # Session handover
 
-Status: **Prompt 00 (project bootstrap) IMPLEMENTED, SANDBOX_VERIFIED and CI_VERIFIED.**
-CI run `48018653166` (pull_request) is green on all four jobs: py3.11, py3.12,
-dependency audit, workflow syntax. Prompt 01 has NOT started.
+Status: **Prompt 00 IMPLEMENTED, SANDBOX_VERIFIED and CI_VERIFIED**, plus the
+pre-merge review corrections (5 defects fixed, tests added). Prompt 01 has NOT
+started and PR #2 has NOT been merged.
 
 ## Last task
 Prompt 00 — project bootstrap, per owner-approved plan and the corrections in the
@@ -37,8 +37,16 @@ or simply `make sandbox-up` then `make test-sandbox`.
 ## Commands run and results (raw, this session)
 
 ```text
-$ .venv/bin/python -m pytest -q
-84 passed in 2.13s
+$ .venv/bin/python -m pytest -q --cov=app --cov-fail-under=85
+TOTAL 600 62 102 11 89%
+Required test coverage of 85% reached. Total coverage: 88.75%
+116 passed in 3.56s
+
+$ .venv/bin/python -m pytest -m integration -q     # gate: must RUN, not skip
+20 passed, 96 deselected in 2.37s
+
+$ .venv/bin/python -m pytest -m unit -q
+96 passed, 20 deselected in 0.82s
 
 $ gh pr checks   # run 48018653166, event=pull_request
 dependency audit          pass   18s
@@ -169,3 +177,39 @@ masking, i18n, pagination) and the complete Part C5 variable matrix.
 
 ## Next task
 Await owner review of this PR. Do not start Prompt 01 in this session.
+
+## Pre-merge review (2026-12-08)
+
+A focused source review of PR #2 was performed at head `ab1479c`. Method: read
+the code, then attack it - bypass probes for production configuration (casing,
+whitespace, default values, env-var vs constructor paths), connection-pool and
+leak instrumentation, credential/topology leak probes against `/readyz` and the
+500 handler, isolation-guard probes with remote and production-shaped URLs,
+lockfile rebuild-and-diff, ARQ/redis-py metadata verification, artefact and
+secret scans, and `git diff --check`.
+
+Five defects were found; all are fixed in this PR with tests (see
+`docs/DECISIONS.md` D-00-16..D-00-20 and `docs/PROGRESS.md`):
+
+1. `/readyz` leaked internal host:port via driver errors (High).
+2. `ALLOWED_ORIGINS=[" * "]` bypassed the wildcard safeguard (Medium).
+3. `-m unit` never selected integration files, so an all-skipped run passed (High).
+4. No coverage floor (Medium).
+5. Unused async-generator fixture (Low).
+
+Totals after the fixes: **116 tests (96 unit, 20 integration)**, coverage
+88.75%, ruff/ruff-format/mypy clean, docs/Docker/CI validators pass.
+
+### Evidence that could NOT be obtained in this environment (BLOCKED)
+
+* **CI log bodies and uploaded artefacts.** `gh run view --log`,
+  `gh api .../logs` and `gh run download` all fail with `EOF`: the storage hosts
+  (`results-receiver.actions.githubusercontent.com`,
+  `productionresultssa*.blob.core.windows.net`) are outside the sandbox network
+  allowlist. Job *conclusions*, *step lists* and *annotations* via the GitHub API
+  do work, which is how CI status was established. The JUnit XML that would prove
+  the CI-side test counts is therefore not readable from here; the counts reported
+  above are from the equivalent local run, and the new `-m integration` gate makes
+  a skipped integration suite a failing check rather than an assumption.
+* **Docker build / compose up**, MinIO contract, load/chaos/restore drills, and
+  any production or staging deployment: no Docker in Arena, external by design.

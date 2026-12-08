@@ -17,6 +17,7 @@ import redis.asyncio as redis_asyncio
 
 from app.core.config import Settings
 from app.core.db import DependencyCheck, DependencyStatus
+from app.core.redaction import redact_diagnostic
 
 #: Lowest server version the code supports (sandbox has Redis 6.2.14).
 MIN_SUPPORTED_REDIS: tuple[int, int, int] = (6, 2, 0)
@@ -97,5 +98,6 @@ async def check_redis(client: redis_asyncio.Redis, settings: Settings) -> Depend
 
 
 def _one_line(exc: BaseException) -> str:
-    text = str(exc).strip()
-    return (text.splitlines()[0] if text else type(exc).__name__)[:300]
+    """One-line, credential-free, topology-free description for a public body."""
+    text = str(exc) if str(exc).strip() else type(exc).__name__
+    return redact_diagnostic(text)

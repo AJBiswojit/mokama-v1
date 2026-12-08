@@ -200,3 +200,44 @@ def test_log_level_is_validated() -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, log_level="VERBOSE")  # type: ignore[call-arg]
     assert Settings(_env_file=None, log_level="debug").log_level == "DEBUG"  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    "origins",
+    [[" * "], ["*"], ["  *  "], ["https://app.example", " * "], ["*", "https://app.example"]],
+)
+def test_production_rejects_padded_or_embedded_cors_wildcard(origins: list[str]) -> None:
+    """Whitespace must not smuggle a wildcard past the check.
+
+    Found in the pre-merge review: ``[" * "]`` passed the previous exact-match
+    test while still meaning "allow every origin" to a caller that trims.
+    """
+    with pytest.raises(ConfigurationError) as excinfo:
+        prod_settings(allowed_origins=origins)
+    assert "wildcard" in str(excinfo.value)
+
+
+def test_allowed_origins_are_normalised_before_storage() -> None:
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        app_env=AppEnv.DEV,
+        allowed_origins=["  https://a.example  ", " https://b.example"],
+    )
+    assert settings.allowed_origins == ["https://a.example", "https://b.example"]
+
+
+def test_environment_variable_path_also_blocks_padded_wildcard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The env path is the one that matters in production; prove it too."""
+    monkeypatch.setenv("APP_ENV", "prod")
+    monkeypatch.setenv("APP_SECRET", GOOD_SECRET)
+    monkeypatch.setenv("JWT_SECRETS", "B" * MIN_SECRET_LENGTH)
+    monkeypatch.setenv("OTP_HMAC_SECRET", "C" * MIN_SECRET_LENGTH)
+    monkeypatch.setenv("PAYMENT_MODE", "RECORD_ONLY")
+    monkeypatch.setenv("STORAGE_BACKEND", "s3")
+    for origins in (" * ", "  *  , https://a.example", "*,https://a.example"):
+        monkeypatch.setenv("ALLOWED_ORIGINS", origins)
+        with pytest.raises(ConfigurationError) as excinfo:
+            Settings(_env_file=None)  # type: ignore[call-arg]
+        assert "wildcard" in str(excinfo.value), origins

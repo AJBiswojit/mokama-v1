@@ -80,3 +80,36 @@ schema and migrations, auth, `app/core` platform modules owned by Prompt 01
 scheduler/worker functionality, real provider adapters. Docker build and
 `docker compose up` were not executed (no Docker in Arena). Production/staging
 deployment is unverified.
+
+## Prompt 00 — pre-merge review corrections (2026-12-08)
+
+Owner review of PR #2 found five defects; all are fixed in the same PR, with
+tests that would have caught them.
+
+- **Readiness redaction (High).** `/readyz` is unauthenticated but returned the
+  internal host and port from driver errors
+  (``Error while reading from 10.20.30.41:6379``). Added
+  `app/core/redaction.py` (DSN credentials, labelled secrets, private IPs,
+  non-standard ports) and wired it into the database and Redis probes. Loopback
+  on the standard ports stays readable.
+- **CORS wildcard bypass (Medium).** `ALLOWED_ORIGINS=[" * "]` passed the
+  production check when `Settings` was built directly, because only the
+  environment path stripped whitespace. The check now compares `strip()`ed
+  values and list input is normalised.
+- **Silent integration skips (High).** `pytest -m unit` never selected the
+  integration files, so a run where every integration test skipped still
+  succeeded. The marker is now applied by directory, and
+  `tests/integration/test_suite_execution.py` adds three meta-tests that fail -
+  never skip - without real PostgreSQL 16 (plus the four extensions) and Redis
+  in the test namespace. CI has explicit `-m integration` and `-m unit` gates.
+- **No coverage floor (Medium).** `--cov-fail-under=85` is now enforced in CI and
+  in `make coverage`; `make ci-tests` mirrors the three CI gates locally.
+- **Dead fixture (Low).** `app_client_app` was an unused async generator; it is
+  now a plain fixture returning the app.
+
+Also fixed while verifying: the redaction helper's DSN pattern did not cover the
+Redis-style `redis://:password@host` form (caught by its own tests), and
+loopback-on-a-dynamic-port was initially left unmasked.
+
+Test totals: 84 -> 116 (96 unit, 20 integration). Coverage 88.75%, floor 85%.
+No business logic, schema, endpoint or deployment change was introduced.

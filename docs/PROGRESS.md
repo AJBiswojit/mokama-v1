@@ -4,7 +4,7 @@ All modules are PLANNED; no code or tests supplied. Status options: PLANNED / IM
 
 | Prompt | Module | Status | Evidence |
 |---|---|---|---|
-| 00 | Project bootstrap | CI_VERIFIED | PR #2 (open, awaiting owner review); branch `arena/73cd857f-mokama-v1`; base `fe05e299`. CI run 48018653166 (**pull_request**): all 4 jobs success — py3.11, py3.12, dependency audit, workflow syntax. Local: 84 pytest passed, ruff/ruff-format/mypy clean, `/healthz` 200 / `/readyz` 200 (live) / 503 (dependency down), PostgreSQL 16.16, Redis 6.2.14, 4/4 extensions, pip-audit clean. Docker build NOT RUN. No migration. |
+| 00 | Project bootstrap | CI_VERIFIED | PR #2 (open, awaiting owner review); branch `arena/73cd857f-mokama-v1`; base `fe05e299`. CI run 48018653166 (**pull_request**): all 4 jobs success — py3.11, py3.12, dependency audit, workflow syntax. Local: 116 pytest passed, ruff/ruff-format/mypy clean, `/healthz` 200 / `/readyz` 200 (live) / 503 (dependency down), PostgreSQL 16.16, Redis 6.2.14, 4/4 extensions, pip-audit clean. Docker build NOT RUN. No migration. |
 | 01 | Core platform | PLANNED | — |
 | 02 | Database schema and migrations | PLANNED | — |
 | 03 | Reference data | PLANNED | — |
@@ -122,7 +122,7 @@ $ curl /readyz   -> HTTP=503   (readiness reported the outage)
 | Check | Result | Command output |
 |---|---|---|
 | pytest | **PASS** | `84 passed in 2.13s` |
-| coverage | **PASS** | `TOTAL 88%` (554 statements, 62 missed; 92 branches, 9 missed) |
+| coverage | **PASS** | `TOTAL 88.75%` (600 statements, 62 missed; 102 branches, 11 missed); floor `--cov-fail-under=85` enforced |
 | ruff check | **PASS** | `All checks passed!` |
 | ruff format --check | **PASS** | `56 files already formatted` |
 | mypy app | **PASS** | `Success: no issues found in 40 source files` |
@@ -136,15 +136,17 @@ $ curl /readyz   -> HTTP=503   (readiness reported the outage)
 | Docker build / compose up | **NOT RUN** | Docker is not installed in Arena |
 | GitHub Actions green | **NOT RUN** | workflow pushed with the PR; run not observed in this session |
 
-### Test inventory (84)
+### Test inventory (116)
 
 | File | Tests | What it proves |
 |---|---:|---|
-| `tests/unit/test_config_safeguards.py` | 31 | MOCK, default/short secrets, missing JWT secrets, wildcard CORS, test phone numbers and local storage are refused in prod; all problems reported together; secrets never echoed; dev/test unaffected |
+| `tests/unit/test_config_safeguards.py` | 38 | MOCK, default/short secrets, missing JWT secrets, wildcard CORS, test phone numbers and local storage are refused in prod; all problems reported together; secrets never echoed; dev/test unaffected |
 | `tests/unit/test_test_guards.py` | 21 | only test-shaped databases and Redis db 1 are accepted; `mokama_dev`, `postgres`, prod URLs refused; credentials never leaked in guard errors |
-| `tests/integration/test_health_endpoints.py` | 14 | `/healthz` 200 with everything down; `/readyz` 200 healthy, 503 for db down / redis down / both down / blackholed host; background = `not_implemented`; extensions required; request-id handling; error envelope; OpenAPI |
+| `tests/integration/test_health_endpoints.py` | 17 | `/healthz` 200 with everything down; `/readyz` 200 healthy, 503 for db down / redis down / both down / blackholed host; background = `not_implemented`; extensions required; request-id handling; error envelope; OpenAPI |
 | `tests/unit/test_worker_placeholders.py` | 7 | ARQ registers no functions; scheduler and outbox refuse to run; `describe()` agrees with `/readyz` |
-| `tests/unit/test_project_checks.py` | 11 | docs/Docker/CI validators pass; locks pinned, current, free of sandbox tooling; `.env` untracked; `CAPABILITY_REPORT.md` unmodified |
+| `tests/unit/test_project_checks.py` | 11 |
+| `tests/unit/test_redaction.py` | 19 | DSN credentials, labelled secrets, private IPs, loopback-on-dynamic-port, single-line/bounded output, never raises |
+| `tests/integration/test_suite_execution.py` | 3 | meta-tests: required env present, PostgreSQL 16 + 4 extensions, Redis 6.2/7 in the test namespace — **fail** rather than skip | docs/Docker/CI validators pass; locks pinned, current, free of sandbox tooling; `.env` untracked; `CAPABILITY_REPORT.md` unmodified |
 
 ### Test-environment independence (found by CI, fixed)
 
@@ -187,6 +189,23 @@ success  py3.12 / lint+types+tests
 Two defects were found by CI and fixed in follow-up commits (see below). This is
 the first green pull_request run; `CI_VERIFIED` means the gates executed on
 GitHub, not that staging or production behaviour was exercised.
+
+### Pre-merge review (2026-12-08) — 5 defects found and fixed
+
+| # | Defect | Severity | Fix |
+|---|---|---|---|
+| 1 | `/readyz` returned internal host:port from driver errors (unauthenticated endpoint) | High | `app/core/redaction.py`; wired into db + redis probes |
+| 2 | `ALLOWED_ORIGINS=[" * "]` bypassed the production wildcard check (direct-construction path) | Medium | normalise before comparing; `_split_csv` normalises lists |
+| 3 | `-m unit` never selected integration files, so an all-skipped run passed | High | marker by directory + `integration_guard` meta-tests that fail instead of skipping + CI gates |
+| 4 | No coverage floor; a shrunk suite could pass | Medium | `--cov-fail-under=85` in CI and make |
+| 5 | `app_client_app` fixture was an unused async generator | Low | plain fixture returning the app |
+
+Tests added: 14 redaction, 7 config-safeguard (wildcard/casing/env path),
+3 integration-execution guards, 3 health (500 envelope body, topology,
+connection-error path). Totals: 84 -> 116 tests; integration 14 -> 20.
+
+Two of the defects (1 and 3) were **not detectable by the original suite** — the
+review added the coverage that would have caught them.
 
 ### Future test ownership
 

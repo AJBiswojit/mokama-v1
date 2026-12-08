@@ -81,6 +81,17 @@ test-sandbox: sandbox-up ## Start + verify services, then run the full suite aga
 	$(RUN) scripts/check_test_environment.py --require-services; \
 	$(PYTEST) $(PYTEST_ARGS)
 
+.PHONY: ci-tests
+ci-tests: ## The three test gates CI runs (integration must execute, then unit, then full+coverage)
+	@set -eu -o pipefail; \
+	$(RUN) scripts/check_test_environment.py --require-services; \
+	echo "--- gate 1: integration suite must execute ---"; \
+	$(PYTEST) -m integration -q --no-header; \
+	echo "--- gate 2: unit tests ---"; \
+	$(PYTEST) -m unit -q --no-header; \
+	echo "--- gate 3: full suite with coverage floor ---"; \
+	$(PYTEST) -q --cov=app --cov-report=term-missing --cov-fail-under=85
+
 # --------------------------------------------------------------- docker ------
 .PHONY: up
 up: ## Start the Docker stack (developer machine / CI only)
@@ -135,15 +146,15 @@ test: ## Run the whole suite (needs DATABASE_URL / REDIS_URL in the environment)
 
 .PHONY: test-unit
 test-unit: ## Run unit tests only (no services required)
-	$(PYTEST) tests/unit $(PYTEST_ARGS)
+	$(PYTEST) -m unit $(PYTEST_ARGS)
 
 .PHONY: test-int
-test-int: ## Run integration tests (needs real PostgreSQL and Redis)
-	$(PYTEST) tests/integration -m integration $(PYTEST_ARGS)
+test-int: ## Run integration tests; FAILS (does not skip) without real PostgreSQL and Redis
+	$(PYTEST) -m integration $(PYTEST_ARGS)
 
 .PHONY: coverage
-coverage: ## Run the suite with coverage reporting
-	$(PYTEST) --cov=app --cov-report=term-missing --cov-report=xml $(PYTEST_ARGS)
+coverage: ## Run the suite with coverage reporting and the CI floor
+	$(PYTEST) --cov=app --cov-report=term-missing --cov-report=xml --cov-fail-under=85 $(PYTEST_ARGS)
 
 # ---------------------------------------------------------------- quality -----
 .PHONY: lint

@@ -175,6 +175,9 @@ class Settings(BaseSettings):
         """
         if isinstance(value, str):
             return [item.strip() for item in value.split(",") if item.strip()]
+        if isinstance(value, list):
+            # Normalise programmatic input too (tests, factories, future callers).
+            return [str(item).strip() for item in value if str(item).strip()]
         return value
 
     @field_validator("log_level")
@@ -248,7 +251,10 @@ class Settings(BaseSettings):
                 f"(enforce flag: {self.enforce_no_test_numbers_in_prod})"
             )
 
-        if "*" in self.allowed_origins:
+        # Normalise before comparing: the env path strips entries, but values
+        # supplied to Settings directly (tests, seed scripts, future callers)
+        # must not be able to slip a padded "*" past the check.
+        if any(origin.strip() == "*" for origin in self.allowed_origins):
             problems.append("ALLOWED_ORIGINS must not contain the wildcard '*' in production")
 
         if self.storage_backend is StorageBackend.LOCAL:

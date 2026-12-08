@@ -235,3 +235,88 @@ async def test_openapi_document_is_served(test_settings: Settings) -> None:
     paths = response.json()["paths"]
     assert "/healthz" in paths
     assert "/readyz" in paths
+
+
+async def test_unhandled_exception_returns_the_envelope_without_leaking(
+    test_settings: Settings,
+) -> None:
+    """A 500 must not expose a traceback, DSN, credential or file path.
+
+    Previously untested: the handler existed but nothing asserted its body.
+    """
+    import httpx
+
+    app = create_app(test_settings)
+    secret = "TopSecretPw"
+
+    @app.get("/_review_boom")
+    async def boom() -> None:
+        raise RuntimeError(f"internal detail: postgresql://app:{secret}@db.internal:5432/mokama")
+
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.get("/_review_boom", headers={"X-Request-ID": "review-500"})
+
+    assert response.status_code == 500
+    body = response.json()
+    assert set(body) == {"error"}
+    assert body["error"]["code"] == "INTERNAL_ERROR"
+    assert body["error"]["request_id"] == "review-500"
+    text = response.text
+    for leak in (secret, "db.internal", "Traceback", "RuntimeError", "/home/user", "app/core"):
+        assert leak not in text, f"{leak!r} leaked in the 500 body"
+
+
+async def test_readyz_detail_hides_internal_host_and_port(
+    test_settings: Settings,
+) -> None:
+    """Readiness is unauthenticated: it must not describe the private network."""
+    broken = test_settings.model_copy(
+        update={
+            "database_url": "postgresql+asyncpg://app:Hunter2Pass@10.20.30.40:5432/mokama_prod",
+            "redis_url": "redis://:Hunter2Pass@10.20.30.41:6379/0",
+            "db_connect_timeout_seconds": 0.3,
+            "db_readiness_timeout_seconds": 0.5,
+            "redis_socket_timeout_seconds": 0.3,
+            "redis_connect_timeout_seconds": 0.3,
+        }
+    )
+    app = create_app(broken)
+    async with lifespan_client(app) as client:
+        response = await client.get("/readyz")
+
+    assert response.status_code == 503
+    text = response.text
+    for leak in ("10.20.30.40", "10.20.30.41", "Hunter2Pass", "mokama_prod"):
+        assert leak not in text, f"{leak!r} leaked in the readiness body"
+
+
+async def test_readyz_redacts_a_connection_error_naming_a_host(
+    test_settings: Settings,
+) -> None:
+    """Exercise the real path where a driver error names host:port."""
+    import socket
+
+    # A port that accepts and immediately closes yields a connection error whose
+    # message contains the address.
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(5)
+    port = sock.getsockname()[1]
+    sock.close()
+
+    broken = test_settings.model_copy(
+        update={
+            "database_url": f"postgresql+asyncpg://app:Hunter2Pass@192.0.2.10:{port}/mokama_prod",
+            "db_connect_timeout_seconds": 0.3,
+            "db_readiness_timeout_seconds": 0.6,
+        }
+    )
+    app = create_app(broken)
+    async with lifespan_client(app) as client:
+        response = await client.get("/readyz")
+
+    assert response.status_code == 503
+    detail = response.json()["checks"]["database"]["detail"]
+    assert "192.0.2.10" not in detail
+    assert "Hunter2Pass" not in detail

@@ -76,6 +76,8 @@ addopts = "-ra --strict-markers --strict-config"
 markers = [
   "integration: needs the real PostgreSQL and Redis from the environment",
   "unit: pure logic, no external services",
+  # Marks the one test that asserts the integration suite really executed.
+  "integration_guard: meta-test; fails instead of skipping when services are absent",
 ]
 filterwarnings = ["error::DeprecationWarning:app.*", "error::DeprecationWarning:tests.*"]
 
