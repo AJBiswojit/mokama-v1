@@ -1,0 +1,29 @@
+{
+  "manifest_version": 1,
+  "dataset_id": "synthetic-fixture-v1",
+  "synthetic": true,
+  "identifier_system": "LGD",
+  "source": {
+    "name": "SYNTHETIC TEST FIXTURE - not an official source",
+    "url": null,
+    "version": "fixture-1",
+    "retrieved_on": null
+  },
+  "files": {
+    "states": {
+      "path": "states.csv",
+      "sha256": "174e36316fed0c690f14498f75a39a7063fba34823a312891be06fd7a17ecbb7",
+      "records": 1
+    },
+    "districts": {
+      "path": "districts.csv",
+      "sha256": "607040a26a591f7d0f5f93e03ba59214a7a9d5f27a9429980469164282c8e78f",
+      "records": 2
+    },
+    "blocks": {
+      "path": "blocks.csv",
+      "sha256": "a378f046701c6a17da4e1e250fa0f096a33def76881b915cb45a6570a52c5d77",
+      "records": 3
+    }
+  }
+}
