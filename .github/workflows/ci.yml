@@ -146,7 +146,15 @@ jobs:
       # integration_guard meta-tests fail (never skip) if a URL is unset or a
       # service is unreachable, so an all-skipped run cannot pass.
       - name: Integration suite must execute (not skip)
-        run: python -m pytest -m "integration" -q --no-header
+        run: >-
+          python -m pytest -m "integration" -q --no-header
+          --junitxml=integration-${{ matrix.python }}.xml
+
+      # GitHub log archives can be inaccessible outside the runner. Emit only
+      # sanitized test names and failure types; never assertion text or locals.
+      - name: Annotate integration failures (sanitized)
+        if: always()
+        run: python scripts/report_pytest_failures.py integration-${{ matrix.python }}.xml
 
       # Gate 2: unit tests must be selected and pass.
       - name: Unit tests
