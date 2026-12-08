@@ -2,10 +2,12 @@
 
 ## Current task — Prompt 02 schema, migrations and CI investigation (2026-12-08)
 
-Status: **LOCAL GATES PASS; GitHub CI on the latest pushed head pending**. Work is
-on assigned branch `arena/64ab8f70-mokama-v1`, based on
+Status: **CI_VERIFIED on `dd01f184feb64b9eb6d4d0875b2863f768f3f93d`**. Work is on
+assigned branch `arena/64ab8f70-mokama-v1`, based on
 `d66e9e8ecd0d28ff3d2eecc4eba2b4d0824e93b9`. PR #4 stays open: do not merge it or
-begin Prompt 03.
+begin Prompt 03. An earlier push run failed twice at the deferred-ledger test;
+the PR run on the same SHA passed all required jobs. The failure did not reproduce
+in local CI-equivalent PostgreSQL runs; its cause remains unconfirmed.
 
 - Prompt 01 remains unchanged at `0001_idempotency_keys`. Prompt 02 extends its
   chain to the single head `0004_schema_integrity`; the ORM registry has 65
@@ -32,9 +34,17 @@ begin Prompt 03.
   checks, workflow/Docker config checks, current lockfiles and locked runtime
   `pip-audit` pass. Alembic: one head, `0004_schema_integrity`; no model drift.
 - Sanitized CI reporting now annotates failed test function and safe traceback
-  line, without assertion text, URLs or credentials. Latest GitHub CI is pending
-  on the pushed head; verify every required job against the final SHA before
-  reporting CI_VERIFIED.
+  line, without assertion text, URLs or credentials. Run `48082122175` failed
+  both matrix integration gates at `test_unbalanced_posted_ledger_group_fails_at_commit`;
+  dependency audit and workflow syntax passed. The PR run `48082136103` on the
+  exact same SHA `dd01f184feb64b9eb6d4d0875b2863f768f3f93d` then passed all four
+  required jobs (py3.11, py3.12, audit, workflow syntax), including integration,
+  unit, and full-suite/coverage steps in both Python jobs. No code change was
+  made for this non-reproducing failure. Local CI-equivalent dedicated-database
+  migration-module run: 25 passed; `make ci-tests`: 157 integration + 290 unit,
+  447 total, 0 skipped, 94.16% coverage. The exact cause of the isolated failed
+  run remains unknown; retain this as a transient CI anomaly, not as a fixed
+  application defect.
 - Docker build/Compose runtime and native Python 3.12 execution remain NOT RUN in
   Arena. Payment orchestration and nightly ledger verification remain deferred;
   no production migration ran and no payment result is fabricated.
