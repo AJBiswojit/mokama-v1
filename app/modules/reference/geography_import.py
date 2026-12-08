@@ -756,9 +756,16 @@ def _check_final_names(districts: list[District], blocks: list[Block], plan: Pla
 async def _load_existing(
     session: TransactionSession,
 ) -> tuple[list[State], list[District], list[Block]]:
-    states = list((await session.execute(select(State))).scalars())
-    districts = list((await session.execute(select(District))).scalars())
-    blocks = list((await session.execute(select(Block))).scalars())
+    """Read the current rows under row locks (called after the advisory lock).
+
+    ``FOR UPDATE`` stops an operator edit that committed after this read from being
+    overwritten by a plan built on the stale values (a lost update of a reviewed
+    translation). Such an edit does not take the advisory lock, so the row lock is
+    what protects it.
+    """
+    states = list((await session.execute(select(State).with_for_update())).scalars())
+    districts = list((await session.execute(select(District).with_for_update())).scalars())
+    blocks = list((await session.execute(select(Block).with_for_update())).scalars())
     return states, districts, blocks
 
 

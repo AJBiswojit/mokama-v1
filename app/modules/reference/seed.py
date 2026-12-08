@@ -131,7 +131,12 @@ async def _seed_catalogue(
     counts: EntityCounts,
 ) -> None:
     wanted = {record.slug for record in records}
-    existing = {row.slug: row for row in (await session.execute(select(model))).scalars()}
+    # FOR UPDATE: a translation committed by an operator (who does not take the advisory
+    # lock) after this read must not be overwritten by a stale plan. The row lock makes
+    # the read wait for that commit and then see the committed value.
+    existing = {
+        row.slug: row for row in (await session.execute(select(model).with_for_update())).scalars()
+    }
     counts.absent += len(existing.keys() - wanted)
     for record in records:
         row = existing.get(record.slug)
