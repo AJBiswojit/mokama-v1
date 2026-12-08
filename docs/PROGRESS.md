@@ -260,7 +260,7 @@ up via `scripts/sandbox_services.sh`.
 | `docker build` / `compose up` | — | **NOT RUN** (no Docker in Arena) |
 | Production deployment | — | **NOT VERIFIED** |
 
-### Test inventory — 408 passed, 2 skipped (after pre-merge audit)
+### Test inventory — 418 passed, 2 skipped (after pre-merge audit)
 
 | Suite | Tests | Covers |
 |---|---|---|
@@ -300,7 +300,7 @@ Prompt 13 create the operation tables.
 ### Order independence
 
 The full suite was run three times in different file orders (default; migrations
-last; migrations first) → **408 passed, 2 skipped** every time. This caught a
+last; migrations first) → **418 passed, 2 skipped** every time. This caught a
 real leak: a test-only scratch table was created but never dropped, which broke
 the migration tests whenever they ran afterwards. It is now fixture-scoped.
 
@@ -390,11 +390,11 @@ SQLAlchemy `commit` events (state-only assertions cannot see a double commit).
 
 | Gate | Result |
 |---|---|
-| ruff check + format | **PASS** (80 files) |
+| ruff check + format | **PASS** (82 files) |
 | mypy, declared scope | **PASS** (81 files) |
-| `pytest -m integration` | **PASS** — 124 passed, 2 skipped |
-| `pytest -m unit` | **PASS** — 269 passed |
-| full suite + coverage floor | **PASS** — 408 passed, 2 skipped, **91.04%** |
+| `pytest -m integration` | **PASS** — 139 passed, 2 skipped |
+| `pytest -m unit` | **PASS** — 279 passed |
+| full suite + coverage floor | **PASS** — 418 passed, 2 skipped, **91.24%** |
 | migration upgrade/downgrade/check | **PASS** |
 | pip-audit | **PASS** (no known vulnerabilities) |
 | docs / CI-shape / Docker-shape | **PASS** |

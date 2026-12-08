@@ -438,3 +438,17 @@ Redis. Two tests that relied on the flush for a clean slate now generate unique
 names instead; one of them (`test_enforce_raises_rated_limited_with_headers`) had
 a fixed 60-second policy name and would otherwise start a rerun with the budget
 already spent.
+
+### D-01-18 — Validation-error inputs are redacted before they reach a log
+
+Pydantic records the **raw submitted value** in every error record
+(``{"type", "loc", "msg", "input"}``), and ``str(ValidationError)`` embeds it as
+``input_value=...``. The HTTP body was already safe - ``_jsonable_errors`` emits
+only ``loc``/``type``/``msg`` - but a logger receiving ``exc`` or ``exc.errors()``
+would have written a password or OTP to disk in clear text.
+
+``redact_value`` now replaces ``input``/``ctx`` **only inside a validation-error
+record** (a dict carrying ``loc``, ``msg`` and ``type``). Scoping the rule to that
+shape matters: keying on the name alone would redact ordinary payloads that happen
+to use an ``input`` field. `loc`, `type` and `msg` are preserved, so support can
+still see which field failed and why.

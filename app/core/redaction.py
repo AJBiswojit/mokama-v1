@@ -196,6 +196,24 @@ def _normalise_key(key: str) -> str:
 _PII_NORMALISED: frozenset[str] = frozenset(_normalise_key(k) for k in PII_KEYS)
 
 
+#: Keys that carry the offending value inside a validation-error record.
+_VALIDATION_INPUT_KEYS: frozenset[str] = frozenset({"input", "inputvalue", "ctx"})
+
+
+def _is_validation_context(value: object) -> bool:
+    """True when ``value`` looks like a Pydantic error/list-of-errors structure.
+
+    Pydantic error dicts always carry ``loc``, ``msg`` and ``type``. Keys such as
+    ``input`` are only stripped inside such a structure, so an ordinary payload
+    that happens to use those field names is left alone.
+    """
+    if isinstance(value, dict):
+        return "loc" in value and "msg" in value and "type" in value
+    if isinstance(value, (list, tuple)):
+        return any(_is_validation_context(item) for item in value)
+    return False
+
+
 def _is_sensitive_key(key: str) -> bool:
     normalised = _normalise_key(key)
     if normalised in SENSITIVE_KEYS:
@@ -285,13 +303,21 @@ def redact_value(value: object, *, _depth: int = 0) -> object:
         result: dict[str, object] = {}
         for raw_key, raw_value in value.items():
             key = str(raw_key)
-            if _normalise_key(key) in _PII_NORMALISED:
+            normalised_key = _normalise_key(key)
+            if normalised_key in _PII_NORMALISED:
                 # Personal data is masked, not erased: support still needs to
                 # confirm which number a user means (Part J).
                 result[key] = (
                     mask_phone_in_text(raw_value) if isinstance(raw_value, str) else REDACTED
                 )
             elif _is_sensitive_key(key):
+                result[key] = REDACTED
+            elif normalised_key in _VALIDATION_INPUT_KEYS and _is_validation_context(value):
+                # Pydantic puts the *raw submitted value* under "input" (and some
+                # nested values under "ctx") in every validation error. For a
+                # request body that value can be a password or an OTP, so it must
+                # never reach a log. The key only means this inside a validation
+                # error record - elsewhere "input" is ordinary data.
                 result[key] = REDACTED
             else:
                 result[key] = redact_value(raw_value, _depth=_depth + 1)

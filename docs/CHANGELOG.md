@@ -221,3 +221,6 @@ statements)**. mypy: 81 files, declared scope.
   correctly rejected.
 - The rate-limit integration modules no longer call `FLUSHDB` on the shared Redis
   database; per-test unique namespaces replace the wipe.
+
+- Validation errors: the submitted value (`input`) is redacted when an exception or
+  `exc.errors()` is logged; the HTTP envelope already omitted it.

@@ -10,6 +10,7 @@ runs inside the real logging pipeline (not merely as a function nobody calls).
 from __future__ import annotations
 
 import io
+import json
 from collections.abc import Mapping
 
 import pytest
@@ -267,3 +268,60 @@ def test_request_id_survives_masking() -> None:
     finally:
         structlog.contextvars.unbind_contextvars("request_id")
     assert "req-abc" in buffer.getvalue()
+
+
+# --- Pydantic validation inputs (final audit item 6) -----------------------
+
+
+def test_pydantic_validation_input_values_never_reach_a_log() -> None:
+    """The offending value in a validation error is user input, not diagnostics.
+
+    Pydantic records the raw submitted value under ``input``. For a request body
+    that can be a password or an OTP, so logging ``exc.errors()`` would leak it.
+    """
+    from app.core.redaction import redact_event_dict
+    from pydantic import BaseModel, ValidationError
+
+    class Payload(BaseModel):
+        otp: str
+        limit: int
+
+    # Constructed through ``model_validate`` so the bad type is a runtime input,
+    # not a static error - mypy must stay authoritative over this file.
+    with pytest.raises(ValidationError) as excinfo:
+        Payload.model_validate({"otp": "483920", "limit": "not-a-number"})
+    event: dict[str, object] = {"event": "validation_failed", "errors": excinfo.value.errors()}
+    redact_event_dict(event)
+    rendered = json.dumps(event, default=str)
+
+    assert "not-a-number" not in rendered
+    assert "483920" not in rendered
+    # Non-sensitive diagnostics survive: support must be able to see *which* field.
+    assert "limit" in rendered
+    assert "int_parsing" in rendered
+
+
+def test_pydantic_exception_str_is_scrubbed_in_a_log() -> None:
+    """``str(ValidationError)`` also embeds ``input_value=...``."""
+    import json as _json
+
+    from app.core.redaction import redact_event_dict
+    from pydantic import BaseModel, ValidationError
+
+    class Payload(BaseModel):
+        limit: int
+
+    with pytest.raises(ValidationError) as excinfo:
+        Payload.model_validate({"limit": "secret-value-123"})
+    event: dict[str, object] = {"exc": excinfo.value}
+    redact_event_dict(event)
+    assert "secret-value-123" not in _json.dumps(event, default=str)
+
+
+def test_an_ordinary_input_field_is_not_over_redacted() -> None:
+    """The rule is scoped to validation-error records, not to the key name."""
+    from app.core.redaction import redact_event_dict
+
+    event: dict[str, object] = {"input": "hello", "loc": 1}
+    redact_event_dict(event)
+    assert event["input"] == "hello"
