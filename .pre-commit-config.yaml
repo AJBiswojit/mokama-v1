@@ -1,0 +1,74 @@
+# Pre-commit hooks (PROMPT 00 item 6).
+#
+# Install once:  pre-commit install && pre-commit install --hook-type commit-msg
+# Run on all files: pre-commit run --all-files
+#
+# Hooks are pinned by tag so a hook update is an explicit, reviewable change.
+# Nothing here needs network access after `pre-commit install`.
+default_language_version:
+  python: python3.11
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.6.0
+    hooks:
+      - id: check-yaml
+        args: ["--allow-multiple-documents"]
+        exclude: ^docker-compose\.ya?ml$  # uses merge keys; validated by scripts/validate_docker_config.py
+      - id: check-toml
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: ["--maxkb=512"]
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+        args: ["--markdown-linebreak-ext=md"]
+      - id: mixed-line-ending
+        args: ["--fix=lf"]
+      - id: detect-private-key
+      - id: debug-statements
+      - id: name-tests-test
+        args: ["--pytest-test-first"]
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.6
+    hooks:
+      - id: ruff
+        args: ["--fix", "--exit-non-zero-on-fix"]
+      - id: ruff-format
+
+  - repo: local
+    hooks:
+      - id: mypy-strict-app
+        name: mypy (strict, app/)
+        entry: python -m mypy app
+        language: system
+        types: [python]
+        pass_filenames: false
+
+      - id: docs-consistency
+        name: canonical documentation consistency
+        entry: python scripts/check_docs.py
+        language: system
+        pass_filenames: false
+        files: ^docs/.*\.md$|^\.env\.example$|^README\.md$
+
+      - id: docker-config-consistency
+        name: docker configuration consistency
+        entry: python scripts/validate_docker_config.py
+        language: system
+        pass_filenames: false
+        files: ^docker/.*|^docker-compose\.yml$
+
+      - id: forbid-env-files
+        name: block committing .env files (secrets must never be committed)
+        entry: bash -c 'for f in "$@"; do case "$(basename "$f")" in .env|.env.*) if [ "$(basename "$f")" != ".env.example" ]; then echo "refusing to commit $f"; exit 1; fi;; esac; done' --
+        language: system
+        pass_filenames: true
+        files: (^|/)\.env
+
+      - id: forbid-lockfile-of-sandbox
+        name: block committed virtualenvs and local data
+        entry: bash -c 'if git diff --cached --name-only | grep -Eq "^(\.venv/|local_uploads/|data/uploads/)"; then echo "refusing to commit virtualenv or upload data"; exit 1; fi'
+        language: system
+        pass_filenames: false

@@ -1,0 +1,131 @@
+# Local development stack (Part C2 item 3).
+#
+# Docker is NOT available in the Arena sandbox; this stack is for developer
+# machines and CI. In Arena use `make sandbox-up` instead (scripts/sandbox_services.sh).
+#
+# `docker compose config` validates this file: `make docker-validate`.
+name: mokama
+
+x-app-env: &app-env
+  APP_ENV: dev
+  APP_SECRET: ${APP_SECRET:-mokama-dev-only-secret-0000000000000000}
+  JWT_SECRETS: ${JWT_SECRETS:-dev-only-jwt-secret-0000000000000000}
+  OTP_HMAC_SECRET: ${OTP_HMAC_SECRET:-mokama-dev-only-otp-hmac-000000000000000}
+  ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  DATABASE_URL: postgresql+asyncpg://mokama:${POSTGRES_PASSWORD:-mokama}@postgres:5432/mokama_dev
+  REDIS_URL: redis://redis:6379/0
+  PAYMENT_MODE: ${PAYMENT_MODE:-MOCK}
+  PAYMENT_PROVIDER: mock
+  STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+  LOCAL_UPLOAD_DIR: /app/local_uploads
+  # MinIO is the S3 adapter target for development when STORAGE_BACKEND=s3.
+  S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+  S3_BUCKET: ${S3_BUCKET:-mokama-local}
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:-mokama-minio}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:-mokama-minio-dev}
+  METRICS_ENABLED: "false"
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    environment:
+      <<: *app-env
+      APP_ENV: dev
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    # Prompt 00 placeholder: ARQ has no registered functions yet, so the worker
+    # idles and logs a warning. Not reported as healthy background processing.
+    command: ["arq", "app.workers.arq_app.WorkerSettings"]
+    environment:
+      <<: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import app.workers.arq_app as w; assert w.WORKER_IMPLEMENTED is False\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: mokama
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mokama}
+      POSTGRES_DB: mokama_dev
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mokama -d mokama_dev"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  minio:
+    image: minio/minio:latest
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-mokama-minio}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-mokama-minio-dev}
+    ports:
+      - "${MINIO_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  mailpit:
+    # Optional: catches outbound email in development. Not required by Prompt 00.
+    profiles: ["mail"]
+    image: axllent/mailpit:latest
+    ports:
+      - "${MAILPIT_PORT:-8025}:8025"
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  miniodata:

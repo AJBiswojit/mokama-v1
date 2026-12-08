@@ -1,0 +1,177 @@
+# MoKama CI — lint, type check, tests, dependency audit.
+#
+# Part C2 item 6 and PROMPT 00 item 6: matrix on Python 3.11 and 3.12 with real
+# postgres:16 and redis:7 services. Part K3: lint, type check and security audit
+# must pass before merge.
+#
+# Docker build/push is deliberately NOT part of Prompt 00's gate: the image has
+# never been built (no Docker in Arena). Prompt 23 owns deployment automation.
+name: ci
+
+on:
+  push:
+    branches: ["arena/**", "feature/**", "fix/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Services are reachable on localhost because we publish their ports.
+  DATABASE_URL: postgresql+asyncpg://mokama:mokama@127.0.0.1:5432/mokama_test
+  REDIS_URL: redis://127.0.0.1:6379/1
+  APP_ENV: test
+  APP_SECRET: ci-only-app-secret-000000000000000000
+  JWT_SECRETS: ci-only-jwt-secret-000000000000000000
+  OTP_HMAC_SECRET: ci-only-otp-hmac-secret-00000000000000
+  PAYMENT_MODE: MOCK
+  STORAGE_BACKEND: local
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  test:
+    name: py${{ matrix.python }} / lint+types+tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12"]
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: mokama
+          POSTGRES_PASSWORD: mokama
+          POSTGRES_DB: mokama_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U mokama -d mokama_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements.lock
+            requirements-dev.lock
+
+      - name: Install dependencies (locked)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.lock
+          python -m pip install -e . --no-deps
+
+      - name: Install PostgreSQL extensions
+        run: |
+          PGPASSWORD=mokama psql -h 127.0.0.1 -U mokama -d mokama_test -v ON_ERROR_STOP=1 \
+            -c 'CREATE EXTENSION IF NOT EXISTS pgcrypto;' \
+            -c 'CREATE EXTENSION IF NOT EXISTS btree_gist;' \
+            -c 'CREATE EXTENSION IF NOT EXISTS pg_trgm;' \
+            -c 'CREATE EXTENSION IF NOT EXISTS citext;'
+
+      - name: Verify the test environment is isolated and reachable
+        run: python scripts/check_test_environment.py --require-services
+
+      - name: Ruff lint
+        run: python -m ruff check app tests scripts
+
+      - name: Ruff format check
+        run: python -m ruff format --check app tests scripts
+
+      - name: mypy (strict, app/)
+        run: python -m mypy app
+
+      - name: Docs consistency
+        run: python scripts/check_docs.py
+
+      - name: Docker configuration consistency
+        run: python scripts/validate_docker_config.py
+
+      - name: Lockfiles are current
+        run: python scripts/build_lock.py --check
+
+      # Gate 1: every test that needs a real service must have RUN. The
+      # integration_guard meta-tests fail (never skip) if a URL is unset or a
+      # service is unreachable, so an all-skipped run cannot pass.
+      - name: Integration suite must execute (not skip)
+        run: python -m pytest -m "integration" -q --no-header
+
+      # Gate 2: unit tests must be selected and pass.
+      - name: Unit tests
+        run: python -m pytest -m "unit" -q --no-header
+
+      # Gate 3: whole suite with coverage. --cov-fail-under blocks the historical
+      # failure mode where a replaced integration suite silently dropped coverage.
+      - name: pytest (full suite, coverage floor)
+        run: |
+          python -m pytest -q \
+            --cov=app --cov-report=term-missing --cov-report=xml \
+            --cov-fail-under=85 \
+            --junitxml=junit-${{ matrix.python }}.xml
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ matrix.python }}
+          path: |
+            junit-${{ matrix.python }}.xml
+            coverage.xml
+          retention-days: 7
+
+  audit:
+    name: dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: pip-audit against the runtime lock
+        run: |
+          python -m pip install --upgrade pip pip-audit
+          python -m pip_audit -r requirements.lock --strict --progress-spinner off
+        continue-on-error: false
+
+  workflow-syntax:
+    name: workflow syntax
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate YAML and required steps
+        run: |
+          python -m pip install --upgrade pip pyyaml
+          python scripts/validate_ci_workflow.py
