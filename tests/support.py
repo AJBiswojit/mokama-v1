@@ -36,3 +36,51 @@ async def bare_client(
     transport = httpx.ASGITransport(app=app)  # type: ignore[arg-type]
     async with httpx.AsyncClient(transport=transport, base_url=base_url) as client:
         yield client
+
+
+# --- Prompt 01: shared assertions -----------------------------------------
+
+
+def assert_error_envelope(
+    response: httpx.Response,
+    *,
+    code: str | None = None,
+    status: int | None = None,
+    message_code: str | None = None,
+) -> dict[str, object]:
+    """Assert the Part B rule 11 envelope and return the ``error`` object.
+
+    One helper instead of repeating five assertions in every test: the envelope
+    is the contract every client depends on, so a single regression should fail
+    one obvious way. ``request_id`` is required and non-empty on every response -
+    a correlation id that is sometimes absent is worse than none, because support
+    cannot tell when to trust it.
+    """
+    if status is not None:
+        assert response.status_code == status, (
+            f"expected HTTP {status}, got {response.status_code}: {response.text[:400]}"
+        )
+    payload = response.json()
+    assert isinstance(payload, dict), f"error body must be an object, got {type(payload).__name__}"
+    assert set(payload) == {"error"}, f"envelope must contain only 'error', got {sorted(payload)}"
+    error = payload["error"]
+    assert isinstance(error, dict)
+    for field in ("code", "message", "details", "request_id"):
+        assert field in error, f"envelope missing {field!r}: {sorted(error)}"
+    assert isinstance(error["code"], str) and error["code"], "code must be a non-empty string"
+    assert isinstance(error["message"], str) and error["message"], "message must be non-empty"
+    assert isinstance(error["details"], dict), "details must be an object"
+    assert isinstance(error["request_id"], str) and error["request_id"], (
+        "request_id must be present so failures can be correlated"
+    )
+    if code is not None:
+        assert error["code"] == code, f"expected code {code!r}, got {error['code']!r}"
+    if message_code is not None:
+        assert error.get("message_code") == message_code
+    return error
+
+
+def assert_no_secret_leak(text: str, secrets: list[str]) -> None:
+    """Assert none of ``secrets`` appears in ``text`` (logs, bodies, headers)."""
+    for secret in secrets:
+        assert secret not in text, f"a sensitive value leaked into output: {secret[:3]}..."

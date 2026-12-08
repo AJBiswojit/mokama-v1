@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 from app.core.config import AppEnv, PaymentMode, Settings, StorageBackend, reset_settings_cache
@@ -130,3 +131,148 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
                 item.add_marker(pytest.mark.unit)
         elif "tests/integration/" in path and not item.get_closest_marker("integration"):
             item.add_marker(pytest.mark.integration)
+
+
+# ===========================================================================
+# Prompt 01 test foundation
+# ===========================================================================
+#
+# PROMPT_01 item 12 asks for: schema created from migrations once, truncation
+# between tests, an async client, a FrozenClock, factories and an error-envelope
+# helper. The design constraints that matter here:
+#
+# * **Migrations, not ``metadata.create_all``.** Creating tables from the models
+#   would let a model drift from its migration and still pass every test. Running
+#   Alembic means the schema under test is the schema that ships.
+# * **Truncate, not drop.** Re-running migrations per test is slow enough that
+#   people stop running the suite. One migration at session scope, then
+#   ``TRUNCATE`` per test, guarded by ``app.core.testguards``.
+# * **Real PostgreSQL, never SQLite.** The idempotency reservation depends on
+#   ``ON CONFLICT`` and row locking; SQLite would pass while production fails.
+
+
+@pytest.fixture(scope="session")
+def migrated_test_database(test_database_url: str) -> str:
+    """Apply every migration once, then confirm the guard allowed it.
+
+    Alembic is invoked as a subprocess with an explicit ``DATABASE_URL`` so the
+    migration sees exactly the database the tests use (env.py resolves the URL
+    through validated settings). A non-zero exit fails the whole session: a test
+    suite running against a partly-migrated schema produces false passes.
+    """
+    import subprocess
+    import sys
+
+    assert_safe_test_database(test_database_url)
+    env = {**os.environ, "DATABASE_URL": test_database_url}
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=180,
+        check=False,
+    )
+    if result.returncode != 0:
+        pytest.fail(
+            "alembic upgrade head failed against the test database\n"
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        )
+    return test_database_url
+
+
+@pytest.fixture
+def truncate_tables(migrated_test_database: str) -> Iterator[None]:
+    """Empty every table after the test, using the guard-protected path.
+
+    Runs *after* the test (``yield`` first) so a failing test still leaves a
+    clean database for the next one. The guard is re-checked here rather than
+    trusted from the session fixture: this is the destructive operation.
+    """
+    yield
+    import asyncio
+
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    assert_safe_test_database(migrated_test_database)
+
+    async def _truncate() -> None:
+        engine = create_async_engine(migrated_test_database)
+        try:
+            async with engine.begin() as connection:
+                # Discovered, not hard-coded: a Prompt 02 table is truncated
+                # automatically instead of silently leaking rows between tests.
+                tables = (
+                    (
+                        await connection.execute(
+                            text(
+                                "SELECT tablename FROM pg_tables "
+                                "WHERE schemaname = 'public' AND tablename <> 'alembic_version'"
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if tables:
+                    joined = ", ".join(f'public."{name}"' for name in tables)
+                    await connection.execute(text(f"TRUNCATE {joined} RESTART IDENTITY CASCADE"))
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_truncate())
+
+
+@pytest.fixture
+async def db_engine(migrated_test_database: str) -> Any:
+    """A dedicated engine for one test, disposed afterwards (no pool leak)."""
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    engine = create_async_engine(migrated_test_database, pool_size=5, max_overflow=0)
+    try:
+        yield engine
+    finally:
+        await engine.dispose()
+
+
+@pytest.fixture
+async def sessionmaker(db_engine: Any) -> Any:
+    """Session factory matching the app's production configuration."""
+    from app.core.db import create_sessionmaker
+
+    return create_sessionmaker(db_engine)
+
+
+@pytest.fixture
+def frozen_clock() -> Any:
+    """A clock pinned to a fixed instant; tests advance it explicitly.
+
+    Prompt 01 item 4 and Part M8: business deadlines (24-hour confirmation
+    windows, 72-hour escalation, the idempotency replay TTL) must be testable
+    without sleeping, and nothing in ``app`` may read the wall clock directly.
+    """
+    from app.core.clock import FrozenClock
+
+    return FrozenClock()
+
+
+@pytest.fixture
+async def integration_settings(test_database_url: str, test_redis_url: str) -> Settings:
+    """Settings pinned to the sandbox services, with test-sized timeouts.
+
+    The lease and wait values are shortened so crash-recovery tests finish in
+    milliseconds instead of the production 30 s / 2 s.
+    """
+    return Settings(
+        _env_file=None,
+        app_env=AppEnv.TEST,
+        database_url=test_database_url,
+        redis_url=test_redis_url,
+        payment_mode=PaymentMode.MOCK,
+        storage_backend=StorageBackend.LOCAL,
+        allowed_origins=["http://localhost:3000"],
+        idempotency_lease_seconds=1,
+        idempotency_wait_seconds=0.2,
+        idempotency_poll_interval_seconds=0.01,
+    )
