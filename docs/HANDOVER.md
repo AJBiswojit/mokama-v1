@@ -185,8 +185,9 @@ Unchanged on purpose: `docs/CAPABILITY_REPORT.md` (historical evidence),
 
 ## Open issues and limitations
 
-1. **Prompt 01 CI result** is recorded in the session report for the exact final
-   SHA. Prompt 00's run 48018653166 (py3.11, py3.12, audit, workflow syntax) was
+1. **Prompt 01 CI is green** on the final SHA `d0e19f3`: both workflow runs
+   (`pull_request` 48034953335 and `push` 48034921446) completed `success` with
+   dependency audit, workflow syntax, py3.11 and py3.12 all passing. Prompt 00's run 48018653166 (py3.11, py3.12, audit, workflow syntax) was
    green and is kept for history.
    Two defects were caught by CI and fixed: an environment-dependent
    configuration test, and a lockfile check that required the running interpreter

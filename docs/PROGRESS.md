@@ -244,7 +244,7 @@ up via `scripts/sandbox_services.sh`.
 | Docs consistency | `scripts/check_docs.py` | **PASS** (9 checks) |
 | CI workflow shape | `scripts/validate_ci_workflow.py` | **PASS** |
 | Docker config shape | `scripts/validate_docker_config.py` | **PASS** (syntax only) |
-| GitHub CI | push, then `gh run watch` | see PR / final SHA |
+| GitHub CI (push + pull_request) | `gh api .../actions/runs` | **PASS — 8/8 jobs** on `d0e19f3` |
 | `docker build` / `compose up` | — | **NOT RUN** (no Docker in Arena) |
 | Production deployment | — | **NOT VERIFIED** |
 
@@ -291,6 +291,24 @@ The full suite was run three times in different file orders (default; migrations
 last; migrations first) → **385 passed, 2 skipped** every time. This caught a
 real leak: a test-only scratch table was created but never dropped, which broke
 the migration tests whenever they ran afterwards. It is now fixture-scoped.
+
+### CI result — PY3.11 + PY3.12 GREEN (final SHA `d0e19f3`)
+
+```text
+$ gh api repos/AJBiswojit/mokama-v1/actions/runs/48034953335
+ci | completed | success | sha=d0e19f3 | event=pull_request
+  success  dependency audit
+  success  workflow syntax
+  success  py3.11 / lint+types+tests
+  success  py3.12 / lint+types+tests
+
+$ .../actions/runs/48034921446   (same SHA, push event)  -> success, same four jobs
+```
+
+`CI_VERIFIED` means the gates executed on GitHub for `d0e19f3`; it does not mean
+staging or production behaviour was exercised. Log and artifact *blobs* remain
+unreachable from this sandbox's allowlist, so the conclusions come from the
+runs/jobs API rather than the raw logs.
 
 ### Security findings
 

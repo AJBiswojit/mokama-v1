@@ -177,4 +177,6 @@ marked as not human-reviewed**; they must be replaced before a production launch
 Test totals: 116 -> **385 passed, 2 skipped** (the two skips are the registered
 `future_contract` payment-operation tests). Coverage 88.75% -> **91.09%**.
 Migration revision `0001_idempotency_keys`; upgrade/downgrade/`alembic check`
-verified against a real PostgreSQL 16.
+verified against a real PostgreSQL 16. Pull request #3 against `main`, not merged.
+CI: 8/8 jobs green on `d0e19f3` (py3.11, py3.12, dependency audit, workflow
+syntax; both the push and pull_request runs).
