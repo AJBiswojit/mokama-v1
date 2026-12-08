@@ -5,11 +5,15 @@
 Branch `arena/5bab5d10-mokama-v1`, based on `main` at
 `23740c5cc3af8e28fd906ca7a71b8382368ab50d`. Prompt 03 PR #5 is **MERGED**.
 Prompt 04 PR #6 is open and must not be merged yet. The initial PR head was
-`2f81e391172c0c2766a807aa7fd4a7053799eb34`; push and pull_request CI runs
-`48132277451` and `48132300359` both failed at strict mypy (app+scripts+tests).
-The local full tests passed, but the audit found feature and security evidence
-still incomplete. A Protocol typing correction is underway; rerun full CI on the
-new head. Do not begin Prompt 05 or merge PR #6.
+`2f81e391172c0c2766a807aa7fd4a7053799eb34`; push and PR runs `48132277451` and
+`48132300359` failed strict mypy (app+scripts+tests). Commit `1d8f782` fixes the
+three test-double typing errors. On head `1d8f7829faa875c967d8032ea1772b11e25cdd27`,
+push run `48136082362` and PR run `48136089215` pass lint/types/docs/Docker/lock
+and dependency/workflow jobs but fail integration at
+`test_restricted_runtime_auth_and_refresh_replay_revoke_family`; sanitized logs
+withhold the exception and artifact/log retrieval returned EOF. Local `make
+ci-tests` passes. The audit found significant feature and security evidence gaps;
+merge is blocked. Do not begin Prompt 05 or merge PR #6.
 
 Before implementation the Prompt 03 baseline was reproduced: 609 passed,
 zero skipped, 93.04% coverage (234 integration, 375 unit). Latest local

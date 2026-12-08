@@ -40,8 +40,17 @@ merge is blocked. Prompt 05 has not begun.
   lack end-to-end coverage. The observed auth-session replay and failed-PIN tests
   do query PostgreSQL after actual HTTP failures, but this does not cover all
   required concurrency/failure cases. Production SMS is unavailable.
-- Exact PR-head CI must be rerun after pushing corrections. Merge remains blocked
-  until mandatory audit contracts are covered and required checks pass.
+- After the Protocol typing correction, exact head `1d8f7829faa875c967d8032ea1772b11e25cdd27`
+  was checked in push run `48136082362` and PR run `48136089215`. Both Python
+  matrix jobs pass Ruff, formatting, strict mypy, docs, Docker config and lockfile
+  checks, then fail the mandatory integration gate at
+  `test_restricted_runtime_auth_and_refresh_replay_revoke_family`; sanitized CI
+  annotations withhold the underlying exception. Dependency audit and workflow
+  syntax pass; unit and coverage suites are skipped after integration failure.
+  Local isolated `make ci-tests` passes this same test, but CI remains a blocker.
+  CI log and artifact download endpoints returned EOF in this sandbox.
+- Merge remains blocked until CI integration failure is understood/resolved and
+  the mandatory audit gaps are addressed with passing exact-head checks.
 
 ## Prompt 03 — reference data (2026-12-08, MERGED)
 
