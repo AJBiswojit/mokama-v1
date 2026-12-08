@@ -171,8 +171,8 @@ format-check: ## Verify formatting without changing files
 	$(RUFF) format --check app tests scripts
 
 .PHONY: typecheck
-typecheck: ## mypy (strict for app/)
-	$(MYPY) app
+typecheck: ## mypy (strict; scope from [tool.mypy] files = app, scripts, tests)
+	$(MYPY)
 
 .PHONY: audit
 audit: ## Dependency vulnerability audit (pip-audit) on the installed environment

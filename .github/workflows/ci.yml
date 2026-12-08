@@ -104,8 +104,12 @@ jobs:
       - name: Ruff format check
         run: python -m ruff format --check app tests scripts
 
-      - name: mypy (strict, app/)
-        run: python -m mypy app
+      # Runs the scope declared in pyproject.toml `[tool.mypy] files`
+      # (app, scripts, tests). Previously this ran `mypy app` only, so errors in
+      # tests and scripts accumulated invisibly (25 of them) while the config
+      # claimed a wider strict scope.
+      - name: mypy - strict, declared scope (app + scripts + tests)
+        run: python -m mypy
 
       - name: Docs consistency
         run: python scripts/check_docs.py
