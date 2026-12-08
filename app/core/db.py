@@ -1,15 +1,16 @@
 """PostgreSQL engine and connectivity probe.
 
-Prompt 00 responsibility: one async engine per process with bounded timeouts.
-The UnitOfWork, ``SELECT ... FOR UPDATE`` helpers, session dependency and
-statement/lock timeout policy are Prompt 01 (Part C3). No table is defined in
-Prompt 00 - the schema starts in Prompt 02 - so the probe below queries
-``pg_catalog`` only.
+Prompt 00 shipped one async engine per process with bounded timeouts. Prompt 01
+adds the session factory and the database clock; the Unit of Work itself lives
+in :mod:`app.core.uow` (Part C3), which keeps transaction ownership in one
+reviewable place. No business table is defined here - the schema starts in
+Prompt 02 - so the probe below queries ``pg_catalog`` only.
 """
 
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import enum
 from dataclasses import dataclass
 
@@ -66,8 +67,30 @@ def create_engine(settings: Settings) -> AsyncEngine:
 
 
 def create_sessionmaker(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
-    """Session factory used by Prompt 01's UnitOfWork."""
-    return async_sessionmaker(engine, expire_on_commit=False)
+    """Session factory used by the Unit of Work.
+
+    ``expire_on_commit=False`` so objects read inside a committed transaction
+    can still be serialised by the router afterwards - a response must never
+    trigger a lazy load once the transaction has closed. ``autoflush=False``
+    because the UoW flushes explicitly: an implicit flush can emit DML at a
+    point the service did not choose, which makes lock ordering unpredictable.
+    """
+    return async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+
+
+async def database_now(engine: AsyncEngine) -> dt.datetime:
+    """Read the database clock (Part M8: "DB clock or injectable clock").
+
+    Long-lived financial deadlines are safer measured against the database,
+    because every API instance shares one clock. This helper exists so a service
+    can compare a stored deadline to authoritative time without trusting the
+    application host's clock.
+    """
+    async with engine.connect() as connection:
+        value = (await connection.execute(text("SELECT now()"))).scalar_one()
+    if not isinstance(value, dt.datetime):  # pragma: no cover - driver contract
+        raise TypeError("SELECT now() did not return a datetime")
+    return value.astimezone(dt.UTC)
 
 
 async def check_database(engine: AsyncEngine, settings: Settings) -> DependencyCheck:
