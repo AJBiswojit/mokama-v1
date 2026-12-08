@@ -5,6 +5,7 @@
 - `docs/AUDIT_REPORT_PROMPT_01.md` : Prompt 01 final pre-merge audit (verdict, evidence, defects)
 - Before Prompt 00: `docs/PREFLIGHT.md`, `docs/V3_CHANGE_SUMMARY.md`
 - `docs/MASTER_CONTEXT.md`, `docs/SANDBOX.md`, `docs/SESSION_TEMPLATE.md`
+- `docs/SCHEMA_INVENTORY.md` : Prompt 02 table, migration, constraint and policy traceability
 
 ## Guide parts
 - `docs/guide/APPENDICES.md`

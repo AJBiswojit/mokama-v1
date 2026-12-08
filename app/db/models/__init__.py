@@ -1,12 +1,145 @@
-"""ORM models.
+"""Authoritative SQLAlchemy model registry.
 
-Prompt 01 registers only the ``idempotency_keys`` infrastructure table. Prompt 02
-owns the business schema (users, jobs, escrow, disputes, ...) and adds its models
-here so ``alembic revision --autogenerate`` sees them.
+Alembic imports this package before reading ``Base.metadata``. Every model in
+the application schema is imported here exactly once; no parallel metadata is
+allowed.
 """
 
 from __future__ import annotations
 
+from app.db.models.disputes import Dispute, DisputeEvidence, DisputeMessage
 from app.db.models.idempotency import IdempotencyKey
+from app.db.models.identity import (
+    AdminActionApproval,
+    AdminSession,
+    AdminUser,
+    ApprovalRequest,
+    AuthSession,
+    Consent,
+    EmployerProfile,
+    File,
+    OTPEvent,
+    PhoneChangeRequest,
+    ProfileChangeRequest,
+    User,
+    UserRoleAssignment,
+    VerificationDocument,
+    WorkerProfile,
+    WorkerTrade,
+)
+from app.db.models.jobs import (
+    BookingAssignment,
+    BookingReservation,
+    Job,
+    JobInterest,
+    JobRequest,
+    JobStatusEvent,
+    MatchBlast,
+)
+from app.db.models.payments import (
+    EscrowTranche,
+    ExternalPaymentDeclaration,
+    ExternalPaymentRecord,
+    FundingOrder,
+    LedgerEntry,
+    LedgerGroup,
+    PaymentAccount,
+    PaymentCapture,
+    PaymentEvent,
+    PaymentOperation,
+    ProviderCall,
+    ReconciliationItem,
+    ReconciliationRun,
+)
+from app.db.models.reference import Block, District, EmployerCategory, Setting, State, Trade
+from app.db.models.trust_ops import (
+    AISuggestion,
+    AuditLog,
+    DataRequest,
+    HonourAppeal,
+    HonourEvent,
+    Notification,
+    NotificationDelivery,
+    NotificationPreference,
+    OutboxEvent,
+    RiskFlag,
+    ScheduledAction,
+    UserBlock,
+    UserReport,
+)
+from app.db.models.work import (
+    ArrivalCheck,
+    HourlySession,
+    HourlySessionEvent,
+    WageProposal,
+    WorkDay,
+    WorkDayEvent,
+)
 
-__all__ = ["IdempotencyKey"]
+__all__ = [
+    "AISuggestion",
+    "AdminActionApproval",
+    "AdminSession",
+    "AdminUser",
+    "ApprovalRequest",
+    "ArrivalCheck",
+    "AuditLog",
+    "AuthSession",
+    "Block",
+    "BookingAssignment",
+    "BookingReservation",
+    "Consent",
+    "DataRequest",
+    "Dispute",
+    "DisputeEvidence",
+    "DisputeMessage",
+    "District",
+    "EmployerCategory",
+    "EmployerProfile",
+    "EscrowTranche",
+    "ExternalPaymentDeclaration",
+    "ExternalPaymentRecord",
+    "File",
+    "FundingOrder",
+    "HonourAppeal",
+    "HonourEvent",
+    "HourlySession",
+    "HourlySessionEvent",
+    "IdempotencyKey",
+    "Job",
+    "JobInterest",
+    "JobRequest",
+    "JobStatusEvent",
+    "LedgerEntry",
+    "LedgerGroup",
+    "MatchBlast",
+    "Notification",
+    "NotificationDelivery",
+    "NotificationPreference",
+    "OTPEvent",
+    "OutboxEvent",
+    "PaymentAccount",
+    "PaymentCapture",
+    "PaymentEvent",
+    "PaymentOperation",
+    "PhoneChangeRequest",
+    "ProfileChangeRequest",
+    "ProviderCall",
+    "ReconciliationItem",
+    "ReconciliationRun",
+    "RiskFlag",
+    "ScheduledAction",
+    "Setting",
+    "State",
+    "Trade",
+    "User",
+    "UserBlock",
+    "UserReport",
+    "UserRoleAssignment",
+    "VerificationDocument",
+    "WageProposal",
+    "WorkDay",
+    "WorkDayEvent",
+    "WorkerProfile",
+    "WorkerTrade",
+]

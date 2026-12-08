@@ -104,6 +104,7 @@ def main() -> int:
                 "pytest": "pytest gate",
                 "check_docs.py": "docs consistency gate",
                 "check_test_environment.py": "test isolation gate",
+                "report_pytest_failures.py": "sanitized test failure diagnostics",
             }
             for needle, label in required_commands.items():
                 if needle not in job_text:

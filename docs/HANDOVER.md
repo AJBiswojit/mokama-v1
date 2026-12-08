@@ -1,12 +1,58 @@
 # Session handover
 
-Status: **Prompt 01 IMPLEMENTED, SANDBOX_VERIFIED and PRE-MERGE AUDITED** (full gate matrix run in
-this sandbox, GitHub CI result recorded in the session report). Prompt 02 has NOT
-started and the Prompt 01 pull request has NOT been merged.
+## Current task — Prompt 02 schema, migrations and CI investigation (2026-12-08)
 
-## Last task
-Prompt 01 — core platform (`app/core/*` + shared test foundation), per the
-owner-approved plan and its eight mandatory correction blocks.
+Status: **CI_VERIFIED on `dd01f184feb64b9eb6d4d0875b2863f768f3f93d`**. Work is on
+assigned branch `arena/64ab8f70-mokama-v1`, based on
+`d66e9e8ecd0d28ff3d2eecc4eba2b4d0824e93b9`. PR #4 stays open: do not merge it or
+begin Prompt 03. An earlier push run failed twice at the deferred-ledger test;
+the PR run on the same SHA passed all required jobs. The failure did not reproduce
+in local CI-equivalent PostgreSQL runs; its cause remains unconfirmed.
+
+- Prompt 01 remains unchanged at `0001_idempotency_keys`. Prompt 02 extends its
+  chain to the single head `0004_schema_integrity`; the ORM registry has 65
+  tables. See `docs/SCHEMA_INVENTORY.md` for verified traceability.
+- Confirmed CI root cause: the runtime-role test converted a SQLAlchemy `URL`
+  object to `str(URL)`, whose default rendering masks its password as `***`.
+  The original sandbox's PostgreSQL used `trust` host authentication, hiding that
+  test defect; CI uses password authentication and rejected the masked password.
+  The test now passes the `URL` object directly to SQLAlchemy. A fresh local
+  PostgreSQL cluster configured for SCRAM reproduced the original `InvalidPasswordError`
+  before the fix and passed the same restricted-role login after it.
+- Fresh isolated reproduction: PostgreSQL 16.16 and Redis 7.2.7; test databases
+  `mokama_test` and `mokama_migrations_test` owned by CI-equivalent `mokama`;
+  all four extensions present. The migration module creates/downgrades only
+  `mokama_migrations_test`. Runtime role checks authenticate `mokama_app` and
+  verify no admin attributes/membership, no DDL, and no ledger UPDATE/DELETE/
+  TRUNCATE privileges. Downgrade leaves the cluster-wide role intact.
+- Focused real-PostgreSQL tests cover clean upgrade, `0001` record preservation,
+  downgrade/re-upgrade, Alembic head/drift, relationship contracts, durable
+  uniqueness after HTTP-key expiry, valid/invalid ledger posting, rollback,
+  compensating groups and a two-session insert/finalize race.
+- Latest local gates: **157 integration + 290 unit = 447 passed; 0 skipped**,
+  **94.16% coverage** (85% floor). Ruff/format, strict mypy, 9 documentation
+  checks, workflow/Docker config checks, current lockfiles and locked runtime
+  `pip-audit` pass. Alembic: one head, `0004_schema_integrity`; no model drift.
+- Sanitized CI reporting now annotates failed test function and safe traceback
+  line, without assertion text, URLs or credentials. Run `48082122175` failed
+  both matrix integration gates at `test_unbalanced_posted_ledger_group_fails_at_commit`;
+  dependency audit and workflow syntax passed. The PR run `48082136103` on the
+  exact same SHA `dd01f184feb64b9eb6d4d0875b2863f768f3f93d` then passed all four
+  required jobs (py3.11, py3.12, audit, workflow syntax), including integration,
+  unit, and full-suite/coverage steps in both Python jobs. No code change was
+  made for this non-reproducing failure. Local CI-equivalent dedicated-database
+  migration-module run: 25 passed; `make ci-tests`: 157 integration + 290 unit,
+  447 total, 0 skipped, 94.16% coverage. The exact cause of the isolated failed
+  run remains unknown; retain this as a transient CI anomaly, not as a fixed
+  application defect.
+- Docker build/Compose runtime and native Python 3.12 execution remain NOT RUN in
+  Arena. Payment orchestration and nightly ledger verification remain deferred;
+  no production migration ran and no payment result is fabricated.
+
+## Archived Prompt 01 handover and audit record
+
+The sections below retain Prompt 01's historical evidence and decisions. The
+Prompt 01 pull request was not merged by the agent.
 
 - Branch: `arena/73cd857f-mokama-v1`
 - Base commit: `288b1d9` (= `origin/main`, the merged Prompt 00 work)
@@ -39,16 +85,16 @@ Setting it higher than the real hop count makes the *client-controlled* portion 
    `down_revision = "0001_idempotency_keys"`.
 2. `app/db/models/idempotency.py` is the model; `app/db/base.py` holds the shared
    metadata/declarative base. Import new models from `app/db/models/__init__.py`.
-3. `tests/integration/test_migrations.py` asserts that the schema Prompt 01 owns
-   is exactly `{idempotency_keys, alembic_version}` and runs `alembic check` for
-   model/migration drift. Extend that test rather than weakening it.
-4. Two registered `future_contract` tests in
-   `tests/integration/test_durable_key_contract.py` **skip today**. Un-skip them
-   when `payment_operations`, `escrow_release_operations` and `outbox_events`
-   exist. This is a required gate for Prompts 13 and 14.
-5. `DURABLE_OPERATION_TABLES` in `app/core/idempotency.py` names those tables.
-   Keep the durable (never-expiring) operation key independent of the HTTP
-   idempotency record.
+3. `tests/integration/test_migrations.py` preserves the Prompt 01 table and
+   exercises the complete Prompt 02 inventory, rollback/re-upgrade, and
+   `alembic check` drift detection. Do not weaken this test.
+4. The registered `future_contract` tests now activate against Prompt 02's
+   schema. The canonical durable operation is `payment_operations`; there is no
+   `escrow_release_operations` table. Keep operation keys durable independently
+   of the HTTP idempotency record.
+5. Durable financial keys live in `payment_operations.operation_key`; outbox
+   delivery keys live in `outbox_events.event_key`. Prompt 02 does not implement
+   payment-provider orchestration.
 
 ## Environment actually used
 Arena sandbox, Python 3.11.2, PostgreSQL 16.16 (npm embedded, `scripts/sandbox_services.sh`),
@@ -245,10 +291,10 @@ Unchanged on purpose: `docs/CAPABILITY_REPORT.md` (historical evidence),
 None for Prompt 01. The pull request awaits owner review; the agent must not
 merge it.
 
-## Next task
-Await owner review of the Prompt 01 pull request. **Do not start Prompt 02 in this
-session.** Prompt 02 owns the business schema and sets its first migration's
-`down_revision` to `0001_idempotency_keys`.
+## Prompt 01 historical next-task note (superseded)
+The following Prompt 01 handover note is historical. Prompt 02 is now active under
+the current session scope above; continue its verification only. Do not merge the
+Prompt 02 PR or begin Prompt 03.
 
 ## Pre-merge review (2026-12-08)
 

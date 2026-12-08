@@ -13,7 +13,7 @@ x-app-env: &app-env
   OTP_HMAC_SECRET: ${OTP_HMAC_SECRET:-mokama-dev-only-otp-hmac-000000000000000}
   ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000}
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
-  DATABASE_URL: postgresql+asyncpg://mokama:${POSTGRES_PASSWORD:-mokama}@postgres:5432/mokama_dev
+  DATABASE_URL: postgresql+asyncpg://mokama_app:${APP_DB_PASSWORD:-mokama-dev-app-password-rotate-me}@postgres:5432/mokama_dev
   REDIS_URL: redis://redis:6379/0
   PAYMENT_MODE: ${PAYMENT_MODE:-MOCK}
   PAYMENT_PROVIDER: mock
@@ -75,6 +75,7 @@ services:
     environment:
       POSTGRES_USER: mokama
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mokama}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:-mokama-dev-app-password-rotate-me}
       POSTGRES_DB: mokama_dev
     ports:
       - "${POSTGRES_PORT:-5432}:5432"

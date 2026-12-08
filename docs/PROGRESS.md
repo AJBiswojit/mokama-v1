@@ -1,12 +1,53 @@
 # Implementation progress
 
-All modules are PLANNED; no code or tests supplied. Status options: PLANNED / IMPLEMENTED / SANDBOX_VERIFIED / CI_VERIFIED / REVIEWED / MERGED / STAGING_VERIFIED / BLOCKED. Record PR, commit, migration and command evidence per row.
+## Prompt 02 — schema, migrations and CI failure correction (2026-12-08, active)
+
+Implementation is on `arena/64ab8f70-mokama-v1`, PR #4 remains open. Do not merge
+or start Prompt 03. Prompt 01 remains the immutable migration ancestor.
+
+- Confirmed original CI root cause was a test URL rendering bug: `str(SQLAlchemy
+  URL)` masks the password by default (`***`). The sandbox's trust-auth PostgreSQL
+  accepted it; GitHub password-auth rejected it in
+  `test_runtime_database_role_is_real_restricted_and_non_owner`. A fresh local
+  SCRAM-auth PostgreSQL reproduced `InvalidPasswordError`; passing the `URL`
+  object directly fixes it and the restricted-role authentication test now passes.
+- CI diagnostics expose only safe test names/type/line and an allowlisted runtime
+  role stage; no assertion bodies, connection strings or credentials. The exact
+  test failure is now identifiable through GitHub check annotations despite
+  inaccessible log downloads.
+- Fresh isolated cluster: PostgreSQL 16.16, Redis 7.2.7; `mokama_test` and
+  dedicated destructive `mokama_migrations_test` owned by `mokama`, with all four
+  extensions. Host password auth uses SCRAM. A fresh first migration created
+  `mokama_app` with restricted flags; authenticated login, effective grants and
+  denial of protected DML/DDL passed. Downgrade preserves the cluster-wide role.
+- ORM registry and migrated database inventory: 65 tables (64 Prompt 02 + Prompt
+  01 `idempotency_keys`). Linear head `0004_schema_integrity`; fresh upgrade,
+  upgrade from 0001 with record preservation, downgrade/re-upgrade, explicit
+  special-constraint tests and `alembic check` pass.
+- Mandatory gates: **157 integration + 290 unit = 447 passed, 0 skipped**;
+  full coverage **94.16%** (85% floor). Includes reservation overlap/adjacency,
+  inactive rows, cross-entity FK and nullable-scope uniqueness, durable operation
+  key behavior after HTTP-key expiry, and financial-ledger lock/posting tests.
+- Ruff/format, full strict mypy, all 9 documentation checks, CI/Docker config,
+  lockfile consistency and `pip-audit -r requirements.lock --strict` pass.
+  Docker build/runtime and native Python 3.12 remain NOT RUN in Arena.
+- CI investigation: push run `48082122175` failed both Python matrix integration
+  gates at `test_unbalanced_posted_ledger_group_fails_at_commit`, while audit and
+  workflow syntax passed. PR run `48082136103` on the same exact SHA
+  `dd01f184feb64b9eb6d4d0875b2863f768f3f93d` passed both complete matrix jobs,
+  dependency audit, and workflow syntax. The earlier failure did not reproduce
+  in the CI-equivalent dedicated migration database (migration module: 25 passed)
+  or local `make ci-tests`; the cause is unconfirmed and no test/protection was
+  weakened. CI_VERIFIED on that SHA. No production migration; payment service
+  behavior and nightly ledger verification remain deferred.
+
+Status options: PLANNED / IN_PROGRESS / IMPLEMENTED / SANDBOX_VERIFIED / CI_VERIFIED / REVIEWED / MERGED / STAGING_VERIFIED / BLOCKED. Historical rows retain Prompt 00/01 evidence; Prompt 02 current state is recorded above.
 
 | Prompt | Module | Status | Evidence |
 |---|---|---|---|
 | 00 | Project bootstrap | CI_VERIFIED | PR #2 (open, awaiting owner review); branch `arena/73cd857f-mokama-v1`; base `fe05e299`. CI run 48018653166 (**pull_request**): all 4 jobs success — py3.11, py3.12, dependency audit, workflow syntax. Local: 116 pytest passed, ruff/ruff-format/mypy clean, `/healthz` 200 / `/readyz` 200 (live) / 503 (dependency down), PostgreSQL 16.16, Redis 6.2.14, 4/4 extensions, pip-audit clean. Docker build NOT RUN. No migration. |
-| 01 | Core platform | PLANNED | — |
-| 02 | Database schema and migrations | PLANNED | — |
+| 01 | Core platform | CI_VERIFIED | PR #3 left open and unmerged by the agent; see Prompt 01 evidence below. |
+| 02 | Database schema and migrations | CI_VERIFIED | PR #4 open; exact SHA `dd01f184feb64b9eb6d4d0875b2863f768f3f93d`: PR run 48082136103 passed all 4 required jobs. Local `make ci-tests`: 447 passed, 0 skipped, 94.16%; isolated migration module 25 passed. One earlier push run failed the deferred-ledger test and remains unexplained/non-reproducible. See this section and `docs/HANDOVER.md`. |
 | 03 | Reference data | PLANNED | — |
 | 04 | Authentication (workers and employers) | PLANNED | — |
 | 05 | Profiles, files, consents, review submission | PLANNED | — |

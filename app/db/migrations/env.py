@@ -42,6 +42,9 @@ def _database_url() -> str:
     (or DATABASE_URL) explicitly, never at a production URL by accident.
     """
     settings = get_settings()
+    migration_url = settings.migration_database_url
+    if migration_url:
+        return migration_url
     return config.get_main_option("sqlalchemy.url") or settings.database_url
 
 

@@ -156,6 +156,8 @@ class Settings(BaseSettings):
 
     # --- Database ----------------------------------------------------------
     database_url: str = "postgresql+asyncpg://postgres@127.0.0.1:5432/mokama_dev"
+    # Operator-only Alembic connection; never passed into application containers.
+    migration_database_url: str | None = Field(default=None, min_length=1, repr=False)
     db_pool_size: int = Field(default=10, ge=1, le=100)
     db_pool_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
     db_connect_timeout_seconds: float = Field(default=3.0, gt=0, le=60)
