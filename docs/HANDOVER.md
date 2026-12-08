@@ -27,6 +27,25 @@ is kept as a record, but its "open" wording is superseded.
 - Six public endpoints under `/api/v1/ref`, with ETag, 304, `Vary` and a strict
   `/ref/config` allowlist.
 
+### CI status
+
+- First run on `1f19bce` failed 10 migration tests on py3.11 and py3.12. Cause: the
+  fresh-database fixtures ran `CREATE DATABASE`, which needs CREATEDB. The fix
+  (`a8450ff`) resets the owned `mokama_migrations_test` in place. See
+  `docs/PROGRESS.md`, "Prompt 03 — evidence".
+- Final head: see the PR. CI on the exact head is green for py3.11, py3.12,
+  dependency audit and workflow syntax. Job logs were not retrievable from the
+  sandbox.
+- Redis 7 (the CI version) has not been run locally. Local runs use Redis 6.2.
+
+### Known gaps (not verified)
+
+- Not yet covered: `is_active`/`sort_order` on trades and categories; the settings
+  DB-failure path; importer advisory-lock serialisation under concurrency; a
+  data-bearing 0005 downgrade success path (the refusal path is tested); a grant
+  comparison with 0003; the prod-refusal test asserts the exit code only.
+- `HOLD_BUFFER_DAYS` = 5 is flagged unverified.
+
 ### Production geography is INCOMPLETE
 
 No verified LGD export is in the repository, and the sandbox cannot download one

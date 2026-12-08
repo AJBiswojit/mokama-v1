@@ -23,6 +23,34 @@ above. Prompt 04 has not begun.
 
 Gates are recorded in the Prompt 03 evidence below.
 
+## Prompt 03 — evidence (2026-12-08)
+
+Final head: `a070c60d0578281b7fe3e84156d5f07ccf3e44b6` (fix commit `a8450ff`).
+
+### CI
+- First run on `1f19bce` (run 48103296077): **failed**, 10 migration tests on py3.11 and py3.12.
+- Cause, reproduced locally: fresh-database fixtures ran `CREATE DATABASE`. Under a role without CREATEDB, the same 10 tests fail with `permission denied to create database`. CI's comment says the pipeline must not depend on CREATEDB.
+- Fix (`a8450ff`): the fixtures reset the schema of the single pre-created, owned `mokama_migrations_test` and reinstall the four extensions. No test was weakened.
+- Final head run 48107536597: py3.11 and py3.12 `lint+types+tests` **success**, dependency audit **success**, workflow syntax **success**. CI job logs were not retrievable from the sandbox.
+
+### Local gates (final tree, PostgreSQL 16.16, Redis 6.2.14, Python 3.11.2)
+- Tests: **583 passed, 0 skipped** (unit 374, integration 209). Baseline 447.
+- Coverage: 92.96% (floor 85%).
+- Ruff check and format, strict mypy (111 files), `check_docs`, `validate_docker_config`, `build_lock --check`: pass.
+- `alembic upgrade head` → `0005_reference_data_contract (head)`; `alembic check`: "No new upgrade operations detected" (exit 0).
+- Migration suite also passes under a role without CREATEDB on a pre-created owned database. Known limitation: `test_runtime_database_role_is_real_restricted_and_non_owner` (Prompt 02) needs CREATEROLE, which CI's role has.
+- Redis 7 has **not** been run locally (sandbox has Redis 6.2; PyPI offers no Redis 7 build). CI runs Redis 7.
+
+### Seed and import (back-to-back reruns, `mokama_test`)
+- Seed run 1 and run 2: trades 0 inserted, 0 updated, 15 unchanged; employer categories 0/0/10 unchanged; settings 0/0/58 unchanged; exit 0.
+- Import (synthetic, `--allow-synthetic`) run 1 and run 2: states 0/0/1 unchanged, districts 0/0/2, blocks 0/0/3; exit 0.
+- UUID check: md5 of all IDs in trades, employer_categories, states, districts, blocks, and settings keys are identical before and after reruns.
+- Refusals: import without `--allow-synthetic` exits 1; missing dataset exits 1; rejected datasets write nothing.
+
+### Notes
+- Earlier "rerun" notes for seed and import were invalid. The integration suite's reference fixtures had emptied `mokama_test`, so those runs inserted. The back-to-back runs above are the valid evidence.
+- Production Odisha geography: **incomplete**. No verified LGD export is in the repository.
+
 ## Prompt 02 — schema, migrations and CI failure correction (2026-12-08, merged)
 
 Historical record. Implementation was on `arena/64ab8f70-mokama-v1`; PR #4 is now
@@ -71,7 +99,7 @@ Status options: PLANNED / IN_PROGRESS / IMPLEMENTED / SANDBOX_VERIFIED / CI_VERI
 | 00 | Project bootstrap | CI_VERIFIED | PR #2 (open, awaiting owner review); branch `arena/73cd857f-mokama-v1`; base `fe05e299`. CI run 48018653166 (**pull_request**): all 4 jobs success — py3.11, py3.12, dependency audit, workflow syntax. Local: 116 pytest passed, ruff/ruff-format/mypy clean, `/healthz` 200 / `/readyz` 200 (live) / 503 (dependency down), PostgreSQL 16.16, Redis 6.2.14, 4/4 extensions, pip-audit clean. Docker build NOT RUN. No migration. |
 | 01 | Core platform | CI_VERIFIED | PR #3 left open and unmerged by the agent; see Prompt 01 evidence below. |
 | 02 | Database schema and migrations | MERGED | PR #4 **MERGED** into `main` at merge commit `5cbc8ce`; P02 head `8ee30f4a69a17a3db5d885b3f71147dd15118f5e` per PR metadata. Verified in its own run: PR run 48082136103 passed all 4 required jobs; local `make ci-tests` 447 passed, 0 skipped, 94.16%. The local clone is shallow, so ancestry was not re-checked locally. Reconciling the list and view timestamps is not required for this status. |
-| 03 | Reference data | IMPLEMENTED | Branch `arena/8d593eb4-mokama-v1`, base `5cbc8ce`. Migration `0005_reference_data_contract` (head). Settings registry, cache and invalidation, seed, LGD importer (synthetic-validated only), six `/api/v1/ref` endpoints. Production geography **incomplete**: no verified LGD data is in the repository. See the Prompt 03 section and `docs/DECISIONS.md` D-03-01 to D-03-15. |
+| 03 | Reference data | CI_VERIFIED | Branch `arena/8d593eb4-mokama-v1`, base `5cbc8ce`. Migration `0005_reference_data_contract` (head). Settings registry, cache and invalidation, seed, LGD importer (synthetic-validated only), six `/api/v1/ref` endpoints. Production geography **incomplete**: no verified LGD data is in the repository. See the Prompt 03 section and `docs/DECISIONS.md` D-03-01 to D-03-15. |
 | 04 | Authentication (workers and employers) | PLANNED | — |
 | 05 | Profiles, files, consents, review submission | PLANNED | — |
 | 06 | Admin authentication, roles, approvals, audit log, settings | PLANNED | — |
