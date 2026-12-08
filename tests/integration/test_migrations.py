@@ -961,15 +961,25 @@ async def test_runtime_database_role_is_real_restricted_and_non_owner(
         runtime_url = str(make_url(alembic_target).set(username="mokama_app", password=password))
         runtime_engine = _engine(runtime_url)
         try:
-            async with runtime_engine.begin() as connection:
-                assert await connection.scalar(text("SELECT current_user")) == "mokama_app"
-                await connection.execute(
-                    text("""
-                    INSERT INTO audit_log (actor_type, action, entity_type, entity_id)
-                    VALUES ('system', 'permission-test', 'test', :entity)
-                """),
-                    {"entity": uuid.uuid4()},
-                )
+            stage = "connect"
+            try:
+                async with runtime_engine.begin() as connection:
+                    stage = "identity"
+                    current_user = await connection.scalar(text("SELECT current_user"))
+                    assert current_user == "mokama_app"
+                    stage = "audit_insert"
+                    await connection.execute(
+                        text("""
+                        INSERT INTO audit_log (actor_type, action, entity_type, entity_id)
+                        VALUES ('system', 'permission-test', 'test', :entity)
+                    """),
+                        {"entity": uuid.uuid4()},
+                    )
+                    stage = "commit"
+            except Exception as exc:
+                raise AssertionError(
+                    f"CI_DIAG_SAFE:runtime_role_stage={stage},exception={type(exc).__name__}"
+                ) from None
             with pytest.raises(Exception, match="permission denied"):
                 async with runtime_engine.begin() as connection:
                     await connection.execute(text("UPDATE audit_log SET action='changed'"))
