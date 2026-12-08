@@ -25,10 +25,11 @@ is not allowed to own.
 
 Status of this module
 ---------------------
-The durable half is registered here as a **skipped contract test**. It becomes
-active the moment Prompt 02 creates the table, via the marker below. It is not a
-placeholder that silently passes: an unregistered name is a collection error, and
-the skip is explicit and reported.
+Prompt 02 now supplies ``payment_operations`` and ``outbox_events``. These
+contracts execute against PostgreSQL and pass in the Prompt 02 integration gate;
+they only skip explicitly when run against an older schema without those tables.
+The registered marker remains a narrow compatibility label, not an automatic
+skip switch.
 """
 
 from __future__ import annotations
@@ -41,7 +42,7 @@ import pytest
 DURABLE_OPERATION_TABLES: dict[str, str] = {
     # prompt: table carrying a UNIQUE durable operation key
     "13": "payment_operations",
-    "14": "escrow_release_operations",
+    "14": "payment_operations",
     "09": "outbox_events",
 }
 

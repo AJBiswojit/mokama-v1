@@ -164,7 +164,11 @@ def migrated_test_database(test_database_url: str) -> str:
     import sys
 
     assert_safe_test_database(test_database_url)
-    env = {**os.environ, "DATABASE_URL": test_database_url}
+    env = {
+        **os.environ,
+        "DATABASE_URL": test_database_url,
+        "MIGRATION_DATABASE_URL": test_database_url,
+    }
     result = subprocess.run(
         [sys.executable, "-m", "alembic", "upgrade", "head"],
         capture_output=True,

@@ -1,12 +1,34 @@
 # Session handover
 
-Status: **Prompt 01 IMPLEMENTED, SANDBOX_VERIFIED and PRE-MERGE AUDITED** (full gate matrix run in
-this sandbox, GitHub CI result recorded in the session report). Prompt 02 has NOT
-started and the Prompt 01 pull request has NOT been merged.
+## Current task — Prompt 02 schema and migrations (2026-12-08)
 
-## Last task
-Prompt 01 — core platform (`app/core/*` + shared test foundation), per the
-owner-approved plan and its eight mandatory correction blocks.
+Status: **IN_PROGRESS; not review-ready**. Work is on assigned branch
+`arena/64ab8f70-mokama-v1`, based on `d66e9e8ecd0d28ff3d2eecc4eba2b4d0824e93b9`.
+Do not push to `main`, merge the PR, or begin Prompt 03.
+
+- Prompt 01 remains the immutable ancestor at `0001_idempotency_keys`; Prompt 02's
+  first migration descends from it. Current single linear head:
+  `0004_schema_integrity`.
+- Registry currently imports 65 tables: 64 Prompt 02 domain tables plus
+  `idempotency_keys`. Inventory and traceability: `docs/SCHEMA_INVENTORY.md`.
+- Real PostgreSQL on `mokama_test` and `mokama_migrations_test`: migration
+  lifecycle, existing Prompt 01 row preservation, downgrade/re-upgrade and
+  `alembic check` pass. The migration module has 23 passing tests.
+- `make ci-tests`: 155 integration + 290 unit; full suite **445 passed**,
+  **94.16% coverage** (85% floor). Ruff/format and full strict mypy passed; docs
+  consistency, Docker configuration, and `pip-audit -r requirements.lock --strict`
+  passed. PostgreSQL 16.16 / Redis 6.2.14 executed.
+- Outstanding: final change review, commits, push, PR creation, GitHub CI, and
+  owner review. Docker build/runtime, Python 3.12, and Redis 7 are not verified in
+  this sandbox. No CI run or PR has yet been created for this branch.
+- Payment-service behavior and nightly ledger verification remain deferred.
+  Provider-confirmed results are never fabricated. No production migration was
+  run.
+
+## Archived Prompt 01 handover and audit record
+
+The sections below retain Prompt 01's historical evidence and decisions. The
+Prompt 01 pull request was not merged by the agent.
 
 - Branch: `arena/73cd857f-mokama-v1`
 - Base commit: `288b1d9` (= `origin/main`, the merged Prompt 00 work)
@@ -39,16 +61,16 @@ Setting it higher than the real hop count makes the *client-controlled* portion 
    `down_revision = "0001_idempotency_keys"`.
 2. `app/db/models/idempotency.py` is the model; `app/db/base.py` holds the shared
    metadata/declarative base. Import new models from `app/db/models/__init__.py`.
-3. `tests/integration/test_migrations.py` asserts that the schema Prompt 01 owns
-   is exactly `{idempotency_keys, alembic_version}` and runs `alembic check` for
-   model/migration drift. Extend that test rather than weakening it.
-4. Two registered `future_contract` tests in
-   `tests/integration/test_durable_key_contract.py` **skip today**. Un-skip them
-   when `payment_operations`, `escrow_release_operations` and `outbox_events`
-   exist. This is a required gate for Prompts 13 and 14.
-5. `DURABLE_OPERATION_TABLES` in `app/core/idempotency.py` names those tables.
-   Keep the durable (never-expiring) operation key independent of the HTTP
-   idempotency record.
+3. `tests/integration/test_migrations.py` preserves the Prompt 01 table and
+   exercises the complete Prompt 02 inventory, rollback/re-upgrade, and
+   `alembic check` drift detection. Do not weaken this test.
+4. The registered `future_contract` tests now activate against Prompt 02's
+   schema. The canonical durable operation is `payment_operations`; there is no
+   `escrow_release_operations` table. Keep operation keys durable independently
+   of the HTTP idempotency record.
+5. Durable financial keys live in `payment_operations.operation_key`; outbox
+   delivery keys live in `outbox_events.event_key`. Prompt 02 does not implement
+   payment-provider orchestration.
 
 ## Environment actually used
 Arena sandbox, Python 3.11.2, PostgreSQL 16.16 (npm embedded, `scripts/sandbox_services.sh`),
@@ -245,10 +267,10 @@ Unchanged on purpose: `docs/CAPABILITY_REPORT.md` (historical evidence),
 None for Prompt 01. The pull request awaits owner review; the agent must not
 merge it.
 
-## Next task
-Await owner review of the Prompt 01 pull request. **Do not start Prompt 02 in this
-session.** Prompt 02 owns the business schema and sets its first migration's
-`down_revision` to `0001_idempotency_keys`.
+## Prompt 01 historical next-task note (superseded)
+The following Prompt 01 handover note is historical. Prompt 02 is now active under
+the current session scope above; continue its verification only. Do not merge the
+Prompt 02 PR or begin Prompt 03.
 
 ## Pre-merge review (2026-12-08)
 

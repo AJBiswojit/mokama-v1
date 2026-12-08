@@ -1,12 +1,40 @@
 # Implementation progress
 
-All modules are PLANNED; no code or tests supplied. Status options: PLANNED / IMPLEMENTED / SANDBOX_VERIFIED / CI_VERIFIED / REVIEWED / MERGED / STAGING_VERIFIED / BLOCKED. Record PR, commit, migration and command evidence per row.
+## Prompt 02 — schema and migrations (2026-12-08, active)
+
+Implementation is underway on `arena/64ab8f70-mokama-v1`; do not merge the PR or
+start Prompt 03. Prompt 01 remains the immutable migration ancestor.
+
+- ORM registry imports successfully and includes 65 tables (64 Prompt 02 domain
+  tables plus the Prompt 01 `idempotency_keys` table). Domain/table traceability
+  and constraints: `docs/SCHEMA_INVENTORY.md`.
+- Migration chain is linear: `0001_idempotency_keys` →
+  `0002_postgresql_extensions` → `e1c2efb7c74c` →
+  `0003_runtime_permissions` → `0004_schema_integrity`. The first new revision descends from Prompt 01.
+- Real PostgreSQL migration lifecycle, empty upgrade, existing Prompt 01 record
+  preservation, downgrade/re-upgrade, extension presence and Alembic drift checks
+  pass on the dedicated `mokama_migrations_test` database (23 migration tests).
+- `make ci-tests`: integration 155 passed, unit 290 passed, full suite **445
+  passed**; coverage **94.16%** (minimum 85%). Concurrency booking rejection,
+  composite FK enforcement, event-key dedupe, ledger posting/immutability, and
+  real restricted-role/PUBLIC/inherited-role checks pass.
+- Ruff check/format and full strict mypy passed; docs consistency and Docker
+  configuration validators passed. `pip-audit -r requirements.lock --strict`
+  reports no known runtime dependency vulnerabilities.
+- Outstanding: GitHub CI on the final branch, final code review, commit/push/PR,
+  and owner review. Docker build/runtime, Python 3.12 and Redis 7 execution are
+  not verified in the Arena sandbox.
+- The nightly ledger verifier and payment-service orchestration are intentionally
+  deferred. Do not report them as implemented. Provider outcomes are not
+  fabricated. No migration has been run against a production database.
+
+Status options: PLANNED / IN_PROGRESS / IMPLEMENTED / SANDBOX_VERIFIED / CI_VERIFIED / REVIEWED / MERGED / STAGING_VERIFIED / BLOCKED. Historical rows retain Prompt 00/01 evidence; Prompt 02 current state is recorded above.
 
 | Prompt | Module | Status | Evidence |
 |---|---|---|---|
 | 00 | Project bootstrap | CI_VERIFIED | PR #2 (open, awaiting owner review); branch `arena/73cd857f-mokama-v1`; base `fe05e299`. CI run 48018653166 (**pull_request**): all 4 jobs success — py3.11, py3.12, dependency audit, workflow syntax. Local: 116 pytest passed, ruff/ruff-format/mypy clean, `/healthz` 200 / `/readyz` 200 (live) / 503 (dependency down), PostgreSQL 16.16, Redis 6.2.14, 4/4 extensions, pip-audit clean. Docker build NOT RUN. No migration. |
-| 01 | Core platform | PLANNED | — |
-| 02 | Database schema and migrations | PLANNED | — |
+| 01 | Core platform | CI_VERIFIED | PR #3 left open and unmerged by the agent; see Prompt 01 evidence below. |
+| 02 | Database schema and migrations | IN_PROGRESS | Work in progress on `arena/64ab8f70-mokama-v1`; schema registry=65 tables; linear migrations in `docs/SCHEMA_INVENTORY.md`; validation incomplete. |
 | 03 | Reference data | PLANNED | — |
 | 04 | Authentication (workers and employers) | PLANNED | — |
 | 05 | Profiles, files, consents, review submission | PLANNED | — |

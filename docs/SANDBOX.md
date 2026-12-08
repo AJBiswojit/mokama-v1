@@ -1,5 +1,18 @@
 # Working in the Arena sandbox
 
+## Runtime and migration database roles
+
+Docker Compose runs API and worker with the non-owner `mokama_app` login
+(`APP_DB_PASSWORD`); `docker/postgres/init/003-runtime-role.sh` provisions that
+role on first Postgres cluster initialization. Apply Alembic migrations separately
+using the trusted owner-only `MIGRATION_DATABASE_URL` from `.env.example` or an
+explicit shell environment. Do not pass that URL into API/worker containers.
+Existing Postgres volumes do not rerun init scripts: provision/rotate the app
+password out of band, then apply database grants through Alembic. Arena's sandbox
+helper intentionally exports test/development owner URLs; it does not exercise
+the Docker app login. Real restricted-role permission tests run against the
+isolated `mokama_migrations_test` database.
+
 Based on the capability test of 7 Dec 2026 (raw evidence: docs/CAPABILITY_REPORT.md).
 
 ## What exists

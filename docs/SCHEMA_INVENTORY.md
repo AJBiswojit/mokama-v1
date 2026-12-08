@@ -1,0 +1,84 @@
+# Prompt 02 database schema inventory and traceability
+
+This inventory records the Prompt 02 schema implemented in `app/db/models/` and
+its Alembic history. It follows `docs/prompts/PROMPT_02.md`, Part D (database),
+Part E (state machines), and the binding V3 contracts in Part M. The owner
+approved overrides and exact policy wording are in `docs/DECISIONS.md`.
+
+## Migration chain
+
+| Revision | Parent | Scope |
+| --- | --- | --- |
+| `0001_idempotency_keys` | base | Prompt 01-owned idempotency infrastructure; Prompt 02 does not recreate or alter it. |
+| `0002_postgresql_extensions` | `0001_idempotency_keys` | `pgcrypto`, `btree_gist`, `pg_trgm`, `citext`. Downgrade intentionally retains shared extensions. |
+| `e1c2efb7c74c` | `0002_postgresql_extensions` | Frozen DDL for the complete Prompt 02 table/index/constraint inventory. |
+| `0003_runtime_permissions` | `e1c2efb7c74c` | Non-owner `mokama_app` grants and deferred append-only/balanced ledger protections. |
+| `0004_schema_integrity` | `0003_runtime_permissions` | Immutable accepted-assignment and escrow-tranche terms; use persisted employment timezone rather than constraining every job to one timezone. |
+
+There is one linear Alembic head: `0004_schema_integrity`. Historical
+revisions contain literal DDL and do not import mutable application models or
+enums. Downgrading Prompt 02 drops only Prompt 02 tables and database-scoped
+objects; `0001` remains independently reversible. The extension downgrade is a
+no-op by design because shared extensions may be used by unrelated objects.
+
+## Domain-to-table traceability
+
+| Domain/model module | Tables | Principal schema responsibilities |
+| --- | --- | --- |
+| Identity (`identity.py`) | `users`, `user_roles`, `worker_profiles`, `employer_profiles`, `files`, `verification_documents`, `consents`, `auth_sessions`, `otp_events`, `admin_users`, `admin_sessions`, `approval_requests`, `profile_change_requests`, `admin_action_approvals`, `phone_change_requests`, `worker_trades` | Role/profile ownership FKs, Indian E.164 format, lifecycle CHECKs, file ownership, one primary trade, consent and session history, review/approval workflows. |
+| Reference (`reference.py`) | `states`, `districts`, `blocks`, `trades`, `employer_categories`, `settings` | Localized lookup data, parent/child geographic keys, stable unique codes/slugs, controlled settings. No launch district is seeded or hard-coded. |
+| Jobs (`jobs.py`) | `jobs`, `job_requests`, `job_interests`, `job_status_events`, `match_blasts`, `booking_assignments`, `booking_reservations` | Immutable accepted terms snapshot; assignment history; composite employer/job/worker ownership; partial uniqueness for pending requests and one active assignment; finite nonempty `[)` `tstzrange` reservation slots with GiST overlap exclusion; adjacency allowed and inactive history excluded. |
+| Work (`work.py`) | `work_days`, `hourly_sessions`, `work_day_events`, `hourly_session_events`, `wage_proposals`, `arrival_checks` | Assignment/job composite integrity, one daily record per assignment/date, explicit work dates and aware event timestamps, nonnegative minute/money checks, auditable events, actor/status CHECKs. Overnight schedule interpretation remains service behavior using the job's employment timezone. |
+| Payments (`payments.py`) | `payment_accounts`, `escrow_tranches`, `funding_orders`, `payment_captures`, `payment_operations`, `ledger_groups`, `ledger_entries`, `payment_events`, `provider_calls`, `reconciliation_runs`, `reconciliation_items`, `external_payment_records`, `external_payment_declarations` | Integer paise, expected funding versus confirmed capture, provider and operation idempotency, durable event identities, composite ownership links, release/refund limits, canonical `payment_operations`, and RECORD_ONLY declarations without provider-confirmed claims. |
+| Disputes (`disputes.py`) | `disputes`, `dispute_messages`, `dispute_evidence` | Typed scope and status/category/decision CHECKs, unique active scope/kind, settlement decisions, append-only discussion/evidence records. |
+| Trust and operations (`trust_ops.py`) | `honour_events`, `honour_appeals`, `notifications`, `notification_deliveries`, `notification_preferences`, `scheduled_actions`, `outbox_events`, `audit_log`, `risk_flags`, `data_requests`, `user_reports`, `user_blocks`, `ai_suggestions` | Durable trust/audit history, delivery/event dedupe, leased scheduler/outbox work, privacy requests and safety reporting. |
+| Prompt 01 infrastructure | `idempotency_keys` | Preserved as the existing `0001_idempotency_keys` contract; not modified by Prompt 02. |
+
+The inventory has **65 ORM-registered tables**: 64 Prompt 02 domain tables plus
+Prompt 01's `idempotency_keys`. It does not count Alembic's own
+`alembic_version` table.
+
+## Cross-table and special protections
+
+- Composite foreign keys bind profiles and jobs to the same geographic parent,
+  booking assignments to the employer on their job, work records and payment
+  objects to their owning assignment, and every reservation to that assignment's
+  worker.
+- `booking_reservations` uses a partial GiST exclusion constraint on active
+  worker/time ranges. The CHECK requires finite, nonempty, lower-inclusive and
+  upper-exclusive intervals. No volatile wall-clock expression appears in a
+  CHECK; the 24-hour funding deadline is an immutable timestamp for service logic.
+- Money uses `BIGINT` paise; positive amounts and nonnegative fees/settlements are
+  row checks. The tranche check caps released plus refunded money at the tranche
+  amount. Cross-row ledger totals are enforced at posting by deferred constraint
+  triggers, not represented as a normal CHECK.
+- `ledger_entries` are append-only; entries can be added only while their group
+  is draft. A group cannot be deleted or edited after posting. Deferred checks at
+  transaction commit reject empty, unbalanced or untimestamped posted groups.
+  Financial corrections require compensating entries. The nightly verifier is
+  deferred, as owner-approved; this schema does not claim it exists.
+- `mokama_app` is a LOGIN role with `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`,
+  `NOREPLICATION`, `NOBYPASSRLS`, and `NOINHERIT`. It receives application DML
+  on normal tables, select/insert only on protected history, no Alembic history
+  access, no schema creation, and no update/delete/truncate on protected records.
+  The migration/database owner retains DDL ownership. Passwords are supplied
+  out-of-band; migrations never embed a credential. Docker first-init provisions
+  `mokama_app` with `APP_DB_PASSWORD`; API/worker containers receive only the
+  runtime URL. A trusted operator uses `MIGRATION_DATABASE_URL` for Alembic and
+  never passes it to app containers. Existing Postgres volumes need role/password
+  provisioning by an operator. Database-scoped downgrade revokes grants and
+  leaves the cluster-wide role in place.
+- `payment_operations` is the canonical operation table. No duplicate
+  `escrow_release_operations` table is present. `booking_assignments` are
+  canonical employment history; `booking_reservations` represent scheduling.
+
+## Deliberately deferred contracts
+
+Prompt 02 records durable state, constraints, and event identities; it does not
+implement payment-provider calls, settlement orchestration, scheduling workers,
+notifications delivery, business repositories, or application lifecycle
+transitions. Service behavior stays outside this prompt. Schema-dependent payment
+service activation requires a later dedicated service prompt, provider adapter
+contract, idempotency/reconciliation behavior, and integration tests against a
+provider sandbox or explicitly approved mock. The nightly ledger verifier is
+also deferred. These are not implied to be complete by the presence of tables.

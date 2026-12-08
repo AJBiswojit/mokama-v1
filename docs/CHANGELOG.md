@@ -1,5 +1,30 @@
 # Changelog
 
+## Prompt 02 — database schema and migrations (2026-12-08, in progress)
+
+- Added 64 Prompt 02 ORM tables across identity, reference, jobs, work, payments,
+  disputes and trust/operations while preserving Prompt 01's
+  `idempotency_keys` table.
+- Added a single Alembic chain from `0001_idempotency_keys`: required PostgreSQL
+  extensions, frozen business-schema DDL, restricted runtime permissions and
+  ledger protections, then immutable terms/timezone refinements. Inventory:
+  `docs/SCHEMA_INVENTORY.md`.
+- Added real-PostgreSQL migration and invariant coverage for full inventory,
+  preserved Prompt 01 rows, booking-range adjacency/overlap/concurrency,
+  composite FKs, pending-request and durable event keys, balanced ledger posting,
+  immutable terms, and a real restricted-role login with PUBLIC/inheritance/DDL
+  privilege checks.
+- Local gates: **155 integration + 290 unit tests passed**; full suite **445
+  passed**, coverage **94.16%** (85% floor). Ruff/format and strict mypy passed;
+  docs and Docker config validators passed; runtime `requirements.lock` audit
+  found no known vulnerabilities. PostgreSQL 16.16 and Redis 6.2.14 were used.
+  GitHub CI is still pending; Docker build/runtime remains unverified here.
+- Payment provider behavior and nightly ledger verification remain deferred;
+  no payment outcome is fabricated and no Prompt 03 work has begun.
+- Payment provider behavior and nightly ledger verification remain deferred;
+  no payment outcome is fabricated and no Prompt 03 work has begun.
+
+
 ## V3 specification revision
 - Revised contracts and all 25 prompts; added preflight, progress, handover, release gates. No backend implementation claimed.
 

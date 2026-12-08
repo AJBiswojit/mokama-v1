@@ -516,3 +516,67 @@ a specific major.
 Redis 7.4.2 was also built from source in this sandbox — Docker Hub is unreachable
 from here, so the image itself cannot be inspected — and the full suite runs 431
 passed / 2 skipped against it, matching 6.2.14 exactly.
+
+## Prompt 02 — formal owner-approved V3 decisions (2026-12-08)
+
+The owner formally approved these ten product policies for V3. They are binding
+schema constraints and later service contracts, not assumptions made by the
+implementation:
+
+1. Dual payment architecture: `ESCROW` and `RECORD_ONLY`; payment mode is fixed
+   for each booking.
+2. Worker commission is zero during the initial pilot.
+3. No Honour Score penalty for rejecting or missing unanswered job requests.
+4. Employers cannot unilaterally reduce earned wages.
+5. Partial external payments are supported; paid amounts, outstanding wages and
+   payment confirmations are represented separately.
+6. Historical booking assignments are preserved when workers are replaced.
+7. Overnight shifts are excluded from the initial release.
+8. Worker availability expires after 24 hours unless refreshed.
+9. Durable payment, release and refund operation identifiers do not expire with
+   HTTP idempotency keys.
+10. Initial launch is controlled in one district of Odisha; the district is not
+    specified here and must not be guessed or hard-coded by Prompt 02.
+
+The owner also approved these Prompt 02 schema resolutions: use generic
+`payment_operations` as the canonical durable financial-operation table; do not
+create the duplicate legacy `escrow_release_operations`; use immutable
+`booking_assignments` and active `booking_reservations`; implement database
+ledger protections now and defer nightly verifier execution to later prompts;
+omit optional pincodes unless an existing approved specification requires them;
+and keep all business service logic outside Prompt 02. Part M takes precedence
+where it conflicts with legacy Parts D, E or F.
+
+### Prompt 02 implementation resolutions
+
+- Migration `0002_postgresql_extensions` descends directly from
+  `0001_idempotency_keys`; `0001` remains byte-for-byte owned by Prompt 01.
+  Prompt 02 currently has one linear head and uses frozen literal DDL in its
+  schema revision rather than importing live models/enums.
+- `mokama_app` is the non-owner LOGIN role (`NOINHERIT`, no superuser/database
+  creation/role creation/replication/RLS bypass privileges). Deployment sets its
+  password out of band. The migration database owner remains responsible for
+  DDL. Database-scoped downgrade revokes privileges and never drops the global
+  role.
+- Runtime receives CRUD only for ordinary mutable records; protected audit,
+  trust, payment-event and work/job history receive SELECT/INSERT only. No app
+  role receives TRUNCATE or schema DDL. `PUBLIC` grants are reviewed and revoked
+  on the protected schema objects; runtime role membership is checked in tests.
+- Ledger group/entry integrity uses deferred constraint triggers at commit to
+  require a posted group be non-empty, balanced and timestamped. Entries are
+  append-only, draft-only inserts are serialized by locking their group, and
+  posted groups are immutable. Corrections are compensating entries. This is not
+  a normal CHECK constraint and does not claim a nightly verifier is implemented.
+- Accepted assignment terms, parties, payment mode and provider snapshot are
+  immutable in the database; assignment status remains mutable for its lifecycle.
+  Escrow tranche amount, work-unit link and fee terms are immutable while
+  lifecycle/settlement counters remain mutable. Provider confirmations are never
+  synthesized by schema defaults.
+- Active reservations use finite half-open ranges and a partial GiST exclusion;
+  adjacency is allowed, inactive reservations do not block, and the database
+  rejects overlapping concurrent inserts. Job-local timezone is stored for
+  later service validation; no launch district is encoded.
+- Optional pincode fields remain only where Part D explicitly specifies them
+  (worker/employer/job address and block hint); no optional `pincodes` reference
+  table is introduced. Payment-service orchestration and nightly ledger
+  verification remain deferred.
