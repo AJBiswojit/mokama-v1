@@ -790,3 +790,150 @@ async def test_build_context_fingerprints_identity_and_body() -> None:
     assert first.request_hash == trace_only.request_hash, (
         "a trace id must not change the fingerprint, or replay would never work"
     )
+
+
+# --- audit findings: replay eligibility and reclamation of a vanished owner ---
+
+
+async def test_error_response_is_not_replayed_and_the_key_stays_usable(
+    store: IdempotencyStore,
+    sessionmaker: Any,
+    clock: FrozenClock,
+    integration_settings: Settings,
+    scope: uuid.UUID,
+) -> None:
+    """A failed operation must not pin the key to its failure.
+
+    Audit finding: ``REPLAYABLE_STATUS`` was ``range(200, 500)``, so a committed
+    4xx (a validation error, a 404, a 409) was stored as the replayable result.
+    The client then fixes its payload and retries with the same key - the natural
+    recovery for a validation error - and got the *old* error replayed forever,
+    while a *different* fingerprint correctly produced a 409. The key became a
+    dead end after any 4xx.
+
+    Correct behaviour: 4xx/5xx are not replay-eligible. Nothing is recorded, the
+    reservation is released, and the retry executes and succeeds.
+    """
+    executed: list[int] = []
+    context = _context(scope, "key-audit-4xx", {"amount": 1})
+
+    async def work_400(session: Any) -> EndpointResult:
+        executed.append(400)
+        return EndpointResult(status_code=400, body={"error": {"code": "VALIDATION_FAILED"}})
+
+    first = await context.execute(
+        store=store,
+        sessionmaker=sessionmaker,
+        work=work_400,
+        clock=clock,
+        settings=integration_settings,
+    )
+    assert first.status_code == 400
+
+    # No replay record was written, and the reservation did not survive.
+    async with sessionmaker() as session:
+        rows = (
+            await session.execute(
+                text("SELECT state FROM idempotency_keys WHERE key = :k"),
+                {"k": context.key},
+            )
+        ).all()
+    assert rows == [], "a 4xx must not be stored as a replayable response"
+
+    # The same key, same fingerprint, now succeeding: must execute, not replay.
+    async def work_201(session: Any) -> EndpointResult:
+        executed.append(201)
+        return EndpointResult(status_code=201, body={"ok": True})
+
+    second = await context.execute(
+        store=store,
+        sessionmaker=sessionmaker,
+        work=work_201,
+        clock=clock,
+        settings=integration_settings,
+    )
+    assert second.status_code == 201
+    assert executed == [400, 201], "the retry must execute rather than replay the error"
+
+    # And a successful result *is* replayable afterwards.
+    third = await context.execute(
+        store=store,
+        sessionmaker=sessionmaker,
+        work=work_201,
+        clock=clock,
+        settings=integration_settings,
+    )
+    assert third.status_code == 201
+    assert executed == [400, 201], "the successful result must replay, not re-execute"
+
+
+async def test_replayable_status_excludes_error_classes() -> None:
+    """Pin the boundary itself, so a future widening is a deliberate change."""
+    from app.core.idempotency import REPLAYABLE_STATUS
+
+    assert 200 in REPLAYABLE_STATUS
+    assert 201 in REPLAYABLE_STATUS
+    assert 302 in REPLAYABLE_STATUS
+    for status in (400, 401, 404, 409, 422, 429, 500, 503):
+        assert status not in REPLAYABLE_STATUS, f"{status} must not be replayable"
+
+
+async def test_abandoned_reservation_is_reclaimed_and_executed(
+    store: IdempotencyStore,
+    sessionmaker: Any,
+    clock: FrozenClock,
+    integration_settings: Settings,
+    scope: uuid.UUID,
+) -> None:
+    """A reservation whose owner vanished is taken over, not turned into a 409.
+
+    Audit finding: ``wait_for_completion`` called ``reserve`` (which reclaims an
+    expired lease with an ``UPDATE``) and then classified the result *without
+    committing*. The reclaim was rolled back when the session closed, so the row
+    stayed ``in_progress``; the loop re-read it, saw ``IN_PROGRESS`` again, spun to
+    its deadline, and the caller received ``IDEMPOTENCY_IN_PROGRESS`` even though
+    nobody was working. The reservation is now committed before classification.
+
+    Second half of the same finding: even when the wait *did* acquire the
+    reservation, it returned ``None`` while still owning it - a reservation nobody
+    ever commits. It now releases it so the caller's normal acquire path runs.
+    """
+    context = _context(scope, "key-audit-abandoned", {"amount": 2})
+
+    # First attempt is killed hard enough that no cleanup runs: reserve commits,
+    # then the process "dies" before the business transaction starts.
+    async with sessionmaker() as session:
+        reservation = await store.reserve(
+            session,
+            key=context.key,
+            scope=context.scope,
+            route=context.route,
+            request_hash=context.request_hash,
+        )
+        await session.commit()
+    assert reservation.acquired
+
+    # The lease expires with nobody working.
+    clock.advance(seconds=integration_settings.idempotency_lease_seconds + 1)
+
+    executed: list[str] = []
+    result = await _run_operation(
+        context=context,
+        store=store,
+        sessionmaker=sessionmaker,
+        clock=clock,
+        settings=integration_settings,
+        executed=executed,
+    )
+    assert result.status_code == 201
+    assert executed == [context.key], "the abandoned reservation must be taken over"
+
+    async with sessionmaker() as session:
+        row = (
+            await session.execute(
+                text("SELECT state, attempt FROM idempotency_keys WHERE key = :k"),
+                {"k": context.key},
+            )
+        ).first()
+    assert row is not None and row.state == "completed"
+    assert row.attempt == 1, "the takeover must be recorded as a new attempt/fencing generation"

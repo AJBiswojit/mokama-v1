@@ -109,13 +109,20 @@ MIN_KEY_LENGTH = 8
 #: or a control character that breaks log output.
 _ALLOWED_KEY = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.:+/=")
 
+#: Status codes whose response may be **stored and replayed**.
+#:
+#: 2xx and 3xx only. A 4xx/5xx is deliberately *not* replay-eligible: those carry
+#: no committed mutation, and storing one would pin the failure to the key
+#: forever. The client fixes the request and retries with the same key - the
+#: natural behaviour after a validation error - and must be allowed to succeed.
+#: Storing a 400 made that retry replay the *old* 400 while the new body had a
+#: different fingerprint, so the client could never recover with that key.
+REPLAYABLE_STATUS = range(200, 400)
+
 #: Response headers that are safe and useful to replay.
 REPLAYABLE_HEADERS: frozenset[str] = frozenset(
     {"content-type", "x-request-id", "etag", "location", "retry-after"}
 )
-
-#: Statuses worth persisting. 5xx is release-and-retry, never replay.
-REPLAYABLE_STATUS = range(200, 500)
 
 
 class ReservationOutcome(enum.StrEnum):
@@ -594,6 +601,12 @@ async def wait_for_completion(
                 route=route,
                 request_hash=request_hash,
             )
+            # Commit *before* classifying. ``reserve`` reclaims an abandoned
+            # reservation with an UPDATE, so returning without committing would
+            # roll the reclaim back: the stale row would stay in_progress until
+            # its lease lapsed again, and this loop would spin to the deadline
+            # and answer 409 while nobody was actually working. The reclaim is
+            # only real once it is committed.
             await session.commit()
         if reservation.outcome is ReservationOutcome.REPLAY:
             return ReplayResponse(
@@ -604,7 +617,19 @@ async def wait_for_completion(
         if reservation.outcome is ReservationOutcome.CONFLICT:
             raise IdempotencyConflict()
         if reservation.acquired:
-            # The previous owner vanished without completing. Execute normally.
+            # The previous owner vanished without completing, and *we* now own
+            # the reservation. Relinquish it and let the caller's ordinary
+            # acquire path (which generates its own owner token) run the work -
+            # returning here would hand back a reservation nobody commits.
+            assert reservation.owner_token is not None
+            await _safe_release(
+                store,
+                session_factory,
+                key=key,
+                scope=scope,
+                route=route,
+                owner_token=reservation.owner_token,
+            )
             return None
 
 
@@ -803,22 +828,40 @@ class IdempotencyContext:
         try:
             async with sessionmaker() as session, session.begin():
                 result = await work(session)
-                stored = await store.complete(
-                    session,
-                    key=self.key,
-                    scope=self.scope,
-                    route=self.route,
-                    owner_token=owner_token,
-                    status_code=result.status_code,
-                    body=result.body,
-                    headers=result.headers,
-                )
-                if not stored and result.status_code in REPLAYABLE_STATUS:
-                    # Another request reclaimed this reservation while we
-                    # worked. Our mutation must not commit: the reclaimer may
-                    # already have applied the same operation.
-                    raise IdempotencyInProgress(
-                        details={"reason": "reservation_reclaimed_during_execution"}
+                if result.status_code in REPLAYABLE_STATUS:
+                    stored = await store.complete(
+                        session,
+                        key=self.key,
+                        scope=self.scope,
+                        route=self.route,
+                        owner_token=owner_token,
+                        status_code=result.status_code,
+                        body=result.body,
+                        headers=result.headers,
+                    )
+                    if not stored:
+                        # Fenced out *or* the body was too large to replay.
+                        # Either way this key cannot promise "exactly once", so
+                        # the mutation must not commit: the reclaimer may already
+                        # have applied the same operation, and a replay would
+                        # return a response we never stored.
+                        raise IdempotencyInProgress(
+                            details={
+                                "reason": "reservation_not_storable",
+                                "status_code": result.status_code,
+                            }
+                        )
+                else:
+                    # Not a replay-eligible class (the operation itself failed).
+                    # Record nothing, release the reservation so the client can
+                    # retry the same key after fixing the request, and return the
+                    # error unchanged - a 4xx body is not a replayable result.
+                    await store.release(
+                        session,
+                        key=self.key,
+                        scope=self.scope,
+                        route=self.route,
+                        owner_token=owner_token,
                     )
             return result
         except BaseException:
