@@ -5,3 +5,78 @@
 
 ## V3.1 — capability evidence integration
 - Included original capability report; updated preflight, pinned observed sandbox tool versions and added service verification. Arena execution pending.
+
+## Prompt 00 — Project bootstrap (2026-12-08)
+
+First implementation entry. Environment: Arena sandbox, branch
+`arena/73cd857f-mokama-v1`, base `fe05e299`.
+
+**Repository skeleton** (Part C2): `app/{main.py,api,core,modules/*,workers,db/{models,migrations,seeds}}`,
+`tests/{unit,integration,factories}`, `scripts/`, `docker/`, `.github/workflows/`.
+All 17 domain module packages exist as documented placeholders with no business
+logic.
+
+**API** — `app/main.py`
+- `create_app()` factory with a lifespan that creates and disposes the SQLAlchemy
+  async engine and the Redis client exactly once per process.
+- Request-correlation middleware: accepts or generates `X-Request-ID`, validates
+  its length/printability, returns it on every response and binds it to logs.
+- CORS only when `ALLOWED_ORIGINS` is set; `*` is refused in production.
+- Standard error envelope for HTTP errors, validation failures and unhandled
+  exceptions.
+- `GET /healthz` — process liveness, 200 even when both dependencies are down.
+- `GET /readyz` — real PostgreSQL and Redis probes with bounded timeouts;
+  requires PostgreSQL major 16 and all four extensions; 503 on failure.
+
+**Configuration safeguards** — `app/core/config.py`
+- Production start-up is refused for `PAYMENT_MODE=MOCK`, default/short
+  `APP_SECRET`/`JWT_SECRETS`/`OTP_HMAC_SECRET`, non-empty `TEST_PHONE_NUMBERS`,
+  wildcard CORS, and `STORAGE_BACKEND=local`. All violations are reported
+  together; secret values are never echoed.
+- Comma-separated list parsing for `ALLOWED_ORIGINS`, `JWT_SECRETS`,
+  `TEST_PHONE_NUMBERS`, with E.164 validation.
+
+**Background components** — `app/workers/`
+- ARQ `WorkerSettings` with no functions, scheduler loop and outbox publisher as
+  explicit placeholders that raise rather than idle, and `describe()` output that
+  matches `/readyz` (`not_implemented`, `required: false`).
+
+**Test foundation** — `tests/`
+- 80 tests: 29 configuration-safeguard, 21 isolation-guard, 14 health/readiness
+  integration, 7 placeholder-contract, 9 repository-check.
+- `app/core/testguards.py` refuses non-test databases and Redis database 0;
+  enforced by both `tests/conftest.py` and `scripts/check_test_environment.py`.
+- Integration tests use real PostgreSQL 16.16 and Redis 6.2.14 from the sandbox,
+  and cover readiness failure for an unreachable database, an unreachable Redis,
+  both down, and a blackholed host (bounded timeout).
+
+**Build and quality**
+- `pyproject.toml`: `requires-python >=3.11,<3.13`, runtime and dev dependency
+  ranges, ruff (E/W/F/I/N/UP/B/A/C4/SIM/ASYNC/RUF/S), strict mypy for `app/`,
+  pytest config with `integration`/`unit` markers.
+- Reproducible `requirements.lock` (50 packages) and `requirements-dev.lock`
+  (111 packages) built from a clean virtualenv by `scripts/build_lock.py`;
+  pip-audit: no known vulnerabilities in either.
+- `docker/Dockerfile` (multi-stage, non-root, `/healthz` healthcheck),
+  `docker-compose.yml` (api, worker, postgres:16 with all four extensions via
+  init SQL, redis:7, minio, optional mailpit).
+- `Makefile`: up/down/logs/migrate/makemigrations/seed/test/test-unit/test-int/
+  lint/format/typecheck/audit plus `sandbox-up`, `sandbox-down`, `sandbox-env`,
+  `sandbox-verify`, `test-sandbox`, `coverage`, `docs-check`, `docker-validate`.
+- `.github/workflows/ci.yml`: Python 3.11 and 3.12 matrix with `postgres:16` and
+  `redis:7`, locked install, extension setup, isolation gate, ruff, mypy, docs
+  consistency, Docker consistency, pytest with coverage, and `pip-audit`.
+- `.pre-commit-config.yaml` with ruff, mypy, docs/Docker checks and two
+  secret/virtualenv commit guards.
+
+**Documentation**
+- `README.md` (prerequisites, both run modes, health semantics, gates, layout).
+- `docs/DECISIONS.md` — 15 Prompt 00 decisions recorded.
+- `docs/PROGRESS.md`, `docs/HANDOVER.md` — command evidence with PASS/FAIL/NOT RUN.
+
+**Not done in this prompt (explicitly deferred):** business logic, database
+schema and migrations, auth, `app/core` platform modules owned by Prompt 01
+(clock, unit of work, idempotency, rate limiting, masking, i18n, pagination),
+scheduler/worker functionality, real provider adapters. Docker build and
+`docker compose up` were not executed (no Docker in Arena). Production/staging
+deployment is unverified.

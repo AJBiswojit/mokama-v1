@@ -91,7 +91,11 @@ exclude_lines = ["pragma: no cover", "if TYPE_CHECKING:", "raise NotImplementedE
 target-version = "py311"
 line-length = 100
 src = ["app", "tests", "scripts"]
-extend-exclude = ["app/db/migrations/versions"]
+extend-exclude = [
+  "app/db/migrations/versions",
+  # Supplied working-pack script, kept byte-identical to the pack.
+  "scripts/rebuild_guide.py",
+]
 
 [tool.ruff.lint]
 select = [
@@ -117,8 +121,6 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S105", "S106", "S108", "S603", "S607"]
 "scripts/**" = ["S603", "S607"]  # controlled local tooling, not request input
-# Supplied working-pack script, kept byte-identical; not our source to reformat.
-"scripts/rebuild_guide.py" = ["E501"]
 "app/db/migrations/env.py" = ["E402"]
 
 [tool.ruff.lint.flake8-bandit]
