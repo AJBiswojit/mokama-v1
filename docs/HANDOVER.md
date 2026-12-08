@@ -1,7 +1,8 @@
 # Session handover
 
-Status: **Prompt 00 (project bootstrap) IMPLEMENTED and SANDBOX_VERIFIED.**
-CI workflow exists but has not been observed green. Prompt 01 has NOT started.
+Status: **Prompt 00 (project bootstrap) IMPLEMENTED, SANDBOX_VERIFIED and CI_VERIFIED.**
+CI run `48018653166` (pull_request) is green on all four jobs: py3.11, py3.12,
+dependency audit, workflow syntax. Prompt 01 has NOT started.
 
 ## Last task
 Prompt 00 — project bootstrap, per owner-approved plan and the corrections in the
@@ -38,6 +39,12 @@ or simply `make sandbox-up` then `make test-sandbox`.
 ```text
 $ .venv/bin/python -m pytest -q
 84 passed in 2.13s
+
+$ gh pr checks   # run 48018653166, event=pull_request
+dependency audit          pass   18s
+py3.11 / lint+types+tests pass   1m16s
+py3.12 / lint+types+tests pass   1m06s
+workflow syntax           pass
 
 $ .venv/bin/python -m pytest -q --cov=app --cov-report=term-missing
 TOTAL 554 62 88%   ... 84 passed in 2.86s
@@ -133,9 +140,13 @@ Unchanged on purpose: `docs/CAPABILITY_REPORT.md` (historical evidence),
 
 ## Open issues and limitations
 
-1. **CI not observed green.** The workflow is structurally validated only.
-   GitHub Actions run/log access is unverified in this environment
-   (docs/PREFLIGHT.md). The owner must confirm the first run on the PR.
+1. **CI is green** (run 48018653166: py3.11, py3.12, audit, workflow syntax).
+   Two defects were caught by CI and fixed: an environment-dependent
+   configuration test, and a lockfile check that required the running interpreter
+   to match the lock header. Log *blob* download is blocked by this sandbox's
+   network allowlist, so failing steps were identified from the job step list and
+   annotations rather than the raw log; the pass/fail conclusions above come from
+   the GitHub API and are real.
 2. **Docker unverified.** Dockerfile and compose are consistency-checked, never
    built. `docker build` and `docker compose up` are outstanding on the owner's
    machine or CI.

@@ -4,7 +4,7 @@ All modules are PLANNED; no code or tests supplied. Status options: PLANNED / IM
 
 | Prompt | Module | Status | Evidence |
 |---|---|---|---|
-| 00 | Project bootstrap | SANDBOX_VERIFIED | PR #2 (open, awaiting owner review); branch `arena/73cd857f-mokama-v1`; base `fe05e299`. 84 pytest passed; ruff/ruff-format/mypy clean; `/healthz` 200 and `/readyz` 200 (live) / 503 (dependency down); PostgreSQL 16.16, Redis 6.2.14, 4/4 extensions; pip-audit clean. CI workflow written but **not** observed green (see HANDOVER). No migration. |
+| 00 | Project bootstrap | CI_VERIFIED | PR #2 (open, awaiting owner review); branch `arena/73cd857f-mokama-v1`; base `fe05e299`. CI run 48018653166 (**pull_request**): all 4 jobs success — py3.11, py3.12, dependency audit, workflow syntax. Local: 84 pytest passed, ruff/ruff-format/mypy clean, `/healthz` 200 / `/readyz` 200 (live) / 503 (dependency down), PostgreSQL 16.16, Redis 6.2.14, 4/4 extensions, pip-audit clean. Docker build NOT RUN. No migration. |
 | 01 | Core platform | PLANNED | — |
 | 02 | Database schema and migrations | PLANNED | — |
 | 03 | Reference data | PLANNED | — |
@@ -170,6 +170,23 @@ legs by design. The check now accepts any interpreter in `SUPPORTED_PYTHONS`
 logs for the failing leg were only partly readable because the log blob host is
 outside this sandbox's network allowlist; the failing step was identified from
 the job's step list and job annotations instead.
+
+### CI result — PY3.11 + PY3.12 GREEN
+
+```text
+$ gh api repos/AJBiswojit/mokama-v1/actions/runs/48018653166
+run status: completed | conclusion: success | event: pull_request
+
+$ gh api .../runs/48018653166/jobs
+success  dependency audit
+success  workflow syntax
+success  py3.11 / lint+types+tests
+success  py3.12 / lint+types+tests
+```
+
+Two defects were found by CI and fixed in follow-up commits (see below). This is
+the first green pull_request run; `CI_VERIFIED` means the gates executed on
+GitHub, not that staging or production behaviour was exercised.
 
 ### Future test ownership
 
