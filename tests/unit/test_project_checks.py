@@ -101,3 +101,35 @@ def test_capability_report_is_unmodified_in_this_change() -> None:
     if result.returncode != 0:  # pragma: no cover - no origin/main available
         pytest.skip("origin/main is not available to compare against")
     assert result.stdout.strip() == "", "docs/CAPABILITY_REPORT.md was modified"
+
+
+def test_lock_check_accepts_any_supported_interpreter() -> None:
+    """A lock built on 3.11 must validate when checked from 3.12 (and vice versa).
+
+    This is exactly what CI does: one lockfile, installed on both matrix legs.
+    The regression it guards: the check used to compare against the *running*
+    interpreter and failed the 3.12 leg.
+    """
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("build_lock", ROOT / "scripts" / "build_lock.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)  # type: ignore[union-attr]
+
+    assert set(module.SUPPORTED_PYTHONS) == {"3.11", "3.12"}
+    for version in module.SUPPORTED_PYTHONS:
+        assert module._check(version) == 0, f"lockcheck failed when run as {version}"
+
+
+def test_lock_check_rejects_an_unsupported_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A lock generated for an unsupported interpreter must be refused."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("build_lock2", ROOT / "scripts" / "build_lock.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)  # type: ignore[union-attr]
+
+    monkeypatch.setattr(module, "SUPPORTED_PYTHONS", ("3.12",))
+    assert module._check("3.12") == 1

@@ -4,7 +4,7 @@ All modules are PLANNED; no code or tests supplied. Status options: PLANNED / IM
 
 | Prompt | Module | Status | Evidence |
 |---|---|---|---|
-| 00 | Project bootstrap | SANDBOX_VERIFIED | PR #2 (open, awaiting owner review); branch `arena/73cd857f-mokama-v1`; base `fe05e299`. 82 pytest passed; ruff/ruff-format/mypy clean; `/healthz` 200 and `/readyz` 200 (live) / 503 (dependency down); PostgreSQL 16.16, Redis 6.2.14, 4/4 extensions; pip-audit clean. CI workflow written but **not** observed green (see HANDOVER). No migration. |
+| 00 | Project bootstrap | SANDBOX_VERIFIED | PR #2 (open, awaiting owner review); branch `arena/73cd857f-mokama-v1`; base `fe05e299`. 84 pytest passed; ruff/ruff-format/mypy clean; `/healthz` 200 and `/readyz` 200 (live) / 503 (dependency down); PostgreSQL 16.16, Redis 6.2.14, 4/4 extensions; pip-audit clean. CI workflow written but **not** observed green (see HANDOVER). No migration. |
 | 01 | Core platform | PLANNED | — |
 | 02 | Database schema and migrations | PLANNED | — |
 | 03 | Reference data | PLANNED | — |
@@ -121,8 +121,8 @@ $ curl /readyz   -> HTTP=503   (readiness reported the outage)
 
 | Check | Result | Command output |
 |---|---|---|
-| pytest | **PASS** | `82 passed in 2.16s` |
-| coverage | **PASS** | `TOTAL 88%` (554 statements, 62 missed) |
+| pytest | **PASS** | `84 passed in 2.13s` |
+| coverage | **PASS** | `TOTAL 88%` (554 statements, 62 missed; 92 branches, 9 missed) |
 | ruff check | **PASS** | `All checks passed!` |
 | ruff format --check | **PASS** | `56 files already formatted` |
 | mypy app | **PASS** | `Success: no issues found in 40 source files` |
@@ -136,7 +136,7 @@ $ curl /readyz   -> HTTP=503   (readiness reported the outage)
 | Docker build / compose up | **NOT RUN** | Docker is not installed in Arena |
 | GitHub Actions green | **NOT RUN** | workflow pushed with the PR; run not observed in this session |
 
-### Test inventory (82)
+### Test inventory (84)
 
 | File | Tests | What it proves |
 |---|---:|---|
@@ -144,7 +144,7 @@ $ curl /readyz   -> HTTP=503   (readiness reported the outage)
 | `tests/unit/test_test_guards.py` | 21 | only test-shaped databases and Redis db 1 are accepted; `mokama_dev`, `postgres`, prod URLs refused; credentials never leaked in guard errors |
 | `tests/integration/test_health_endpoints.py` | 14 | `/healthz` 200 with everything down; `/readyz` 200 healthy, 503 for db down / redis down / both down / blackholed host; background = `not_implemented`; extensions required; request-id handling; error envelope; OpenAPI |
 | `tests/unit/test_worker_placeholders.py` | 7 | ARQ registers no functions; scheduler and outbox refuse to run; `describe()` agrees with `/readyz` |
-| `tests/unit/test_project_checks.py` | 9 | docs/Docker/CI validators pass; locks pinned, current, free of sandbox tooling; `.env` untracked; `CAPABILITY_REPORT.md` unmodified |
+| `tests/unit/test_project_checks.py` | 11 | docs/Docker/CI validators pass; locks pinned, current, free of sandbox tooling; `.env` untracked; `CAPABILITY_REPORT.md` unmodified |
 
 ### Test-environment independence (found by CI, fixed)
 
@@ -158,6 +158,18 @@ shipped defaults to named constants (`DEV_DEFAULT_APP_SECRET`,
 Verified afterwards in three environments: plain sandbox env, CI-like env
 (`APP_ENV=test` with CI secrets exported) and no-services env
 (`69 passed, 13 skipped`, integration tests skip rather than fail).
+
+### CI round 2 (lockfile currency on the 3.12 leg) — fixed
+
+`py3.11` went green. `py3.12` failed at **Lockfiles are current**:
+`build_lock.py --check` required the lock header to name the *running*
+interpreter, but one lockfile is generated on 3.11 and installed on both matrix
+legs by design. The check now accepts any interpreter in `SUPPORTED_PYTHONS`
+(3.11, 3.12) and refuses anything outside it, and two tests pin that behaviour
+(including a simulated 3.12 run and an unsupported-target rejection). CI run
+logs for the failing leg were only partly readable because the log blob host is
+outside this sandbox's network allowlist; the failing step was identified from
+the job's step list and job annotations instead.
 
 ### Future test ownership
 

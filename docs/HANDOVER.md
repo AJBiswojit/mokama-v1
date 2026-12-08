@@ -37,10 +37,10 @@ or simply `make sandbox-up` then `make test-sandbox`.
 
 ```text
 $ .venv/bin/python -m pytest -q
-82 passed in 2.16s
+84 passed in 2.13s
 
 $ .venv/bin/python -m pytest -q --cov=app --cov-report=term-missing
-TOTAL 554 62 88%   ... 82 passed in 2.87s
+TOTAL 554 62 88%   ... 84 passed in 2.86s
 
 $ .venv/bin/python -m ruff check app tests scripts
 All checks passed!

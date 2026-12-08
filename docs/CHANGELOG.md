@@ -42,8 +42,8 @@ logic.
   matches `/readyz` (`not_implemented`, `required: false`).
 
 **Test foundation** — `tests/`
-- 82 tests: 31 configuration-safeguard, 21 isolation-guard, 14 health/readiness
-  integration, 7 placeholder-contract, 9 repository-check.
+- 84 tests: 31 configuration-safeguard, 21 isolation-guard, 14 health/readiness
+  integration, 7 placeholder-contract, 11 repository-check.
 - `app/core/testguards.py` refuses non-test databases and Redis database 0;
   enforced by both `tests/conftest.py` and `scripts/check_test_environment.py`.
 - Integration tests use real PostgreSQL 16.16 and Redis 6.2.14 from the sandbox,
