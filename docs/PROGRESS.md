@@ -1,32 +1,39 @@
 # Implementation progress
 
-## Prompt 02 — schema and migrations (2026-12-08, active)
+## Prompt 02 — schema, migrations and CI failure correction (2026-12-08, active)
 
-Implementation is underway on `arena/64ab8f70-mokama-v1`; do not merge the PR or
-start Prompt 03. Prompt 01 remains the immutable migration ancestor.
+Implementation is on `arena/64ab8f70-mokama-v1`, PR #4 remains open. Do not merge
+or start Prompt 03. Prompt 01 remains the immutable migration ancestor.
 
-- ORM registry imports successfully and includes 65 tables (64 Prompt 02 domain
-  tables plus the Prompt 01 `idempotency_keys` table). Domain/table traceability
-  and constraints: `docs/SCHEMA_INVENTORY.md`.
-- Migration chain is linear: `0001_idempotency_keys` →
-  `0002_postgresql_extensions` → `e1c2efb7c74c` →
-  `0003_runtime_permissions` → `0004_schema_integrity`. The first new revision descends from Prompt 01.
-- Real PostgreSQL migration lifecycle, empty upgrade, existing Prompt 01 record
-  preservation, downgrade/re-upgrade, extension presence and Alembic drift checks
-  pass on the dedicated `mokama_migrations_test` database (23 migration tests).
-- `make ci-tests`: integration 155 passed, unit 290 passed, full suite **445
-  passed**; coverage **94.16%** (minimum 85%). Concurrency booking rejection,
-  composite FK enforcement, event-key dedupe, ledger posting/immutability, and
-  real restricted-role/PUBLIC/inherited-role checks pass.
-- Ruff check/format and full strict mypy passed; docs consistency and Docker
-  configuration validators passed. `pip-audit -r requirements.lock --strict`
-  reports no known runtime dependency vulnerabilities.
-- Outstanding: GitHub CI on the final branch, final code review, commit/push/PR,
-  and owner review. Docker build/runtime, Python 3.12 and Redis 7 execution are
-  not verified in the Arena sandbox.
-- The nightly ledger verifier and payment-service orchestration are intentionally
-  deferred. Do not report them as implemented. Provider outcomes are not
-  fabricated. No migration has been run against a production database.
+- Confirmed original CI root cause was a test URL rendering bug: `str(SQLAlchemy
+  URL)` masks the password by default (`***`). The sandbox's trust-auth PostgreSQL
+  accepted it; GitHub password-auth rejected it in
+  `test_runtime_database_role_is_real_restricted_and_non_owner`. A fresh local
+  SCRAM-auth PostgreSQL reproduced `InvalidPasswordError`; passing the `URL`
+  object directly fixes it and the restricted-role authentication test now passes.
+- CI diagnostics expose only safe test names/type/line and an allowlisted runtime
+  role stage; no assertion bodies, connection strings or credentials. The exact
+  test failure is now identifiable through GitHub check annotations despite
+  inaccessible log downloads.
+- Fresh isolated cluster: PostgreSQL 16.16, Redis 7.2.7; `mokama_test` and
+  dedicated destructive `mokama_migrations_test` owned by `mokama`, with all four
+  extensions. Host password auth uses SCRAM. A fresh first migration created
+  `mokama_app` with restricted flags; authenticated login, effective grants and
+  denial of protected DML/DDL passed. Downgrade preserves the cluster-wide role.
+- ORM registry and migrated database inventory: 65 tables (64 Prompt 02 + Prompt
+  01 `idempotency_keys`). Linear head `0004_schema_integrity`; fresh upgrade,
+  upgrade from 0001 with record preservation, downgrade/re-upgrade, explicit
+  special-constraint tests and `alembic check` pass.
+- Mandatory gates: **157 integration + 290 unit = 447 passed, 0 skipped**;
+  full coverage **94.16%** (85% floor). Includes reservation overlap/adjacency,
+  inactive rows, cross-entity FK and nullable-scope uniqueness, durable operation
+  key behavior after HTTP-key expiry, and financial-ledger lock/posting tests.
+- Ruff/format, full strict mypy, all 9 documentation checks, CI/Docker config,
+  lockfile consistency and `pip-audit -r requirements.lock --strict` pass.
+  Docker build/runtime and native Python 3.12 remain NOT RUN in Arena.
+- GitHub CI for the latest push is pending; mark CI_VERIFIED only after all
+  required checks pass on the exact current PR head. No production migration.
+  Payment service behavior and nightly ledger verification remain deferred.
 
 Status options: PLANNED / IN_PROGRESS / IMPLEMENTED / SANDBOX_VERIFIED / CI_VERIFIED / REVIEWED / MERGED / STAGING_VERIFIED / BLOCKED. Historical rows retain Prompt 00/01 evidence; Prompt 02 current state is recorded above.
 
@@ -34,7 +41,7 @@ Status options: PLANNED / IN_PROGRESS / IMPLEMENTED / SANDBOX_VERIFIED / CI_VERI
 |---|---|---|---|
 | 00 | Project bootstrap | CI_VERIFIED | PR #2 (open, awaiting owner review); branch `arena/73cd857f-mokama-v1`; base `fe05e299`. CI run 48018653166 (**pull_request**): all 4 jobs success — py3.11, py3.12, dependency audit, workflow syntax. Local: 116 pytest passed, ruff/ruff-format/mypy clean, `/healthz` 200 / `/readyz` 200 (live) / 503 (dependency down), PostgreSQL 16.16, Redis 6.2.14, 4/4 extensions, pip-audit clean. Docker build NOT RUN. No migration. |
 | 01 | Core platform | CI_VERIFIED | PR #3 left open and unmerged by the agent; see Prompt 01 evidence below. |
-| 02 | Database schema and migrations | IN_PROGRESS | Work in progress on `arena/64ab8f70-mokama-v1`; schema registry=65 tables; linear migrations in `docs/SCHEMA_INVENTORY.md`; validation incomplete. |
+| 02 | Database schema and migrations | SANDBOX_VERIFIED | PR #4 open; fresh SCRAM-auth PostgreSQL 16.16 + Redis 7.2.7, 447 passed/0 skipped at 94.16%, one Alembic head and no drift. Confirmed CI cause corrected; latest GitHub run pending before CI_VERIFIED. See this section and `docs/HANDOVER.md`. |
 | 03 | Reference data | PLANNED | — |
 | 04 | Authentication (workers and employers) | PLANNED | — |
 | 05 | Profiles, files, consents, review submission | PLANNED | — |
