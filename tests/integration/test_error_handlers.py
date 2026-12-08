@@ -24,7 +24,7 @@ from app.core.errors import (
     ValidationFailed,
     register_exception_handlers,
 )
-from app.core.request_context import RequestContextMiddleware
+from app.core.request_context import MAX_REQUEST_ID_LENGTH, RequestContextMiddleware
 from fastapi import FastAPI, HTTPException, Query
 from httpx import ASGITransport, AsyncClient
 
@@ -240,3 +240,55 @@ async def test_health_endpoints_keep_their_contract() -> None:
         assert ready.status_code == 503, "readiness must report the broken dependencies"
         body = ready.json()
         assert body["status"] != "ok"
+
+
+# --- client-supplied request id (audit finding) ---------------------------
+# `_sanitise_request_id` used to accept *any* printable string. A client could
+# therefore choose the id echoed in the response header and written into every
+# log line for the request; `<script>alert(1)</script>` passed validation and
+# appeared verbatim in the header, the JSON logs and the 400 body.
+
+
+@pytest.mark.parametrize(
+    "hostile",
+    [
+        "<script>alert(1)</script>",
+        "id with spaces",
+        "id%00null",
+        '"quoted"',
+        "id;drop",
+        # Non-ASCII never reaches the server: the HTTP client refuses to encode
+        # it, which is why the validator only has to handle ASCII payloads.
+        "id{brace}",
+    ],
+)
+async def test_client_request_id_with_unsafe_characters_is_replaced(
+    client: Any, hostile: str
+) -> None:
+    response = await client.get("/raises/app-error", headers={"X-Request-ID": hostile})
+    echoed = response.headers["x-request-id"]
+    assert echoed != hostile, f"hostile id was echoed: {hostile!r}"
+    assert echoed.isalnum(), f"replacement is not a generated hex id: {echoed!r}"
+    assert response.json()["error"]["request_id"] == echoed
+
+
+async def test_legitimate_client_request_id_is_preserved(client: Any) -> None:
+    """Sanitising must not throw away a real trace id (that defeats the purpose)."""
+    response = await client.get("/raises/app-error", headers={"X-Request-ID": "trace-7f3a:1.2"})
+    assert response.headers["x-request-id"] == "trace-7f3a:1.2"
+    assert response.json()["error"]["request_id"] == "trace-7f3a:1.2"
+
+
+async def test_oversized_client_request_id_is_replaced(client: Any) -> None:
+    too_long = "a" * (MAX_REQUEST_ID_LENGTH + 1)
+    response = await client.get("/raises/app-error", headers={"X-Request-ID": too_long})
+    assert response.headers["x-request-id"] != too_long
+    assert len(response.headers["x-request-id"]) <= MAX_REQUEST_ID_LENGTH
+
+
+async def test_body_and_header_request_id_agree_on_an_unhandled_error(client: Any) -> None:
+    """The 500 path renders body and headers in separate layers; they must agree."""
+    response = await client.get("/raises/bug")
+    assert response.status_code == 500
+    header_id = response.headers["x-request-id"]
+    assert response.json()["error"]["request_id"] == header_id

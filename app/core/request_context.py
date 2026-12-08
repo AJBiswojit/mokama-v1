@@ -87,10 +87,34 @@ def request_id_for_error(request: Request) -> str:
     return resolved
 
 
+#: Characters a client-supplied request id may contain.
+#:
+#: Deliberately narrow. The id is echoed in a response header *and* written into
+#: every log line for the request, so anything printable used to pass: a client
+#: could set ``X-Request-ID: <script>alert(1)</script>`` and that exact string
+#: appeared in the header, the JSON logs and the error body (verified during the
+#: pre-merge audit). Log-injection and downstream-XSS are the consequences, and a
+#: correlation id has no legitimate need for markup. A rejected id is replaced by
+#: a generated one rather than rejected with an error: a bad trace header must not
+#: fail a request.
+_ALLOWED_REQUEST_ID = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.:/+=@"
+)
+
+
+def is_valid_request_id(candidate: str) -> bool:
+    """Whether ``candidate`` is a safe, well-formed request id."""
+    return (
+        0 < len(candidate) <= MAX_REQUEST_ID_LENGTH
+        and candidate.isprintable()
+        and all(char in _ALLOWED_REQUEST_ID for char in candidate)
+    )
+
+
 def _sanitise_request_id(raw: str | None) -> str:
     if raw:
         candidate = raw.strip()
-        if 0 < len(candidate) <= MAX_REQUEST_ID_LENGTH and candidate.isprintable():
+        if is_valid_request_id(candidate):
             return candidate
     return uuid.uuid4().hex
 
