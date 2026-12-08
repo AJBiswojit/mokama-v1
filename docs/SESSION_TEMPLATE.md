@@ -1,14 +1,27 @@
-# Session template (paste this to start every prompt)
+# Session template (Workflow A: the agent runs tests in its own sandbox)
+
+Paste this at the start of every prompt. Replace NN with the prompt number.
 
 ```text
-You are working in this GitHub repository on a new branch named prompt-NN-short-name (create it).
+ENVIRONMENT: You are in a sandbox on a FIXED session branch (arena/...). Do not create or switch branches. Never push to main. One session = one prompt = one pull request.
 
-1. Read docs/MASTER_CONTEXT.md.
+1. Read docs/MASTER_CONTEXT.md and docs/SANDBOX.md.
 2. Read docs/prompts/PROMPT_NN.md and every file it lists under "Files to read first". Do not read other guide files unless needed.
-3. DO NOT WRITE CODE YET. First reply with a plan of at most 40 lines: files you will create or change, tables, endpoints, tests, and any assumption or question. Wait for my OK.
-4. After my OK, build it in small commits. Run the tests and linters. If you cannot run something in this environment (database, docker, redis), say exactly what you could not run.
-5. At the end give me: (a) the RAW output of the test, lint and type-check commands, not a summary, (b) the list of things you did NOT finish, (c) assumptions added to docs/DECISIONS.md, (d) an update to docs/CHANGELOG.md.
-6. Push the branch and open a pull request. Never push to main.
+3. DO NOT WRITE CODE YET. Reply with a plan of at most 40 lines: files to create or change, tables, endpoints, tests, assumptions, questions. Wait for my OK.
+4. After my OK, prepare the environment:
+   a. bash scripts/sandbox_services.sh start
+   b. eval "$(bash scripts/sandbox_services.sh env)"
+   c. python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"   (after Prompt 00 exists)
+   If the script fails, fix it, say exactly what you changed, and continue.
+5. Build in small commits and push after each one (only the repository is saved if the sandbox is recycled).
+6. Run ruff, mypy and pytest with an explicit command timeout of 600 seconds or more (the default is 30 s).
+7. Final reply must contain:
+   (a) the RAW output of the ruff, mypy and pytest commands, not a summary
+   (b) anything you did NOT finish or could NOT run in this sandbox
+   (c) assumptions added to docs/DECISIONS.md
+   (d) an update to docs/CHANGELOG.md
+   (e) the output of: gh pr checks
+8. Push and open or update the pull request.
 ```
 
-Replace NN with the prompt number. For big prompts, add: "Do only BUILD items 1 to 4 in this session."
+For big prompts add: "Do only BUILD items X to Y in this session."

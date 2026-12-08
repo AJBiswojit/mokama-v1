@@ -63,3 +63,24 @@
 | No privacy policy or consent record | Consent table with versions, language and time |
 | Hosting unclear | Docker-based deployment described in Part L |
 | Job could freeze forever | Every state that waits for a person has a timer and an exit |
+
+## A5. Working in the Arena sandbox ("Workflow A")
+
+Verified by a capability test on 7 Dec 2026 (raw evidence in `docs/CAPABILITY_REPORT.md`):
+
+| Works | Does not work or differs | Still unknown |
+|---|---|---|
+| Shell, git, `gh` (push and PR with no permission prompt) | **Docker is not installed** | Total session length |
+| pip and npm installs (PyPI, npm, GitHub reachable) | `apt-get` is blocked (Debian mirrors unreachable) | Usage limits and credits |
+| PostgreSQL 16.16 (embedded via npm) with pgcrypto, btree_gist, pg_trgm, citext, exclusion constraint, `SKIP LOCKED`, asyncpg and SQLAlchemy async | Python is **3.11.2**, not 3.12 | Whether files outside the repo survive a recycled sandbox |
+| Redis 6.2.14 via `redislite` (ping, set, get) | Redis is **6.2**, not 7 | Whether CI run logs can be downloaded |
+| Default command timeout 30 s, up to 1800 s if you set it | Branch name is fixed per session (`arena/...`); cannot create `capability-test` | |
+
+**Rules that follow from this:**
+1. One session = one prompt = one pull request on the fixed session branch. Never push to `main`.
+2. Start services with `bash scripts/sandbox_services.sh start`, then `eval "$(bash scripts/sandbox_services.sh env)"`. Nothing in the tests may need Docker.
+3. Code must run on Python 3.11 and 3.12, and on Redis 6.2 and 7. CI (Python 3.11 and 3.12, Postgres 16, Redis 7) is the final gate.
+4. Only the repository is saved between sessions. Recreate the virtual environment and services at the start of each session (about a minute). Push often.
+5. Pass an explicit timeout (600 s or more) for test runs and migrations.
+6. Load tests, chaos tests, backup-restore drills and real-provider contract tests are written in the sandbox but **run on your own machine or staging**.
+7. Real SMS, payment and AI providers are not reachable from the sandbox. Tests use fakes only, which the guide already requires.

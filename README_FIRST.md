@@ -1,5 +1,7 @@
-# MoKama backend: working pack
+# MoKama backend: working pack (v2, sandbox-ready)
 
-Copy this whole folder into the root of your GitHub repo and commit it to main. Then follow docs/SESSION_TEMPLATE.md for each prompt in docs/INDEX.md order.
+1. Copy this folder's contents into the root of your GitHub repo and commit to main.
+2. Follow docs/SESSION_TEMPLATE.md for each prompt, in the order shown in docs/INDEX.md.
+3. docs/FULL_GUIDE_for_humans.md is the complete single-file guide for you to read.
 
-The full single-file guide is MoKama_Backend_Master_Build_Guide.md (keep a copy for your own reading).
+Note: docs/CAPABILITY_REPORT.md is created by the capability-test pull request. Merge that PR first, or copy the report in.

@@ -1,6 +1,7 @@
 <!-- Session wrapper: see docs/SESSION_TEMPLATE.md -->
 **Files to read first (only these, not the whole guide):**
 - `docs/MASTER_CONTEXT.md`
+- `docs/SANDBOX.md`
 - `docs/guide/PART_A_read_first.md`
 - `docs/guide/PART_F_escrow.md`
 
@@ -11,6 +12,8 @@
 
 ```text
 TASK: Implement the real adapter for the provider I have been approved with: [PROVIDER NAME HERE].
+
+ENVIRONMENT NOTE: the sandbox cannot reach payment provider hosts, so sandbox contract tests are written and marked integration but RUN by me on my own machine.
 
 BEFORE CODING
 1. Read the provider's CURRENT official documentation for: vendor/linked-account creation and KYC, order creation with split and deferred/held settlement, releasing or changing the settlement date, refunds (before and after release), webhooks and signature verification, sandbox setup, rate limits, and the maximum hold period.

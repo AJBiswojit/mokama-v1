@@ -1,6 +1,7 @@
 <!-- Session wrapper: see docs/SESSION_TEMPLATE.md -->
 **Files to read first (only these, not the whole guide):**
 - `docs/MASTER_CONTEXT.md`
+- `docs/SANDBOX.md`
 - `docs/guide/PART_D_database.md`
 - `docs/guide/PART_G_api.md`
 - `docs/guide/APPENDICES.md`

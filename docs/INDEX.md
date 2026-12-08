@@ -1,7 +1,7 @@
 # Index
 
 ## Always
-- `docs/MASTER_CONTEXT.md`, `docs/SESSION_TEMPLATE.md`
+- `docs/MASTER_CONTEXT.md`, `docs/SANDBOX.md`, `docs/SESSION_TEMPLATE.md`
 
 ## Guide parts
 - `docs/guide/APPENDICES.md`

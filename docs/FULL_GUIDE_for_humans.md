@@ -1,5 +1,5 @@
 # MoKama Backend: Master Build Guide and Prompts
-**Stack:** Python 3.12 · FastAPI · PostgreSQL 16 · Redis · Escrow-style payments
+**Stack:** Python 3.11+ (3.12 in production) · FastAPI · PostgreSQL 16 · Redis · Escrow-style payments
 **Goal:** Build the complete MoKama backend from scratch, one safe step at a time, using master prompts you paste into an AI coding tool (Claude Code or similar).
 
 ---
@@ -87,6 +87,27 @@
 | Hosting unclear | Docker-based deployment described in Part L |
 | Job could freeze forever | Every state that waits for a person has a timer and an exit |
 
+## A5. Working in the Arena sandbox ("Workflow A")
+
+Verified by a capability test on 7 Dec 2026 (raw evidence in `docs/CAPABILITY_REPORT.md`):
+
+| Works | Does not work or differs | Still unknown |
+|---|---|---|
+| Shell, git, `gh` (push and PR with no permission prompt) | **Docker is not installed** | Total session length |
+| pip and npm installs (PyPI, npm, GitHub reachable) | `apt-get` is blocked (Debian mirrors unreachable) | Usage limits and credits |
+| PostgreSQL 16.16 (embedded via npm) with pgcrypto, btree_gist, pg_trgm, citext, exclusion constraint, `SKIP LOCKED`, asyncpg and SQLAlchemy async | Python is **3.11.2**, not 3.12 | Whether files outside the repo survive a recycled sandbox |
+| Redis 6.2.14 via `redislite` (ping, set, get) | Redis is **6.2**, not 7 | Whether CI run logs can be downloaded |
+| Default command timeout 30 s, up to 1800 s if you set it | Branch name is fixed per session (`arena/...`); cannot create `capability-test` | |
+
+**Rules that follow from this:**
+1. One session = one prompt = one pull request on the fixed session branch. Never push to `main`.
+2. Start services with `bash scripts/sandbox_services.sh start`, then `eval "$(bash scripts/sandbox_services.sh env)"`. Nothing in the tests may need Docker.
+3. Code must run on Python 3.11 and 3.12, and on Redis 6.2 and 7. CI (Python 3.11 and 3.12, Postgres 16, Redis 7) is the final gate.
+4. Only the repository is saved between sessions. Recreate the virtual environment and services at the start of each session (about a minute). Push often.
+5. Pass an explicit timeout (600 s or more) for test runs and migrations.
+6. Load tests, chaos tests, backup-restore drills and real-provider contract tests are written in the sandbox but **run on your own machine or staging**.
+7. Real SMS, payment and AI providers are not reachable from the sandbox. Tests use fakes only, which the guide already requires.
+
 ---
 
 # PART B: MASTER CONTEXT PROMPT
@@ -100,8 +121,8 @@ PRODUCT
 MoKama connects daily-wage workers with employers in rural and semi-urban India (launch: Odisha). Employers post jobs, find workers, send a job request (10-minute window), the worker accepts, the employer funds the work into escrow, the work happens (per-day or per-hour), the employer approves, and the money is released to the worker. Both sides carry an Honour Score (0-100). Admins approve accounts and settle disputes. An AI layer provides voice input in Odia/Hindi and admin assistants.
 
 TECH STACK (do not change without asking)
-- Python 3.12, FastAPI (async), Pydantic v2, SQLAlchemy 2.0 async with asyncpg, Alembic
-- PostgreSQL 16 (extensions: pgcrypto, btree_gist, pg_trgm), Redis 7
+- Python 3.11+ (code must run on 3.11 AND 3.12; CI and production use 3.12; do not use 3.12-only syntax), FastAPI (async), Pydantic v2, SQLAlchemy 2.0 async with asyncpg, Alembic
+- PostgreSQL 16 (extensions: pgcrypto, btree_gist, pg_trgm, citext), Redis 7 in production and CI (code must also work on Redis 6.2: no Redis-7-only commands or options)
 - Background worker: ARQ (async) for jobs; a database-backed scheduler for deadlines
 - httpx for outbound calls, structlog for logs, pytest + pytest-asyncio for tests, ruff + mypy for quality
 - Docker and docker-compose for local run
@@ -1036,13 +1057,14 @@ TASK: Create the MoKama backend repository skeleton exactly as described in Part
 
 BUILD
 1. Folder structure from C2 with empty package files and docs/DECISIONS.md, docs/CHANGELOG.md.
-2. pyproject.toml with Python 3.12 and pinned dependency ranges: fastapi, uvicorn[standard], pydantic v2, pydantic-settings, sqlalchemy[asyncio] 2.x, asyncpg, alembic, redis, arq, httpx, structlog, argon2-cffi, pyjwt, pyotp, boto3 (or aiobotocore), python-multipart, orjson. Dev: pytest, pytest-asyncio, pytest-cov, factory-boy, freezegun or time-machine, ruff, mypy, pip-audit, locust.
+2. pyproject.toml with requires-python >=3.11 (CI tests both 3.11 and 3.12) and pinned dependency ranges: fastapi, uvicorn[standard], pydantic v2, pydantic-settings, sqlalchemy[asyncio] 2.x, asyncpg, alembic, redis, arq, httpx, structlog, argon2-cffi, pyjwt, pyotp, boto3 (or aiobotocore), python-multipart, orjson. Dev: pytest, pytest-asyncio, pytest-cov, factory-boy, freezegun or time-machine, ruff, mypy, pip-audit, locust.
 3. docker/Dockerfile (multi-stage, non-root user), docker-compose.yml with services: api, worker, postgres:16 (with extensions pgcrypto, btree_gist, pg_trgm, citext created by an init script), redis:7, minio, mailpit (optional). Healthchecks on all.
 4. .env.example listing every variable in Part C5 with safe dev defaults and comments.
 5. Makefile targets: up, down, logs, migrate, makemigrations, seed, test, test-unit, test-int, lint, format, typecheck, audit.
 6. ruff + mypy (strict for app/), pre-commit config, .github/workflows/ci.yml that runs lint, mypy, tests with postgres and redis services, pip-audit.
 7. app/main.py with create_app(), lifespan hooks, GET /healthz (always 200 if process is up) and GET /readyz (checks database, redis; scheduler heartbeat check added later).
 8. README.md with: prerequisites, make up, how to run tests, how to open the API docs.
+9. Sandbox support (no Docker available in some environments): keep scripts/sandbox_services.sh (already provided in the repo; fix it if it breaks and explain the fix), add Makefile targets sandbox-up, sandbox-down, sandbox-env and test-sandbox, make every test read DATABASE_URL and REDIS_URL from the environment, and never require Docker or testcontainers inside tests. docker-compose stays for local machines and CI. CI matrix: Python 3.11 and 3.12, services postgres:16 and redis:7.
 
 CONSTRAINTS: no business logic yet. Do not add packages outside the list without writing the reason in docs/DECISIONS.md.
 ```
@@ -1173,7 +1195,7 @@ TASK: Build profiles, file uploads, consents, verification documents, and the su
 BUILD
 1. Worker and employer profile services and endpoints (G2). Validation: name 2-80 chars, date of birth must prove age >= 18 (reject otherwise with a clear code AGE_NOT_ELIGIBLE and do NOT store the date), up to 3 trades, location must be a valid state/district/block chain, pincode 6 digits.
 2. profile_completeness calculation (documented in code and tested).
-3. Files: POST /me/files/presign returns a presigned upload to private object storage. Enforce content type allowlist (jpeg, png, webp, pdf), max size from MAX_UPLOAD_MB, random storage keys. POST /complete verifies size and sha256, strips image metadata, marks scanned_status (hook for an antivirus scanner; default "skipped" in dev). Downloads only through short-lived presigned URLs, only for the owner or an admin with permission (audit-log every admin view of a document).
+3. Files: POST /me/files/presign returns a presigned upload to private object storage. Enforce content type allowlist (jpeg, png, webp, pdf), max size from MAX_UPLOAD_MB, random storage keys. POST /complete verifies size and sha256, strips image metadata, marks scanned_status (hook for an antivirus scanner; default "skipped" in dev). Downloads only through short-lived presigned URLs, only for the owner or an admin with permission (audit-log every admin view of a document). Put storage behind an interface with two adapters: S3Storage (production; MinIO in Docker dev) and LocalFilesystemStorage (used when S3_ENDPOINT is unset, in tests, and in sandboxes without Docker; presigned URLs become short-lived signed URLs served by a dev-only route). Tests use LocalFilesystemStorage.
 4. Consents: record notice version, language, timestamp, hashed IP. Required before submit: privacy_notice and terms. Support withdrawal. Consent notices must be separate records, never bundled (Part J3).
 5. Verification documents (labour card, e-Shram, GST, other). NEVER accept or store Aadhaar numbers: reject uploads or fields typed aadhaar and document this in the API errors.
 6. POST /me/submit-for-review: checks E10 required fields, then runs auto-pass rules (E1). Pass -> role_status active and user status active. Otherwise -> under_review, create the admin approval record, schedule APPROVAL_QUEUE_SLA_20H and _24H timers.
@@ -1519,6 +1541,8 @@ TESTS: consent gating, export completeness and isolation, deletion blockers, ano
 ```text
 TASK: Implement the real adapter for the provider I have been approved with: [PROVIDER NAME HERE].
 
+ENVIRONMENT NOTE: the sandbox cannot reach payment provider hosts, so sandbox contract tests are written and marked integration but RUN by me on my own machine.
+
 BEFORE CODING
 1. Read the provider's CURRENT official documentation for: vendor/linked-account creation and KYC, order creation with split and deferred/held settlement, releasing or changing the settlement date, refunds (before and after release), webhooks and signature verification, sandbox setup, rate limits, and the maximum hold period.
 2. Write docs/PROVIDER_NOTES.md listing: the exact endpoints you will call, the maximum hold period, fees, KYC requirements for UPI vs bank vendors, webhook event names and their mapping to our normalised events, and every point you are unsure about. If the documentation is unclear on any point, STOP and list the questions instead of guessing.
@@ -1541,6 +1565,8 @@ DO NOT change any job, work, or dispute code. Only the adapter, the factory, con
 
 ```text
 TASK: Harden the system and prove it under load.
+
+ENVIRONMENT NOTE: the Arena sandbox has only 2 vCPUs and about 4 GB RAM, so load, chaos and backup-restore tests must be written here but RUN on my own machine or staging. Say clearly in your report which tests you could not run in the sandbox.
 
 BUILD
 1. Security review against Part J: write docs/SECURITY_REVIEW.md with each item marked pass/fail and fix every fail. Run pip-audit and fix or document findings. Add security headers, strict CORS, body size limits, request timeouts, and a global exception handler that never leaks stack traces.

@@ -1,6 +1,7 @@
 <!-- Session wrapper: see docs/SESSION_TEMPLATE.md -->
 **Files to read first (only these, not the whole guide):**
 - `docs/MASTER_CONTEXT.md`
+- `docs/SANDBOX.md`
 - `docs/guide/PART_J_security_privacy.md`
 - `docs/guide/PART_K_testing.md`
 - `docs/guide/PART_L_deployment.md`
@@ -12,6 +13,8 @@
 
 ```text
 TASK: Harden the system and prove it under load.
+
+ENVIRONMENT NOTE: the Arena sandbox has only 2 vCPUs and about 4 GB RAM, so load, chaos and backup-restore tests must be written here but RUN on my own machine or staging. Say clearly in your report which tests you could not run in the sandbox.
 
 BUILD
 1. Security review against Part J: write docs/SECURITY_REVIEW.md with each item marked pass/fail and fix every fail. Run pip-audit and fix or document findings. Add security headers, strict CORS, body size limits, request timeouts, and a global exception handler that never leaks stack traces.
