@@ -61,6 +61,15 @@ class StorageBackend(enum.StrEnum):
     S3 = "s3"
 
 
+#: Anything shorter than this cannot be a real secret for HS256 tokens.
+MIN_SECRET_LENGTH = 32
+
+#: The development defaults shipped in .env.example and used as field defaults.
+#: They are named constants so tests can assert on them without reading the
+#: ambient environment, and so the production validator can reject them by value.
+DEV_DEFAULT_APP_SECRET = "mokama-dev-only-secret-0000000000000000"  # noqa: S105 - public placeholder
+DEV_DEFAULT_OTP_HMAC_SECRET = "mokama-dev-only-otp-hmac-000000000000000"  # noqa: S105
+
 #: Secrets that the pack itself ships as examples. Seeing any of them in
 #: production means the operator copied .env.example and forgot to rotate.
 DEFAULT_SECRET_VALUES: frozenset[str] = frozenset(
@@ -78,13 +87,10 @@ DEFAULT_SECRET_VALUES: frozenset[str] = frozenset(
         "your-secret-here",
         "replace-me",
         # The shipped development defaults are explicitly unsafe.
-        "mokama-dev-only-secret-0000000000000000",
-        "mokama-dev-only-otp-hmac-000000000000000",
+        DEV_DEFAULT_APP_SECRET,
+        DEV_DEFAULT_OTP_HMAC_SECRET,
     }
 )
-
-#: Anything shorter than this cannot be a real secret for HS256 tokens.
-MIN_SECRET_LENGTH = 32
 
 
 def _looks_like_default_secret(value: str) -> bool:
@@ -113,7 +119,7 @@ class Settings(BaseSettings):
     # --- App (Part C5) -----------------------------------------------------
     app_env: AppEnv = AppEnv.DEV
     app_name: str = "MoKama API"
-    app_secret: SecretStr = SecretStr("mokama-dev-only-secret-0000000000000000")
+    app_secret: SecretStr = SecretStr(DEV_DEFAULT_APP_SECRET)
     allowed_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
     log_level: str = "INFO"
     request_id_header: str = "X-Request-ID"
@@ -132,7 +138,7 @@ class Settings(BaseSettings):
 
     # --- Auth (subset needed by the safeguards) ----------------------------
     jwt_secrets: Annotated[list[str], NoDecode] = Field(default_factory=list)
-    otp_hmac_secret: SecretStr = SecretStr("mokama-dev-only-otp-hmac-000000000000000")
+    otp_hmac_secret: SecretStr = SecretStr(DEV_DEFAULT_OTP_HMAC_SECRET)
     access_ttl_seconds: int = Field(default=900, gt=0)
     refresh_ttl_days: int = Field(default=30, gt=0)
     #: Development/test only. Part C5: the app must refuse to start in prod

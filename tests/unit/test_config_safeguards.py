@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 from app.core.config import (
     DEFAULT_SECRET_VALUES,
+    DEV_DEFAULT_APP_SECRET,
+    DEV_DEFAULT_OTP_HMAC_SECRET,
     MIN_SECRET_LENGTH,
     AppEnv,
     ConfigurationError,
@@ -60,11 +64,36 @@ def test_production_rejects_default_or_short_app_secret(secret: str) -> None:
     assert "APP_SECRET" in str(excinfo.value)
 
 
-def test_production_rejects_default_app_secret_used_by_dev_defaults() -> None:
-    """The shipped dev default must never survive into production."""
-    default_secret = Settings(_env_file=None).app_secret.get_secret_value()  # type: ignore[call-arg]
-    with pytest.raises(ConfigurationError):
-        prod_settings(app_secret=default_secret)
+def test_production_rejects_the_shipped_development_secrets() -> None:
+    """The values in .env.example must never survive into production.
+
+    Asserted against the named constants, not against ``Settings()``, so the test
+    is independent of whatever APP_SECRET happens to be exported in CI or locally.
+    """
+    with pytest.raises(ConfigurationError) as app_exc:
+        prod_settings(app_secret=DEV_DEFAULT_APP_SECRET)
+    assert "APP_SECRET" in str(app_exc.value)
+
+    with pytest.raises(ConfigurationError) as otp_exc:
+        prod_settings(otp_hmac_secret=DEV_DEFAULT_OTP_HMAC_SECRET)
+    assert "OTP_HMAC_SECRET" in str(otp_exc.value)
+
+
+def test_dev_default_constants_are_the_field_defaults() -> None:
+    """Guard the constants against drifting away from the actual defaults."""
+    env = {"_env_file": None}
+    defaults = Settings(**env)  # type: ignore[arg-type]
+    # An exported APP_SECRET would mask the field default, so compare only when
+    # the environment does not override it.
+    if not os.environ.get("APP_SECRET"):
+        assert defaults.app_secret.get_secret_value() == DEV_DEFAULT_APP_SECRET
+    if not os.environ.get("OTP_HMAC_SECRET"):
+        assert defaults.otp_hmac_secret.get_secret_value() == DEV_DEFAULT_OTP_HMAC_SECRET
+
+
+def test_dev_default_secrets_are_registered_as_unsafe_values() -> None:
+    assert DEV_DEFAULT_APP_SECRET in DEFAULT_SECRET_VALUES
+    assert DEV_DEFAULT_OTP_HMAC_SECRET in DEFAULT_SECRET_VALUES
 
 
 def test_production_requires_jwt_secrets() -> None:

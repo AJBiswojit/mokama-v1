@@ -4,7 +4,7 @@ All modules are PLANNED; no code or tests supplied. Status options: PLANNED / IM
 
 | Prompt | Module | Status | Evidence |
 |---|---|---|---|
-| 00 | Project bootstrap | SANDBOX_VERIFIED | PR #2 (open, awaiting owner review); branch `arena/73cd857f-mokama-v1`; base `fe05e299`. 80 pytest passed; ruff/ruff-format/mypy clean; `/healthz` 200 and `/readyz` 200 (live) / 503 (dependency down); PostgreSQL 16.16, Redis 6.2.14, 4/4 extensions; pip-audit clean. CI workflow written but **not** observed green (see HANDOVER). No migration. |
+| 00 | Project bootstrap | SANDBOX_VERIFIED | PR #2 (open, awaiting owner review); branch `arena/73cd857f-mokama-v1`; base `fe05e299`. 82 pytest passed; ruff/ruff-format/mypy clean; `/healthz` 200 and `/readyz` 200 (live) / 503 (dependency down); PostgreSQL 16.16, Redis 6.2.14, 4/4 extensions; pip-audit clean. CI workflow written but **not** observed green (see HANDOVER). No migration. |
 | 01 | Core platform | PLANNED | — |
 | 02 | Database schema and migrations | PLANNED | — |
 | 03 | Reference data | PLANNED | — |
@@ -121,8 +121,8 @@ $ curl /readyz   -> HTTP=503   (readiness reported the outage)
 
 | Check | Result | Command output |
 |---|---|---|
-| pytest | **PASS** | `80 passed in 2.14s` |
-| coverage | **PASS** | `TOTAL 88%` (552 statements, 63 missed) |
+| pytest | **PASS** | `82 passed in 2.16s` |
+| coverage | **PASS** | `TOTAL 88%` (554 statements, 62 missed) |
 | ruff check | **PASS** | `All checks passed!` |
 | ruff format --check | **PASS** | `56 files already formatted` |
 | mypy app | **PASS** | `Success: no issues found in 40 source files` |
@@ -136,15 +136,28 @@ $ curl /readyz   -> HTTP=503   (readiness reported the outage)
 | Docker build / compose up | **NOT RUN** | Docker is not installed in Arena |
 | GitHub Actions green | **NOT RUN** | workflow pushed with the PR; run not observed in this session |
 
-### Test inventory (80)
+### Test inventory (82)
 
 | File | Tests | What it proves |
 |---|---:|---|
-| `tests/unit/test_config_safeguards.py` | 29 | MOCK, default/short secrets, missing JWT secrets, wildcard CORS, test phone numbers and local storage are refused in prod; all problems reported together; secrets never echoed; dev/test unaffected |
+| `tests/unit/test_config_safeguards.py` | 31 | MOCK, default/short secrets, missing JWT secrets, wildcard CORS, test phone numbers and local storage are refused in prod; all problems reported together; secrets never echoed; dev/test unaffected |
 | `tests/unit/test_test_guards.py` | 21 | only test-shaped databases and Redis db 1 are accepted; `mokama_dev`, `postgres`, prod URLs refused; credentials never leaked in guard errors |
 | `tests/integration/test_health_endpoints.py` | 14 | `/healthz` 200 with everything down; `/readyz` 200 healthy, 503 for db down / redis down / both down / blackholed host; background = `not_implemented`; extensions required; request-id handling; error envelope; OpenAPI |
 | `tests/unit/test_worker_placeholders.py` | 7 | ARQ registers no functions; scheduler and outbox refuse to run; `describe()` agrees with `/readyz` |
 | `tests/unit/test_project_checks.py` | 9 | docs/Docker/CI validators pass; locks pinned, current, free of sandbox tooling; `.env` untracked; `CAPABILITY_REPORT.md` unmodified |
+
+### Test-environment independence (found by CI, fixed)
+
+The first CI run failed in this step because
+`test_production_rejects_default_app_secret_used_by_dev_defaults` read the *ambient*
+environment (`Settings()`) to discover the shipped default secret; CI exports
+`APP_SECRET`, so the test saw a rotated value and could not fail as intended.
+That was a genuine test defect, not an environment problem. Fixed by promoting the
+shipped defaults to named constants (`DEV_DEFAULT_APP_SECRET`,
+`DEV_DEFAULT_OTP_HMAC_SECRET`) that both the validator and the tests reference.
+Verified afterwards in three environments: plain sandbox env, CI-like env
+(`APP_ENV=test` with CI secrets exported) and no-services env
+(`69 passed, 13 skipped`, integration tests skip rather than fail).
 
 ### Future test ownership
 
