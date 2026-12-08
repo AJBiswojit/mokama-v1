@@ -232,11 +232,11 @@ up via `scripts/sandbox_services.sh`.
 |---|---|---|
 | Fixtures/types | `ruff check app tests scripts` | **PASS** |
 | Formatting | `ruff format --check app tests scripts` | **PASS** (80 files) |
-| Strict typing | `mypy` (declared scope: `app`, `scripts`, `tests`) | **PASS** (81 files) |
+| Strict typing | `mypy` — declared scope, and now the *enforced* scope in CI too | **PASS** (81 files) |
 | Typing (CI form) | `mypy app` | **PASS** (50 files) |
 | Integration gate | `pytest -m integration` | **PASS** |
 | Unit gate | `pytest -m unit` | **PASS** |
-| Full + coverage | `pytest --cov=app --cov-fail-under=85` | **PASS — 91.09%** |
+| Full + coverage | `pytest --cov=app --cov-fail-under=85` | **PASS — 91.04%** |
 | Migration upgrade | `alembic upgrade head` on empty DB | **PASS** |
 | Migration downgrade | `alembic downgrade base` | **PASS** (schema fully removed) |
 | Migration drift | `alembic check` | **PASS** (no pending changes) |
@@ -248,7 +248,7 @@ up via `scripts/sandbox_services.sh`.
 | `docker build` / `compose up` | — | **NOT RUN** (no Docker in Arena) |
 | Production deployment | — | **NOT VERIFIED** |
 
-### Test inventory — 385 passed, 2 skipped
+### Test inventory — 408 passed, 2 skipped (after pre-merge audit)
 
 | Suite | Tests | Covers |
 |---|---|---|
@@ -256,15 +256,15 @@ up via `scripts/sandbox_services.sh`.
 | `tests/unit/test_config_safeguards.py` | 22 | Prompt 00 safeguards (preserved) |
 | `tests/unit/test_errors_envelope.py` | 31 | envelope shape, no secret leakage |
 | `tests/unit/test_i18n.py` | 25 | en/hi/or key parity, no human-review claim |
-| `tests/unit/test_clock_pagination_security.py` | 51 | clock, cursors, Argon2id, randomness |
+| `tests/unit/test_clock_pagination_security.py` | 53 | clock, cursors, Argon2id, randomness |
 | `tests/unit/test_log_masking.py` | 21 | nested redaction incl. exception payloads |
 | `tests/unit/test_redaction.py` | 19 | DSN/URL/PII masking (Prompt 00) |
-| `tests/integration/test_uow_postgres.py` | 19 | transaction semantics on real PostgreSQL |
-| `tests/integration/test_idempotency_postgres.py` | 30 | reservation, fencing, replay, crashes |
+| `tests/integration/test_uow_postgres.py` | 22 | transaction semantics on real PostgreSQL |
+| `tests/integration/test_idempotency_postgres.py` | 33 | reservation, fencing, replay, crashes |
 | `tests/integration/test_ratelimit_redis.py` | 18 | sliding window, concurrency, outage |
-| `tests/integration/test_ratelimit_dependency.py` | 6 | FastAPI dependency path, headers, 503 |
-| `tests/integration/test_error_handlers.py` | 15 | every handler stamps `X-Request-ID` |
-| `tests/integration/test_migrations.py` | 9 | upgrade/downgrade/drift/constraints |
+| `tests/integration/test_ratelimit_dependency.py` | 9 | FastAPI dependency path, headers, 503 |
+| `tests/integration/test_error_handlers.py` | 24 | every handler stamps `X-Request-ID` |
+| `tests/integration/test_migrations.py` | 11 | upgrade/downgrade/drift/constraints |
 | `tests/integration/test_durable_key_contract.py` | 2 skipped | `future_contract` (Prompt 02/13 tables) |
 | remaining Prompt 00 suites | 64 | unchanged |
 
@@ -288,7 +288,7 @@ Prompt 13 create the operation tables.
 ### Order independence
 
 The full suite was run three times in different file orders (default; migrations
-last; migrations first) → **385 passed, 2 skipped** every time. This caught a
+last; migrations first) → **408 passed, 2 skipped** every time. This caught a
 real leak: a test-only scratch table was created but never dropped, which broke
 the migration tests whenever they ran afterwards. It is now fixture-scoped.
 
@@ -334,3 +334,58 @@ unverified in Arena.
 - Redis 7 compatibility is by code inspection and Lua API choice; only Redis
   6.2.14 is available in this sandbox.
 - Python 3.12 is exercised by CI, not in this sandbox (3.11.2).
+
+
+## Prompt 01 — pre-merge audit (2026-12-08)
+
+Adversarial review of PR #3 against real PostgreSQL 16.16 and Redis 6.2.14.
+Status: the implementation was accepted provisionally; this pass looked for what
+the suite was **not** testing.
+
+### Defects found and corrected — 5
+
+| # | Severity | Defect | Evidence |
+|---|---|---|---|
+| 1 | **Critical** | `client_ip` trusted the left-most `X-Forwarded-For` unconditionally | 12/12 requests admitted against a limit of 5 (OTP, fail-closed) |
+| 2 | **High** | Committed 4xx stored and replayed; validation error bricked the key | `first 400 -> retry 400`, then after the fix `retry 201` |
+| 3 | **High** | `wait_for_completion` reclaimed without committing; false `IDEMPOTENCY_IN_PROGRESS` | abandoned reservation → 409 despite no active owner |
+| 4 | **Medium** | Client `X-Request-ID: <script>alert(1)</script>` reflected into header, logs and body | echoed verbatim before the fix; replaced after |
+| 5 | **Medium** | CI ran `mypy app` while config declared `app, scripts, tests` | 25 errors outside `app/` were unenforced |
+
+Two further correctness gaps were closed as required behaviour rather than bugs:
+cursors can now bind a caller, and "commit exactly once" is asserted by counting
+SQLAlchemy `commit` events (state-only assertions cannot see a double commit).
+
+### What was verified rather than assumed
+
+| Area | Evidence |
+|---|---|
+| Crash after commit | retried request replayed 201; business work executed **1×** for 2 attempts |
+| Crash mid-transaction | table created inside the transaction rolled back; no reservation row left |
+| Oversized response | 201 with a 256 KB+ body → mutation rolled back, reservation released, no replay record |
+| Idempotency concurrency | 2 simultaneous reservations → 1 acquired, 1 in-progress |
+| Rate limiting | 40 parallel hits across **two independent Redis clients**, limit 10 → exactly 10 admitted |
+| Rate-limit memory | ZSET never exceeded the limit; 50 denied requests left the set at 10 entries |
+| Rate-limit keys | `mokama:rl:otp_request:f3a47ce5...` — phone number absent |
+| Retry-After | 60 s for a 60 s window; key TTL 61 000 ms |
+| Log redaction | 9 secret classes redacted from real emitted JSON lines; `timed out after 5s` and a safe field preserved |
+| Error correlation | `/boom`, `/bad`, `/missing` → body id == header id; no internal detail in the 500 body |
+| Config guards | 7 production-bypass attempts all refused; RECORD_ONLY accepted; no secret echoed |
+| Migration | upgrade → downgrade → upgrade on empty DB; `alembic check` clean; scratch-table leak separated from schema change |
+| Skip mechanism | `--strict-markers` plus a test pinning the deferral to exactly 2 registered contract tests |
+
+### Final gate matrix (post-audit)
+
+| Gate | Result |
+|---|---|
+| ruff check + format | **PASS** (80 files) |
+| mypy, declared scope | **PASS** (81 files) |
+| `pytest -m integration` | **PASS** — 124 passed, 2 skipped |
+| `pytest -m unit` | **PASS** — 269 passed |
+| full suite + coverage floor | **PASS** — 408 passed, 2 skipped, **91.04%** |
+| migration upgrade/downgrade/check | **PASS** |
+| pip-audit | **PASS** (no known vulnerabilities) |
+| docs / CI-shape / Docker-shape | **PASS** |
+| order independence (3 orders) | **PASS** — same result each time |
+| GitHub CI on final SHA | recorded after push |
+| `docker build` / production deploy | **NOT RUN / NOT VERIFIED** |

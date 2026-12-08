@@ -180,3 +180,35 @@ Migration revision `0001_idempotency_keys`; upgrade/downgrade/`alembic check`
 verified against a real PostgreSQL 16. Pull request #3 against `main`, not merged.
 CI: 8/8 jobs green on `d0e19f3` (py3.11, py3.12, dependency audit, workflow
 syntax; both the push and pull_request runs).
+
+## Prompt 01 — pre-merge audit corrections (2026-12-08)
+
+Adversarial review of PR #3. Five defects were reproduced against real PostgreSQL
+and Redis before being fixed; none were detectable by the suite as written.
+
+| # | Defect | Severity | Fix |
+|---|---|---|---|
+| 1 | `X-Forwarded-For` trusted unconditionally: 12/12 requests admitted against a limit of 5 on the fail-closed OTP policy | **Critical** | `TRUSTED_PROXY_HOPS` (default 0) gates the header; client address taken from the right-hand end |
+| 2 | A stored 4xx was replayed forever, so a validation error made the key unusable for the real retry | **High** | `REPLAYABLE_STATUS = range(200, 400)`; errors are released, not stored |
+| 3 | `wait_for_completion` reclaimed a stale reservation without committing, spinning to a false `IDEMPOTENCY_IN_PROGRESS` | **High** | commit before classifying; release a takeover the waiter acquired |
+| 4 | Client `X-Request-ID` accepted any printable string, so `<script>` was reflected into headers, logs and the error body | **Medium** | strict charset; unsafe ids replaced with a generated id |
+| 5 | CI and `make typecheck` ran `mypy app` while the config declared `app, scripts, tests` | **Medium** | run `mypy` with the declared scope; no setting weakened |
+
+Also corrected: `REPLAYABLE_STATUS` was defined twice (the second shadowed the
+first, silently defeating the initial fix), and
+`tests/integration/test_migrations.py` now separates a leaked test scratch table
+from a real schema change instead of blaming the migration.
+
+New regression tests: 15 across `test_ratelimit_dependency.py` (3 proxy-trust),
+`test_idempotency_postgres.py` (3 replay/takeover), `test_error_handlers.py` (7
+request-id validation), `test_uow_postgres.py` (3 commit-count/guard-reset),
+`test_migrations.py` (2 leak/ownership), `test_durable_key_contract.py` (1
+deferral-scope), `test_clock_pagination_security.py` (2 caller binding).
+
+Two owner criteria were gaps rather than defects and are now implemented:
+cursors can be bound to a caller (`CursorCodec.encode(..., caller=...)`), and
+"commit happens exactly once" is now asserted by counting SQLAlchemy `commit`
+events rather than only by observing end state.
+
+Test totals: 393 -> **408 passed, 2 skipped**. Coverage 91.04% -> **91% (1828
+statements)**. mypy: 81 files, declared scope.

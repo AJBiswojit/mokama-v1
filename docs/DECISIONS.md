@@ -294,3 +294,97 @@ as a permanent 0%. The migrations themselves *are* exercised:
 `tests/integration/test_migrations.py` runs `upgrade`/`downgrade`/`check` through
 the real CLI against `mokama_test`, and the suite's `conftest.py` applies
 `upgrade head` before integration tests run.
+
+## Prompt 01 — pre-merge audit corrections (2026-12-08)
+
+The review found five defects that the original suite did not detect. Each is
+recorded here because the *reason* it was missed matters more than the patch.
+
+### D-01-09 — Only 2xx/3xx responses are replay-eligible
+`REPLAYABLE_STATUS` was `range(200, 500)`, so a committed 4xx was stored as the
+replayable result of the key. A client that received a validation error would fix
+its payload and retry with the same key — the natural recovery — and the stored
+400 was replayed forever, while a changed body produced `409 IDEMPOTENCY_KEY_REUSED`
+against that stored hash. The key became a dead end after any error.
+Now `range(200, 400)`: an error result is not stored, the reservation is released
+inside the same transaction, the error is returned unchanged, and the retry
+executes. Verified before the fix (`first 400 -> retry 400, executed once`) and
+after (`first 400 -> retry 201, executed twice`).
+The constant was also defined **twice** in the module; the second definition
+shadowed the first, which made the initial fix silently ineffective. Both the
+duplicate and the range are covered by
+`test_replayable_status_excludes_error_classes`.
+
+### D-01-10 — Reservation takeover must be committed before it is classified
+`wait_for_completion` called `reserve` (which reclaims an expired lease with an
+`UPDATE`) and then classified the outcome *without committing*. The reclaim was
+rolled back when the session closed, so the row stayed `in_progress`; the loop
+re-read it, saw `IN_PROGRESS` again, spun to its deadline and the caller received
+`IDEMPOTENCY_IN_PROGRESS` although nobody was working. Worse, when the wait *did*
+acquire the reservation it returned while still owning it — a reservation nobody
+would ever commit.
+Now the reservation is committed before classification, and a takeover acquired by
+the waiter is released so the caller's own acquire path runs.
+Covered by `test_abandoned_reservation_is_reclaimed_and_executed`.
+
+### D-01-11 — `X-Forwarded-For` is trusted only up to `TRUSTED_PROXY_HOPS`
+`client_ip` returned the **left-most** `X-Forwarded-For` entry unconditionally, on
+the assumption that "the deployment places a proxy in front". Nothing enforced
+that assumption, and the value is entirely client-controlled. Rotating it gave a
+fresh counter per request: **12 of 12 requests were admitted against a limit of 5**
+on the fail-closed `otp_request` policy. Every address-scoped limit — OTP
+delivery, login, and the default — was bypassable.
+`TRUSTED_PROXY_HOPS` (default `0`, i.e. no proxy, ignore the header) now gates it.
+The client address is the Nth entry counted from the **right**, because everything
+to its left was supplied by the client. An under-length chain falls back to the
+socket peer rather than trusting a shorter, attacker-chosen value. `X-Real-IP` is
+never consulted. After the fix the same probe admits 5 of 12.
+Covered by three tests in `tests/integration/test_ratelimit_dependency.py`.
+
+### D-01-12 — Client-supplied request ids are validated, not just printed
+`_sanitise_request_id` accepted any printable string up to 128 characters. That id
+is echoed in the response header *and* written into every log line for the
+request, so `X-Request-ID: <script>alert(1)</script>` was reflected verbatim into
+the header, the JSON logs and the 400 body — log injection and a reflected-XSS
+primitive for any downstream log viewer. The charset is now
+`[A-Za-z0-9-_.:/+=@]`; anything else is replaced by a generated id (never rejected
+with an error: a bad trace header must not fail a request). Legitimate trace ids
+such as `trace-7f3a:1.2` are preserved.
+
+### D-01-13 — CI now runs the mypy scope the config declares
+`pyproject.toml` declared `files = ["app", "scripts", "tests"]` with
+`strict = true`, but both CI and `make typecheck` ran `mypy app`. Twenty-five
+errors were hiding outside `app/`. The gate now runs `mypy` (no path argument) so
+the declared scope is the enforced scope; no mypy setting was weakened to achieve
+it.
+
+### D-01-14 — Leaked scratch tables are reported as leaks
+`test_migrations.py` asserted the schema was a subset of
+`{idempotency_keys, alembic_version}`. A test-only probe table leaked by another
+module therefore failed with "Prompt 01 created tables it does not own", which is
+the wrong diagnosis. Scratch prefixes (`probe_`, `audit_`, `test_`, `tmp_`) are now
+split out and reported separately, so a leaked fixture and a runaway migration are
+distinguishable. This was found twice during the audit: once from a product test
+and once from the auditor's own probe.
+
+### D-01-15 — Workflow exception: the Prompt 00 branch was reused for Prompt 01
+The Prompt 01 brief required a **fresh** Arena branch based on updated
+`origin/main`. The session instead ran on `arena/73cd857f-mokama-v1`, the branch
+Prompt 00 was delivered from. Arena fixes the branch for a session, and the branch
+had already been merged as PR #2 (merge commit `288b1d9`), so a new branch could
+not be created without abandoning the session's branch.
+
+Consequences, verified rather than assumed:
+
+- **No content divergence.** `git diff 288b1d9 14cb54f` is empty: the merge commit
+  introduced no changes, so the reviewed head and the branch base contain the same
+  tree. `git diff origin/main..HEAD` is therefore exactly Prompt 01's 47 files and
+  nothing from Prompt 00.
+- **`origin/main` is not a git ancestor of HEAD**, because the branch was not
+  rebased onto the merge commit. This is a cosmetic history difference, and it is
+  recorded here so a future reviewer does not read it as a missing baseline.
+- History was **not rewritten** to correct it: the PR is already published and
+  reviewed, and rewriting a pushed branch would invalidate the review.
+
+Corrective action for later prompts: start each prompt on a fresh Arena branch cut
+from the then-current `origin/main`, so this exception is not repeated.

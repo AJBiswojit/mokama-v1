@@ -1,6 +1,6 @@
 # Session handover
 
-Status: **Prompt 01 IMPLEMENTED and SANDBOX_VERIFIED** (full gate matrix run in
+Status: **Prompt 01 IMPLEMENTED, SANDBOX_VERIFIED and PRE-MERGE AUDITED** (full gate matrix run in
 this sandbox, GitHub CI result recorded in the session report). Prompt 02 has NOT
 started and the Prompt 01 pull request has NOT been merged.
 
@@ -13,6 +13,24 @@ owner-approved plan and its eight mandatory correction blocks.
 - Pull request: opened against `main`, **not merged by the agent**
 - Migration revision: **`0001_idempotency_keys`** (`down_revision = None`)
 - Tables created: `idempotency_keys` **only** — infrastructure, not business schema
+
+## Pre-merge audit (2026-12-08) — 5 defects found and corrected
+
+An adversarial review of PR #3 reproduced five defects against real PostgreSQL 16.16
+and Redis 6.2.14. Details and reasoning are in `docs/DECISIONS.md` D-01-09..D-01-14.
+
+| # | Severity | Defect |
+|---|---|---|
+| 1 | **Critical** | `X-Forwarded-For` trusted unconditionally — 12/12 admitted against a limit of 5 on the fail-closed OTP policy. Now gated by `TRUSTED_PROXY_HOPS` (default 0 = ignore the header). |
+| 2 | **High** | A committed 4xx was stored and replayed, so a validation error bricked the idempotency key. Now `REPLAYABLE_STATUS = range(200, 400)`. |
+| 3 | **High** | `wait_for_completion` reclaimed a stale reservation without committing, producing a false `IDEMPOTENCY_IN_PROGRESS`. |
+| 4 | **Medium** | Client `X-Request-ID` accepted any printable string and was reflected into headers, logs and the error body. |
+| 5 | **Medium** | CI enforced `mypy app` while the config declared `app, scripts, tests`. |
+
+**Operational note for every future deployment:** `TRUSTED_PROXY_HOPS` must match
+the real number of proxies. Leave it at `0` when the process is directly exposed.
+Setting it higher than the real hop count makes the *client-controlled* portion of
+`X-Forwarded-For` authoritative again — the exact bypass that was just fixed.
 
 ## What Prompt 02 inherits (read this before writing a migration)
 
@@ -213,10 +231,14 @@ Unchanged on purpose: `docs/CAPABILITY_REPORT.md` (historical evidence),
 8. **Hindi and Odia catalogues are machine-generated and NOT human-reviewed.**
    This is stated in `docs/DECISIONS.md`, in the catalogue files and in the i18n
    tests. They must be reviewed by a native speaker before any launch.
-9. **Redis 7 was not executed here** — only Redis 6.2.14 is available in this
+9. **`TRUSTED_PROXY_HOPS` must be set by the deployment.** It defaults to `0`
+   (ignore `X-Forwarded-For`), which is correct for a directly exposed process and
+   wrong only if a proxy is fronting the app *and* the value is left at 0 (all
+   clients then share one counter). It must never exceed the real hop count.
+10. **Redis 7 was not executed here** — only Redis 6.2.14 is available in this
    sandbox. The Lua uses only commands present in both, and the scripts avoid
    7-only flags; CI does not cover a Redis 7 service either.
-10. **`docker build` / `compose up` NOT RUN** (no Docker in Arena) and **production
+11. **`docker build` / `compose up` NOT RUN** (no Docker in Arena) and **production
     deployment NOT VERIFIED** at any point in this session.
 
 ## Blockers
