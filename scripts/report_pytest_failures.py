@@ -40,13 +40,22 @@ def emit_failure_annotations(report_path: Path) -> int:
         if not SAFE_IDENTIFIER.fullmatch(test_name):
             test_name = "unknown_test"
         failure_type = failure.get("type", "")
+        if not failure_type:
+            exception_match = re.match(r"([A-Za-z_][A-Za-z0-9_.]*)", failure.get("message", ""))
+            failure_type = exception_match.group(1) if exception_match is not None else ""
         if not SAFE_IDENTIFIER.fullmatch(failure_type):
             failure_type = "unknown_exception"
         diagnostic = re.search(
             r"CI_DIAG_SAFE:([A-Za-z0-9_=,.-]{1,400})", failure.get("message", "")
         )
+        location = re.search(r"test_migrations\.py:(\d+):", failure.text or "")
+        location_detail = (
+            f" at test_migrations.py:{location.group(1)}" if location is not None else ""
+        )
         detail = (
-            f"; {diagnostic.group(1)}" if diagnostic is not None else "; sensitive details withheld"
+            f"; {diagnostic.group(1)}"
+            if diagnostic is not None
+            else f"; failure details withheld{location_detail}"
         )
         print(
             f"::error title=Integration test failure::{test_name} failed ({failure_type}){detail}."

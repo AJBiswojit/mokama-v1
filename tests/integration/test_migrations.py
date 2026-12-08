@@ -251,7 +251,9 @@ async def test_upgrade_creates_prompt01_and_prompt02_inventory(alembic_target: s
 
 
 async def test_downgrade_to_base_removes_everything(alembic_target: str) -> None:
-    """``alembic downgrade base`` must be complete, or a rollback is a lie."""
+    """Schema downgrade is complete but preserves the cluster-wide runtime role."""
+    upgrade = _alembic("upgrade", "head", database_url=alembic_target)
+    assert upgrade.returncode == 0, upgrade.stderr
     result = _alembic("downgrade", "base", database_url=alembic_target)
     assert result.returncode == 0, result.stderr
     engine = _scratch_engine(alembic_target)
@@ -262,6 +264,14 @@ async def test_downgrade_to_base_removes_everything(alembic_target: str) -> None
     tables, scratch = _split_scratch(found)
     assert tables == set(), f"downgrade left tables behind: {sorted(tables)}"
     assert not scratch, f"a test leaked scratch table(s): {sorted(scratch)}"
+    role_engine = _scratch_engine(alembic_target)
+    try:
+        async with role_engine.connect() as connection:
+            assert await connection.scalar(
+                text("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='mokama_app')")
+            ), "a database downgrade must not remove the shared cluster-wide runtime role"
+    finally:
+        await role_engine.dispose()
 
     # Restore for the rest of the suite.
     restore = _alembic("upgrade", "head", database_url=alembic_target)
@@ -636,9 +646,20 @@ async def test_booking_ranges_allow_adjacency_but_reject_overlap_and_cancelled_r
                     "assignment": data["assignment_id"],
                     "worker": data["worker_user"],
                     "slot_no": 2,
-                    "start": start,
-                    "end": start + dt.timedelta(hours=1),
+                    "start": start + dt.timedelta(hours=2),
+                    "end": start + dt.timedelta(hours=3),
                     "active": False,
+                },
+            )
+            await connection.execute(
+                insert,
+                {
+                    "assignment": data["assignment_id"],
+                    "worker": data["worker_user"],
+                    "slot_no": 3,
+                    "start": start + dt.timedelta(hours=2),
+                    "end": start + dt.timedelta(hours=3),
+                    "active": True,
                 },
             )
         with pytest.raises(Exception, match="worker_active_slot_no_overlap"):
@@ -646,7 +667,7 @@ async def test_booking_ranges_allow_adjacency_but_reject_overlap_and_cancelled_r
                 await connection.execute(
                     text("""
                     INSERT INTO booking_reservations (assignment_id, worker_id, slot_no, slot)
-                    VALUES (:assignment, :worker, 3,
+                    VALUES (:assignment, :worker, 4,
                             tstzrange(:start, :end, '[)'))
                 """),
                     {
@@ -741,12 +762,81 @@ async def test_ledger_posts_only_balanced_nonempty_groups_and_is_immutable(
                     text("UPDATE ledger_entries SET reason='tamper' WHERE entry_group_id=:group"),
                     {"group": group_id},
                 )
+        with pytest.raises(Exception, match="ledger entries are append-only"):
+            async with engine.begin() as connection:
+                await connection.execute(
+                    text("DELETE FROM ledger_entries WHERE entry_group_id=:group"),
+                    {"group": group_id},
+                )
         with pytest.raises(Exception, match="posted ledger groups are immutable"):
             async with engine.begin() as connection:
                 await connection.execute(
                     text("UPDATE ledger_groups SET reason='tamper' WHERE id=:group"),
                     {"group": group_id},
                 )
+        with pytest.raises(Exception, match="ledger groups cannot be deleted"):
+            async with engine.begin() as connection:
+                await connection.execute(
+                    text("DELETE FROM ledger_groups WHERE id=:group"),
+                    {"group": group_id},
+                )
+    finally:
+        await engine.dispose()
+
+
+async def test_compensating_ledger_group_can_be_posted(alembic_target: str) -> None:
+    """Append-only protection still permits a new balanced compensating group."""
+    assert _alembic("upgrade", "head", database_url=alembic_target).returncode == 0
+    engine = _engine(alembic_target)
+    try:
+        async with engine.begin() as connection:
+            data = await _seed_ledger_prerequisites(connection)
+            reversal_id = (
+                await connection.execute(
+                    text("""
+                    INSERT INTO payment_operations (
+                        tranche_id, assignment_id, kind, requested_amount_paise,
+                        operation_key, provider
+                    ) VALUES (:tranche, :assignment, 'REVERSAL', 50000, :key, 'mock')
+                    RETURNING id
+                    """),
+                    {
+                        "tranche": data["tranche_id"],
+                        "assignment": data["assignment_id"],
+                        "key": f"compensation-{uuid.uuid4().hex}",
+                    },
+                )
+            ).scalar_one()
+            compensation_id = (
+                await connection.execute(
+                    text("""
+                    INSERT INTO ledger_groups (
+                        tranche_id, assignment_id, operation_id, operation_event_key, reason
+                    ) VALUES (:tranche, :assignment, :operation, :key, 'compensating entry')
+                    RETURNING id
+                    """),
+                    {
+                        "tranche": data["tranche_id"],
+                        "assignment": data["assignment_id"],
+                        "operation": reversal_id,
+                        "key": f"compensation-event-{uuid.uuid4().hex}",
+                    },
+                )
+            ).scalar_one()
+            await connection.execute(
+                text("""
+                    INSERT INTO ledger_entries (
+                        entry_group_id, tranche_id, account, direction,
+                        amount_paise, reason, line_no
+                    ) VALUES (:group, :tranche, 'WORKER_PAYABLE', 'debit', 50000, 'compensate', 1),
+                           (:group, :tranche, 'ESCROW_HELD', 'credit', 50000, 'compensate', 2)
+                    """),
+                {"group": compensation_id, "tranche": data["tranche_id"]},
+            )
+            await connection.execute(
+                text("UPDATE ledger_groups SET status='posted', posted_at=now() WHERE id=:id"),
+                {"id": compensation_id},
+            )
     finally:
         await engine.dispose()
 
@@ -756,6 +846,7 @@ async def test_unbalanced_posted_ledger_group_fails_at_commit(
 ) -> None:
     assert _alembic("upgrade", "head", database_url=alembic_target).returncode == 0
     engine = _engine(alembic_target)
+    group_id: uuid.UUID | None = None
     try:
         with pytest.raises(Exception, match="must be non-empty, balanced and timestamped"):
             async with engine.begin() as connection:
@@ -791,6 +882,14 @@ async def test_unbalanced_posted_ledger_group_fails_at_commit(
                     ),
                     {"group": group_id},
                 )
+        assert group_id is not None
+        async with engine.connect() as connection:
+            assert (
+                await connection.scalar(
+                    text("SELECT count(*) FROM ledger_groups WHERE id=:id"), {"id": group_id}
+                )
+                == 0
+            ), "a failed posting must roll back the draft group and its entries"
     finally:
         await engine.dispose()
 
@@ -880,6 +979,15 @@ async def test_runtime_database_role_is_real_restricted_and_non_owner(
             with pytest.raises(Exception, match="permission denied"):
                 async with runtime_engine.begin() as connection:
                     await connection.execute(text("TRUNCATE audit_log"))
+            with pytest.raises(Exception, match="permission denied"):
+                async with runtime_engine.begin() as connection:
+                    await connection.execute(text("UPDATE ledger_entries SET reason='tamper'"))
+            with pytest.raises(Exception, match="permission denied"):
+                async with runtime_engine.begin() as connection:
+                    await connection.execute(text("DELETE FROM ledger_entries"))
+            with pytest.raises(Exception, match="permission denied"):
+                async with runtime_engine.begin() as connection:
+                    await connection.execute(text("TRUNCATE ledger_entries"))
             with pytest.raises(Exception, match="permission denied"):
                 async with runtime_engine.begin() as connection:
                     await connection.execute(text("CREATE TABLE public.runtime_ddl_probe (id int)"))
@@ -1050,6 +1158,106 @@ async def test_empty_ledger_group_cannot_be_posted(alembic_target: str) -> None:
         await engine.dispose()
 
 
+async def test_ledger_insert_waits_for_concurrent_post_and_cannot_extend_posted_group(
+    alembic_target: str,
+) -> None:
+    """Independent sessions serialize entry insertion against group finalization."""
+    assert _alembic("upgrade", "head", database_url=alembic_target).returncode == 0
+    engine = create_async_engine(alembic_target, pool_size=4, max_overflow=0)
+    finalizer = None
+    writer = None
+    try:
+        async with engine.begin() as connection:
+            data = await _seed_ledger_prerequisites(connection)
+            group_id = (
+                await connection.execute(
+                    text("""
+                    INSERT INTO ledger_groups (
+                        tranche_id, assignment_id, operation_id, operation_event_key, reason
+                    ) VALUES (:tranche, :assignment, :operation, :key, 'concurrency fixture')
+                    RETURNING id
+                    """),
+                    {
+                        "tranche": data["tranche_id"],
+                        "assignment": data["assignment_id"],
+                        "operation": data["operation_id"],
+                        "key": f"ledger-race-{uuid.uuid4().hex}",
+                    },
+                )
+            ).scalar_one()
+            await connection.execute(
+                text("""
+                    INSERT INTO ledger_entries (
+                        entry_group_id, tranche_id, account, direction,
+                        amount_paise, reason, line_no
+                    ) VALUES (:group, :tranche, 'ESCROW_HELD', 'debit', 50000, 'seed', 1),
+                           (:group, :tranche, 'WORKER_PAYABLE', 'credit', 50000, 'seed', 2)
+                    """),
+                {"group": group_id, "tranche": data["tranche_id"]},
+            )
+
+        # Finalizer obtains the ledger-group row lock before the competing insert
+        # reaches guard_ledger_entry_insert's SELECT ... FOR UPDATE.
+        finalizer = await engine.connect()
+        finalizer_tx = await finalizer.begin()
+        await finalizer.execute(
+            text("UPDATE ledger_groups SET status='posted', posted_at=now() WHERE id=:id"),
+            {"id": group_id},
+        )
+        writer = await engine.connect()
+        writer_tx = await writer.begin()
+        writer_pid = await writer.scalar(text("SELECT pg_backend_pid()"))
+        insert_task = asyncio.create_task(
+            writer.execute(
+                text("""
+                    INSERT INTO ledger_entries (
+                        entry_group_id, tranche_id, account, direction,
+                        amount_paise, reason, line_no
+                    ) VALUES (:group, :tranche, 'ESCROW_HELD', 'debit', 100, 'racing', 3)
+                    """),
+                {"group": group_id, "tranche": data["tranche_id"]},
+            )
+        )
+
+        async with engine.connect() as observer:
+            for _ in range(500):
+                wait_type = await observer.scalar(
+                    text("SELECT wait_event_type FROM pg_stat_activity WHERE pid=:pid"),
+                    {"pid": writer_pid},
+                )
+                if wait_type == "Lock":
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                pytest.fail("concurrent entry did not wait on the finalizer's row lock")
+
+        await finalizer_tx.commit()
+        with pytest.raises(Exception, match="entries may only be added to draft ledger groups"):
+            await asyncio.wait_for(insert_task, timeout=5)
+        await writer_tx.rollback()
+
+        async with engine.connect() as connection:
+            count = await connection.scalar(
+                text("SELECT count(*) FROM ledger_entries WHERE entry_group_id=:id"),
+                {"id": group_id},
+            )
+            status = await connection.scalar(
+                text("SELECT status FROM ledger_groups WHERE id=:id"), {"id": group_id}
+            )
+        assert count == 2
+        assert status == "posted"
+    finally:
+        if writer is not None:
+            if writer.in_transaction():
+                await writer.rollback()
+            await writer.close()
+        if finalizer is not None:
+            if finalizer.in_transaction():
+                await finalizer.rollback()
+            await finalizer.close()
+        await engine.dispose()
+
+
 async def test_scheduler_outbox_and_payment_operation_keys_are_durable(
     alembic_target: str,
 ) -> None:
@@ -1104,6 +1312,30 @@ async def test_scheduler_outbox_and_payment_operation_keys_are_durable(
                     "key": operation_key,
                 },
             )
+            await connection.execute(
+                text("""
+                    INSERT INTO idempotency_keys (
+                        key, user_id, route, request_hash, owner_token,
+                        created_at, lease_expires_at, expires_at
+                    ) VALUES (:key, :user, '/payments', :hash, :owner,
+                              now() - interval '48 hours', now() - interval '36 hours',
+                              now() - interval '24 hours')
+                    """),
+                {
+                    "key": operation_key,
+                    "user": data["worker_user"],
+                    "hash": "b" * 64,
+                    "owner": uuid.uuid4(),
+                },
+            )
+            await connection.execute(text("DELETE FROM idempotency_keys WHERE expires_at < now()"))
+            assert (
+                await connection.scalar(
+                    text("SELECT count(*) FROM payment_operations WHERE operation_key=:key"),
+                    {"key": operation_key},
+                )
+                == 1
+            ), "HTTP idempotency expiration must not delete the durable payment operation"
             with pytest.raises(Exception, match="payment_operations_operation_key"):
                 async with connection.begin_nested():
                     await connection.execute(
@@ -1152,5 +1384,76 @@ async def test_composite_foreign_keys_reject_cross_entity_links(alembic_target: 
                     """),
                         {"assignment": data["assignment_id"], "wrong_job": uuid.uuid4()},
                     )
+            with pytest.raises(Exception, match="assignment_worker"):
+                async with connection.begin_nested():
+                    await connection.execute(
+                        text("""
+                        INSERT INTO booking_reservations (
+                            assignment_id, worker_id, slot_no, slot
+                        ) VALUES (
+                            :assignment, :wrong_worker, 20,
+                            tstzrange('2030-04-01 09:00+00', '2030-04-01 10:00+00', '[)')
+                        )
+                        """),
+                        {
+                            "assignment": data["assignment_id"],
+                            "wrong_worker": data["employer_user"],
+                        },
+                    )
+            with pytest.raises(Exception, match="tranche_assignment"):
+                async with connection.begin_nested():
+                    await connection.execute(
+                        text("""
+                        INSERT INTO payment_operations (
+                            tranche_id, assignment_id, kind, requested_amount_paise,
+                            operation_key, provider
+                        ) VALUES (
+                            :tranche, :wrong_assignment, 'RELEASE', 50000,
+                            :operation_key, 'mock'
+                        )
+                        """),
+                        {
+                            "tranche": data["tranche_id"],
+                            "wrong_assignment": uuid.uuid4(),
+                            "operation_key": f"cross-link-{uuid.uuid4().hex}",
+                        },
+                    )
+            with pytest.raises(Exception, match="work_day_assignment"):
+                async with connection.begin_nested():
+                    await connection.execute(
+                        text("""
+                        INSERT INTO disputes (
+                            kind, scope_type, assignment_id, work_day_id, raised_by,
+                            raised_by_role, against_user_id, category, description
+                        ) VALUES (
+                            'FINANCIAL', 'work_day', :assignment, :wrong_work_day, :raised_by,
+                            'employer', :against_user, 'other', 'scope consistency fixture'
+                        )
+                        """),
+                        {
+                            "assignment": data["assignment_id"],
+                            "wrong_work_day": uuid.uuid4(),
+                            "raised_by": data["employer_user"],
+                            "against_user": data["worker_user"],
+                        },
+                    )
+            job_dispute_sql = text("""
+                INSERT INTO disputes (
+                    kind, scope_type, job_id, raised_by, raised_by_role,
+                    against_user_id, category, description
+                ) VALUES (
+                    'FINANCIAL', 'job', :job, :raised_by, 'employer',
+                    :against_user, 'other', 'nullable scope uniqueness fixture'
+                )
+                """)
+            dispute_values = {
+                "job": data["job_id"],
+                "raised_by": data["employer_user"],
+                "against_user": data["worker_user"],
+            }
+            await connection.execute(job_dispute_sql, dispute_values)
+            with pytest.raises(Exception, match="uq_disputes_open_job_kind"):
+                async with connection.begin_nested():
+                    await connection.execute(job_dispute_sql, dispute_values)
     finally:
         await engine.dispose()

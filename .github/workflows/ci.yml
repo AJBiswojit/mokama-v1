@@ -175,6 +175,7 @@ jobs:
         with:
           name: test-reports-${{ matrix.python }}
           path: |
+            integration-${{ matrix.python }}.xml
             junit-${{ matrix.python }}.xml
             coverage.xml
           retention-days: 7

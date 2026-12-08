@@ -531,8 +531,13 @@ implementation:
 5. Partial external payments are supported; paid amounts, outstanding wages and
    payment confirmations are represented separately.
 6. Historical booking assignments are preserved when workers are replaced.
-7. Overnight shifts are excluded from the initial release.
-8. Worker availability expires after 24 hours unless refreshed.
+7. Overnight shifts are excluded from the initial release. Job/work services must
+   reject an end clock-time that is not later than its start and reject hourly
+   work crossing the local calendar date, using the job's persisted timezone;
+   Prompt 02 does not encode these comparisons as row CHECKs.
+8. Worker availability expires 24 hours after `available_updated_at` unless
+   refreshed. This is separate from the accepted assignment's immutable
+   `booking_deadline`, which is the funding deadline; services enforce both clocks.
 9. Durable payment, release and refund operation identifiers do not expire with
    HTTP idempotency keys.
 10. Initial launch is controlled in one district of Odisha; the district is not
