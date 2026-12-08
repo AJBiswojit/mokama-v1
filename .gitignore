@@ -1,9 +1,39 @@
+# Python
 .venv/
+venv/
 __pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+coverage-*.json
+
+# Environment / secrets — never commit real values
 .env
-*.pyc
-node_modules/
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local storage for the filesystem storage adapter
+local_uploads/
 data/uploads/
+data/local/
+*.sqlite3
+
+# Tooling
+node_modules/
+.hypothesis/
+.pre-commit-config.yaml.bak
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store

@@ -1,0 +1,239 @@
+"""Liveness and readiness behaviour, exercised against real PostgreSQL and Redis.
+
+Owner brief STEP 4:
+  1. ``/healthz`` is process liveness, independent of database availability.
+  2. ``/readyz`` verifies real PostgreSQL and Redis connectivity with bounded
+     timeouts and returns 503 when either required dependency is unavailable.
+  3. Scheduler and worker placeholders are reported as not implemented.
+
+Owner brief STEP 5 requires *failure* cases, so the suite deliberately breaks
+each dependency: a wrong port for the engine, a closed socket for Redis, and a
+database reachable but missing required extensions.
+"""
+
+from __future__ import annotations
+
+import socket
+
+import pytest
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from app.core.config import Settings
+from app.core.db import REQUIRED_EXTENSIONS, DependencyStatus, check_database
+from app.core.redis import MIN_SUPPORTED_REDIS, check_redis, parse_redis_version
+from app.main import create_app
+from tests.support import bare_client, lifespan_client
+
+pytestmark = pytest.mark.integration
+
+
+def _closed_port() -> int:
+    """Bind and release a port so nothing is listening on it."""
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+async def test_healthz_is_200_and_ignores_database_outage(test_settings: Settings) -> None:
+    """Liveness must stay green when every dependency is dead."""
+    dead = test_settings.model_copy(
+        update={
+            "database_url": f"postgresql+asyncpg://postgres@127.0.0.1:{_closed_port()}/mokama_test",
+            "redis_url": f"redis://127.0.0.1:{_closed_port()}/1",
+        }
+    )
+    app = create_app(dead)
+    async with lifespan_client(app) as client:
+        response = await client.get("/healthz")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] == "ok"
+        assert body["app_env"] == "test"
+        assert response.headers["X-Request-ID"]
+
+
+async def test_readyz_is_200_when_both_dependencies_are_healthy(
+    test_settings: Settings,
+) -> None:
+    app = create_app(test_settings)
+    async with lifespan_client(app) as client:
+        response = await client.get("/readyz")
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["status"] == "ok"
+        assert body["checks"]["database"]["status"] == "ok"
+        assert body["checks"]["redis"]["status"] == "ok"
+        assert "PostgreSQL 16" in body["checks"]["database"]["detail"]
+        assert "Redis" in body["checks"]["redis"]["detail"]
+        assert len(REQUIRED_EXTENSIONS) == 4
+
+
+async def test_readyz_reports_background_components_as_not_implemented(
+    test_settings: Settings,
+) -> None:
+    """No fabricated worker/scheduler health (owner brief STEP 4 item 3)."""
+    app = create_app(test_settings)
+    async with lifespan_client(app) as client:
+        body = (await client.get("/readyz")).json()
+
+    background = body["background"]
+    assert set(background) == {"worker", "scheduler", "outbox_publisher"}
+    for name, component in background.items():
+        assert component["status"] == "not_implemented", name
+        assert component["required"] is False
+        assert component["detail"]
+    notes = " ".join(body["notes"])
+    assert "not_implemented" in notes
+    assert "Prompt 09" in notes
+
+
+async def test_readyz_is_503_when_database_is_unreachable(test_settings: Settings) -> None:
+    broken = test_settings.model_copy(
+        update={
+            "database_url": f"postgresql+asyncpg://postgres@127.0.0.1:{_closed_port()}/mokama_test"
+        }
+    )
+    app = create_app(broken)
+    async with lifespan_client(app) as client:
+        response = await client.get("/readyz")
+    assert response.status_code == 503, response.text
+    body = response.json()
+    assert body["status"] == "degraded"
+    assert body["checks"]["database"]["status"] == "unavailable"
+    assert body["checks"]["redis"]["status"] == "ok"
+    assert body["checks"]["database"]["detail"]
+
+
+async def test_readyz_is_503_when_redis_is_unreachable(test_settings: Settings) -> None:
+    broken = test_settings.model_copy(
+        update={"redis_url": f"redis://127.0.0.1:{_closed_port()}/1"}
+    )
+    app = create_app(broken)
+    async with lifespan_client(app) as client:
+        response = await client.get("/readyz")
+    assert response.status_code == 503, response.text
+    body = response.json()
+    assert body["checks"]["redis"]["status"] == "unavailable"
+    assert body["checks"]["database"]["status"] == "ok"
+
+
+async def test_readyz_is_503_when_both_dependencies_are_down(test_settings: Settings) -> None:
+    broken = test_settings.model_copy(
+        update={
+            "database_url": f"postgresql+asyncpg://postgres@127.0.0.1:{_closed_port()}/mokama_test",
+            "redis_url": f"redis://127.0.0.1:{_closed_port()}/1",
+        }
+    )
+    app = create_app(broken)
+    async with lifespan_client(app) as client:
+        response = await client.get("/readyz")
+    assert response.status_code == 503
+    body = response.json()
+    assert body["checks"]["database"]["status"] == "unavailable"
+    assert body["checks"]["redis"]["status"] == "unavailable"
+
+
+async def test_readyz_bounded_timeout_on_a_blackholed_host(test_settings: Settings) -> None:
+    """A non-routable address must fail within the configured timeout, not hang."""
+    slow = test_settings.model_copy(
+        update={
+            "database_url": "postgresql+asyncpg://postgres@10.255.255.1:5432/mokama_test",
+            "db_connect_timeout_seconds": 0.5,
+            "db_readiness_timeout_seconds": 1.0,
+            "redis_url": "redis://10.255.255.1:6379/1",
+            "redis_socket_timeout_seconds": 0.5,
+            "redis_connect_timeout_seconds": 0.5,
+        }
+    )
+    app = create_app(slow)
+    async with lifespan_client(app) as client:
+        response = await client.get("/readyz")
+    assert response.status_code == 503
+    assert response.json()["checks"]["database"]["status"] == "unavailable"
+
+
+async def test_database_probe_reports_missing_extensions(test_settings: Settings) -> None:
+    """Extensions are part of readiness: a bare PostgreSQL 16 is not ready."""
+    bare_url = test_settings.database_url.rsplit("/", 1)[0] + "/postgres"
+    engine = create_async_engine(bare_url, isolation_level="AUTOCOMMIT")
+    engine = create_async_engine(bare_url)
+    try:
+        check = await check_database(engine, test_settings)
+    finally:
+        await engine.dispose()
+    assert check.status is DependencyStatus.UNAVAILABLE
+    assert check.detail
+
+
+def test_redis_version_parsing_accepts_6_and_7() -> None:
+    assert parse_redis_version("6.2.14") >= MIN_SUPPORTED_REDIS
+    assert parse_redis_version("7.2.4") >= MIN_SUPPORTED_REDIS
+    assert parse_redis_version("7.4.0-rc1") >= MIN_SUPPORTED_REDIS
+    assert parse_redis_version("6.0.9") < MIN_SUPPORTED_REDIS
+    assert parse_redis_version("garbage") == (0, 0, 0)
+
+
+async def test_redis_probe_rejects_unsupported_version(
+    test_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guard against a silently unsupported Redis; no 7-only commands are used."""
+    import redis.asyncio as redis_asyncio
+
+    client = redis_asyncio.Redis.from_url(test_settings.redis_url, decode_responses=True)
+    real_info = client.info
+
+    async def fake_info(section: str | None = None) -> dict[str, object]:
+        assert section == "server"
+        return {"redis_version": "5.0.14"}
+
+    monkeypatch.setattr(client, "info", fake_info)  # type: ignore[arg-type]
+    try:
+        check = await check_redis(client, test_settings)
+    finally:
+        await client.aclose()
+    assert check.status is DependencyStatus.UNAVAILABLE
+    assert "below the supported 6.2" in check.detail
+    assert real_info is not None
+
+
+async def test_request_id_is_echoed_and_generated(test_settings: Settings) -> None:
+    app = create_app(test_settings)
+    async with bare_client(app) as client:
+        supplied = await client.get("/healthz", headers={"X-Request-ID": "abc-123"})
+        assert supplied.headers["X-Request-ID"] == "abc-123"
+        assert supplied.json()["request_id"] == "abc-123"
+
+        generated = await client.get("/healthz")
+        assert len(generated.headers["X-Request-ID"]) == 32
+        assert generated.json()["request_id"] == generated.headers["X-Request-ID"]
+
+
+async def test_request_id_rejects_hostile_values(test_settings: Settings) -> None:
+    app = create_app(test_settings)
+    async with bare_client(app) as client:
+        response = await client.get("/healthz", headers={"X-Request-ID": "x" * 500})
+    assert len(response.headers["X-Request-ID"]) == 32
+
+
+async def test_unknown_route_uses_the_standard_error_envelope(test_settings: Settings) -> None:
+    app = create_app(test_settings)
+    async with bare_client(app) as client:
+        response = await client.get("/does-not-exist")
+    assert response.status_code == 404
+    body = response.json()
+    assert set(body) == {"error"}
+    assert body["error"]["code"] == "NOT_FOUND"
+    assert body["error"]["request_id"] == response.headers["X-Request-ID"]
+    assert isinstance(body["error"]["details"], dict)
+
+
+async def test_openapi_document_is_served(test_settings: Settings) -> None:
+    app = create_app(test_settings)
+    async with bare_client(app) as client:
+        response = await client.get("/openapi.json")
+    assert response.status_code == 200
+    paths = response.json()["paths"]
+    assert "/healthz" in paths
+    assert "/readyz" in paths
