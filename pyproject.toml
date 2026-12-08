@@ -78,12 +78,20 @@ markers = [
   "unit: pure logic, no external services",
   # Marks the one test that asserts the integration suite really executed.
   "integration_guard: meta-test; fails instead of skipping when services are absent",
+  # Contract tests for guarantees that a later prompt must satisfy. Registered
+  # now so the skip is explicit and visible; see tests/integration/test_durable_key_contract.py.
+  "future_contract: registered contract test that activates when a later prompt lands its table",
 ]
 filterwarnings = ["error::DeprecationWarning:app.*", "error::DeprecationWarning:tests.*"]
 
 [tool.coverage.run]
 source = ["app"]
 branch = true
+# Alembic's env.py is executed by the Alembic CLI in a subprocess, never imported
+# by the app or the test suite, so it cannot be covered by pytest. The migrations
+# themselves ARE exercised: tests/conftest.py runs `alembic upgrade head` against
+# the real test database, and tests/integration/test_migrations.py round-trips it.
+omit = ["app/db/migrations/env.py"]
 
 [tool.coverage.report]
 show_missing = true
@@ -145,6 +153,15 @@ exclude = ["app/db/migrations/versions/"]
 [[tool.mypy.overrides]]
 module = ["arq.*", "boto3.*", "botocore.*", "freezegun.*", "factory.*"]
 ignore_missing_imports = true
+
+# PyYAML ships no inline annotations and types-PyYAML is not part of the locked
+# dependency set (docs/DECISIONS.md: no dependency without a recorded decision).
+# The two scripts that read workflow YAML are exercised by their own tests, so
+# suppressing the missing-stub error here is narrower than adding a package.
+[[tool.mypy.overrides]]
+# scripts/ has no __init__.py, so mypy treats each file as a top-level module.
+module = ["yaml", "yaml.*", "validate_ci_workflow", "validate_docker_config"]
+disable_error_code = ["import-untyped"]
 
 [tool.pydantic-mypy]
 init_forbid_extra = true
