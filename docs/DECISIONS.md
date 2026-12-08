@@ -742,3 +742,29 @@ database unchanged and exits 1. No destructive reset exists.
 config enum adds `MOCK`, which is refused in production. The model enum has only
 `ESCROW` and `RECORD_ONLY`. Prompt 03 does not create a third enum and does not
 refactor either one. A test pins both member sets so any change is deliberate.
+
+# Prompt 04 authentication decisions (2026-12-08)
+
+- Prompt 04 is limited to worker/employer identity authentication. Authentication
+  does not activate roles, establish adult eligibility, complete profiles, verify
+  identity, approve employers, or establish payout readiness. Marketplace
+  authorization must re-check authoritative account/session/role state.
+- The existing identity models and a minimal forward migration `0006_auth_sessions`
+  hold session/recovery proof; PostgreSQL is authoritative. Access JWTs are
+  signed with configured key identifiers; refresh credentials rotate and are
+  protected at rest. Logout, credential changes, and replay revoke sessions.
+- OTP challenge and abuse state are Redis-backed and fail closed. Codes are
+  cryptographically random; stored challenge proofs use domain-separated HMAC.
+  Provider acceptance is not handset delivery. Provider calls happen outside DB
+  transactions; cross-system partial failures are handled without claiming
+  distributed atomicity. Arena has no production SMS provider configured.
+- PINs use Argon2id. Credential errors remain generic; failed-attempt accounting
+  is committed even when authentication fails. OTP and PIN transitions are
+  covered by integration tests using PostgreSQL and Redis.
+- Normal phone change requires verification of old and new numbers in the same
+  request and revokes sessions. Lost-phone recovery remains pending until
+  evidence/review and notice/cooldown; elapsed time alone does not approve it.
+  No administrative approval endpoint is introduced.
+- Six numeric PIN digits is a conservative implementation choice because the
+  prompt leaves PIN shape unspecified. Settings are registry-owned; current
+  registry contains 63 definitions, 62 seeded, 12 public.

@@ -31,6 +31,7 @@ from app.core.logging import configure_logging, get_logger
 from app.core.ratelimit import RateLimiter
 from app.core.redis import SlidingWindowLimiter, create_redis
 from app.core.request_context import RequestContextMiddleware
+from app.modules.auth.router import router as auth_router
 from app.modules.reference.settings_service import SettingsService
 
 APP_NAME: Final[str] = "MoKama API"
@@ -119,6 +120,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     register_exception_handlers(app)
     app.include_router(health_router)
     app.include_router(reference_router, prefix="/api/v1")
+    app.include_router(auth_router, prefix="/api/v1")
 
     return app
 

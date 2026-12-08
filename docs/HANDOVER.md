@@ -1,14 +1,24 @@
 # Session handover
 
-## Current task — Prompt 03 reference data (2026-12-08)
+## Current task — Prompt 04 authentication (2026-12-08)
 
-Branch `arena/8d593eb4-mokama-v1`, based on `main` at `5cbc8ce`. Owner approval
-"PROMPT 03 APPROVED IMPLEMENTATION" with D1–D8 (`docs/DECISIONS.md` D-03-01 to
-D-03-15). Prompt 04 has **not** begun.
+Branch `arena/5bab5d10-mokama-v1`, based on verified `main` at
+`23740c5cc3af8e28fd906ca7a71b8382368ab50d`. The reviewed Prompt 03 head
+`6adadfb7882f32a6c8be750a5d6763793080e783` and merged tree hash were verified
+against local HEAD; shallow clone explains the absent historical object. PR #5 is
+**MERGED**. Prompt 04 implementation is approved; do not start Prompt 05.
 
-**Correction of stale state.** Earlier text in this file said PR #4 (Prompt 02)
-was open. It is **MERGED** into `main` at `5cbc8ce`. The Prompt 02 history below
-is kept as a record, but its "open" wording is superseded.
+Before implementation the full Prompt 03 baseline was reproduced: 609 passed,
+zero skipped, 93.04% coverage (234 integration, 375 unit) on Python 3.11.2,
+PostgreSQL 16.16 and Redis 6.2.14. Current implementation and final validation
+status are recorded in the Prompt 04 section of `docs/PROGRESS.md` and this file.
+
+The authentication implementation reuses existing identity models, Base, UoW,
+Redis, settings service, security primitives and rate limiter. Migration
+`0006_auth_sessions` adds auth method and recovery cooldown fields.
+The only defined PIN shape is six numeric digits, recorded as a conservative
+assumption because Prompt 04 omitted a PIN format/length. No mock delivery is
+used in production; Arena has no real SMS adapter credentials/connectivity.
 
 ### What Prompt 03 delivers
 

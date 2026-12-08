@@ -1,27 +1,40 @@
 # Implementation progress
 
-## Prompt 03 — reference data (2026-12-08, active)
+## Prompt 04 — authentication (2026-12-08, implementation in progress)
 
-Implementation is on `arena/8d593eb4-mokama-v1`, based on `main` at `5cbc8ce`.
-Owner approval: "PROMPT 03 APPROVED IMPLEMENTATION", with D1–D8. Prompt 02 is
-**MERGED** (PR #4); the earlier "PR #4 open" wording is superseded and corrected
-above. Prompt 04 has not begun.
+Current branch `arena/5bab5d10-mokama-v1`, based on verified `main` commit
+`23740c5cc3af8e28fd906ca7a71b8382368ab50d`. Prompt 03 reviewed head
+`6adadfb7882f32a6c8be750a5d6763793080e783` and merged tree were verified equal
+(tree `ce53e4b6dbc5fdc52d5574bf16e60b6d8b44adce`); local absence of historical
+object is due to shallow clone. PR #5 is MERGED. Prompt 04 implementation is
+approved; Prompt 05 has not begun.
 
-- Migration: `0005_reference_data_contract` extends `0004_schema_integrity`. The
-  Alembic chain is linear. `alembic check` reports no drift. Tables: 65 ORM tables
-  (no new table); columns and constraints change as described in
-  `docs/SCHEMA_INVENTORY.md`.
-- Settings: 59 registry entries, 58 seeded, 12 public. Derived and env-only keys
-  are not stored. Operator values survive reseeding.
-- Geography: the importer validates a manifest, checksums and a CSV contract
-  before writing. It is proven only against the **synthetic** fixture
-  (`tests/fixtures/locations_synthetic/`). **Production Odisha geography is not
-  imported, and is incomplete** until a verified LGD export is supplied. See
-  `docs/DATA_IMPORT.md`.
-- Pincodes are deferred (D3).
-- Known inconsistency recorded, not refactored: two `PaymentMode` enums (D-03-15).
+- Reproduced baseline before implementation: 234 integration + 375 unit = 609
+  passed, zero skipped; coverage 93.04% (Python 3.11.2, PostgreSQL 16.16, Redis 6.2.14).
+- Existing schema was 65 ORM tables at Prompt 03 head `0005_reference_data_contract`.
+- Prompt 04 adds only session proof/recovery fields in forward migration
+  `0006_auth_sessions`; no new table is planned.
+- Existing registry OTP settings are reused; device/day cap, PIN length and
+  specified PIN cooldown/failure values are typed gating settings. Current
+  registry: 63 definitions, 62 seeded, 12 public. Six numeric PIN digits is an
+  explicitly documented conservative choice because Prompt 04 omitted PIN shape.
+- Production SMS delivery remains unavailable in Arena; the app defaults to an
+  unavailable sender, while integration tests inject an explicit fake.
+- Final unit/integration counts, coverage, CI and remaining limitations will be
+  entered here after all gates run.
 
-Gates are recorded in the Prompt 03 evidence below.
+## Prompt 03 — reference data (2026-12-08, MERGED)
+
+Prompt 03 merged as PR #5 into `main` at `23740c5cc3af8e28fd906ca7a71b8382368ab50d`.
+The reviewed head and merge tree match. Historical evidence below is retained.
+
+- Migration `0005_reference_data_contract`; 65 ORM tables, no new table.
+- Typed settings registry, cache/invalidation, seed/import commands and six
+  reference endpoints. Geography is synthetic-validated only; production Odisha
+  geography remains incomplete until a verified LGD export is supplied.
+- Pincodes deferred; two `PaymentMode` enums remain as documented in D-03-15.
+
+
 
 ## Prompt 03 — evidence (2026-12-08)
 
@@ -204,7 +217,7 @@ Status options: PLANNED / IN_PROGRESS / IMPLEMENTED / SANDBOX_VERIFIED / CI_VERI
 | 00 | Project bootstrap | CI_VERIFIED | PR #2 (open, awaiting owner review); branch `arena/73cd857f-mokama-v1`; base `fe05e299`. CI run 48018653166 (**pull_request**): all 4 jobs success — py3.11, py3.12, dependency audit, workflow syntax. Local: 116 pytest passed, ruff/ruff-format/mypy clean, `/healthz` 200 / `/readyz` 200 (live) / 503 (dependency down), PostgreSQL 16.16, Redis 6.2.14, 4/4 extensions, pip-audit clean. Docker build NOT RUN. No migration. |
 | 01 | Core platform | CI_VERIFIED | PR #3 left open and unmerged by the agent; see Prompt 01 evidence below. |
 | 02 | Database schema and migrations | MERGED | PR #4 **MERGED** into `main` at merge commit `5cbc8ce`; P02 head `8ee30f4a69a17a3db5d885b3f71147dd15118f5e` per PR metadata. Verified in its own run: PR run 48082136103 passed all 4 required jobs; local `make ci-tests` 447 passed, 0 skipped, 94.16%. The local clone is shallow, so ancestry was not re-checked locally. Reconciling the list and view timestamps is not required for this status. |
-| 03 | Reference data | CI_VERIFIED | Branch `arena/8d593eb4-mokama-v1`, base `5cbc8ce`. Migration `0005_reference_data_contract` (head). Settings registry, cache and invalidation, seed, LGD importer (synthetic-validated only), six `/api/v1/ref` endpoints. Production geography **incomplete**: no verified LGD data is in the repository. See the Prompt 03 section and `docs/DECISIONS.md` D-03-01 to D-03-15. |
+| 03 | Reference data | MERGED | PR #5 merged into main at `23740c5cc3af8e28fd906ca7a71b8382368ab50d`; reviewed tree verified equal to main. Migration `0005_reference_data_contract`; registry/cache, seed/import and six `/api/v1/ref` endpoints. Production geography remains incomplete. |
 | 04 | Authentication (workers and employers) | PLANNED | — |
 | 05 | Profiles, files, consents, review submission | PLANNED | — |
 | 06 | Admin authentication, roles, approvals, audit log, settings | PLANNED | — |

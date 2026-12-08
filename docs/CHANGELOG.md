@@ -283,3 +283,18 @@ statements)**. mypy: 81 files, declared scope.
   `mokama_test`; CI creates `mokama_migrations_test`, and
   `MIGRATION_TEST_DATABASE_URL` supports environments without `CREATEDB`.
 - CI asserts PostgreSQL 16 and Redis 7 at runtime instead of trusting image tags.
+
+## Prompt 04 — authentication (2026-12-08, implementation in progress)
+
+- Reproduced the Prompt 03 baseline (609 passed, 0 skipped, 93.04% coverage) on
+  PostgreSQL 16.16/Redis 6.2.14 before changes.
+- Added user authentication routes and services using existing identity/session
+  models, UoW, Redis, settings service and security primitives.
+- Added Redis atomic OTP challenge/cap/cooldown/consume scripts, HMAC binding,
+  provider interface and explicit fail-closed production behavior.
+- Added access JWT validation, hashed rotating refresh sessions, PIN controls,
+  logout/session management and phone-change/recovery state.
+- Added forward migration `0006_auth_sessions` for OTP/PIN session
+  proof and lost-phone recovery cooldown; no new tables.
+- Added integration coverage for real Redis atomic OTP behavior and persisted PIN
+  lockout after an unsuccessful API response. Full Prompt 04 gates are pending.

@@ -135,3 +135,16 @@ schema and is not altered by Prompt 03.
 
 Two `PaymentMode` enums exist: `app/core/config.py` (`ESCROW`, `RECORD_ONLY`,
 `MOCK`) and `app/db/models/enums.py` (`ESCROW`, `RECORD_ONLY`). See D-03-15.
+
+## Prompt 04 — authentication forward fields (migration `0006_auth_sessions`)
+
+- `auth_sessions.auth_method` is non-null (`otp` or `pin`) and distinguishes
+  recent OTP authentication from PIN login. Existing rows migrate as `otp`.
+- `phone_change_requests.not_before` records the lost-phone recovery cooldown;
+  it is set to creation + 24 hours. A pending request remains under review and is
+  never auto-approved by elapsed time.
+- No new table is added. `users`, `user_roles`, `auth_sessions`, `otp_events`,
+  `consents`, and `phone_change_requests` remain the authentication records.
+- Migration chain remains linear: `0006_auth_sessions` follows
+  `0005_reference_data_contract`. Runtime role uses existing table grants; the
+  migration owner remains responsible for schema changes.
