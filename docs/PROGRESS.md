@@ -1,9 +1,32 @@
 # Implementation progress
 
-## Prompt 02 — schema, migrations and CI failure correction (2026-12-08, active)
+## Prompt 03 — reference data (2026-12-08, active)
 
-Implementation is on `arena/64ab8f70-mokama-v1`, PR #4 remains open. Do not merge
-or start Prompt 03. Prompt 01 remains the immutable migration ancestor.
+Implementation is on `arena/8d593eb4-mokama-v1`, based on `main` at `5cbc8ce`.
+Owner approval: "PROMPT 03 APPROVED IMPLEMENTATION", with D1–D8. Prompt 02 is
+**MERGED** (PR #4); the earlier "PR #4 open" wording is superseded and corrected
+above. Prompt 04 has not begun.
+
+- Migration: `0005_reference_data_contract` extends `0004_schema_integrity`. The
+  Alembic chain is linear. `alembic check` reports no drift. Tables: 65 ORM tables
+  (no new table); columns and constraints change as described in
+  `docs/SCHEMA_INVENTORY.md`.
+- Settings: 59 registry entries, 58 seeded, 12 public. Derived and env-only keys
+  are not stored. Operator values survive reseeding.
+- Geography: the importer validates a manifest, checksums and a CSV contract
+  before writing. It is proven only against the **synthetic** fixture
+  (`tests/fixtures/locations_synthetic/`). **Production Odisha geography is not
+  imported, and is incomplete** until a verified LGD export is supplied. See
+  `docs/DATA_IMPORT.md`.
+- Pincodes are deferred (D3).
+- Known inconsistency recorded, not refactored: two `PaymentMode` enums (D-03-15).
+
+Gates are recorded in the Prompt 03 evidence below.
+
+## Prompt 02 — schema, migrations and CI failure correction (2026-12-08, merged)
+
+Historical record. Implementation was on `arena/64ab8f70-mokama-v1`; PR #4 is now
+MERGED. Prompt 01 remains the immutable migration ancestor.
 
 - Confirmed original CI root cause was a test URL rendering bug: `str(SQLAlchemy
   URL)` masks the password by default (`***`). The sandbox's trust-auth PostgreSQL
@@ -47,8 +70,8 @@ Status options: PLANNED / IN_PROGRESS / IMPLEMENTED / SANDBOX_VERIFIED / CI_VERI
 |---|---|---|---|
 | 00 | Project bootstrap | CI_VERIFIED | PR #2 (open, awaiting owner review); branch `arena/73cd857f-mokama-v1`; base `fe05e299`. CI run 48018653166 (**pull_request**): all 4 jobs success — py3.11, py3.12, dependency audit, workflow syntax. Local: 116 pytest passed, ruff/ruff-format/mypy clean, `/healthz` 200 / `/readyz` 200 (live) / 503 (dependency down), PostgreSQL 16.16, Redis 6.2.14, 4/4 extensions, pip-audit clean. Docker build NOT RUN. No migration. |
 | 01 | Core platform | CI_VERIFIED | PR #3 left open and unmerged by the agent; see Prompt 01 evidence below. |
-| 02 | Database schema and migrations | CI_VERIFIED | PR #4 open; exact SHA `dd01f184feb64b9eb6d4d0875b2863f768f3f93d`: PR run 48082136103 passed all 4 required jobs. Local `make ci-tests`: 447 passed, 0 skipped, 94.16%; isolated migration module 25 passed. One earlier push run failed the deferred-ledger test and remains unexplained/non-reproducible. See this section and `docs/HANDOVER.md`. |
-| 03 | Reference data | PLANNED | — |
+| 02 | Database schema and migrations | MERGED | PR #4 **MERGED** into `main` at merge commit `5cbc8ce`; P02 head `8ee30f4a69a17a3db5d885b3f71147dd15118f5e` per PR metadata. Verified in its own run: PR run 48082136103 passed all 4 required jobs; local `make ci-tests` 447 passed, 0 skipped, 94.16%. The local clone is shallow, so ancestry was not re-checked locally. Reconciling the list and view timestamps is not required for this status. |
+| 03 | Reference data | IMPLEMENTED | Branch `arena/8d593eb4-mokama-v1`, base `5cbc8ce`. Migration `0005_reference_data_contract` (head). Settings registry, cache and invalidation, seed, LGD importer (synthetic-validated only), six `/api/v1/ref` endpoints. Production geography **incomplete**: no verified LGD data is in the repository. See the Prompt 03 section and `docs/DECISIONS.md` D-03-01 to D-03-15. |
 | 04 | Authentication (workers and employers) | PLANNED | — |
 | 05 | Profiles, files, consents, review submission | PLANNED | — |
 | 06 | Admin authentication, roles, approvals, audit log, settings | PLANNED | — |

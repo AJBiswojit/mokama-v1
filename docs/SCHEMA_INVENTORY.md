@@ -92,3 +92,46 @@ service activation requires a later dedicated service prompt, provider adapter
 contract, idempotency/reconciliation behavior, and integration tests against a
 provider sandbox or explicitly approved mock. The nightly ledger verifier is
 also deferred. These are not implied to be complete by the presence of tables.
+
+## Prompt 03 — reference data contract (migration `0005_reference_data_contract`)
+
+Head after Prompt 03: **`0005_reference_data_contract`**, extending
+`0004_schema_integrity`. The chain is still linear. The table count is unchanged
+at **65 ORM tables** (excluding `alembic_version`); Prompt 03 adds columns,
+constraints and indexes only. `alembic check` reports no drift.
+
+| Table | Prompt 03 change |
+| --- | --- |
+| `states` | `name_hi`, `name_or` nullable; `name_hi_review` / `name_or_review` (`missing`, `unreviewed`, `reviewed`); `is_active`, `sort_order`; `lgd_code` (digits, unique); `census_2011_code` (digits, unique). Index `ix_states_active_sort`. |
+| `districts` | Same translation and activity columns; `lgd_code`, `census_2011_code` (separate namespaces, digits, unique). Index `ix_districts_active_sort`. |
+| `blocks` | Same translation and activity columns; `lgd_code` (digits, unique). `pincode_hint` exists from Part D only; no pincode behaviour (D3). Index `ix_blocks_active_sort`. Census sub-districts are never stored here. |
+| `trades` | Translations nullable with review status. `is_active` and `sort_order` already existed (0004). Slug is unique and stable. |
+| `employer_categories` | Translations nullable with review status. `is_active` and `sort_order` already existed (0004). Slug is unique and stable. |
+| `settings` | `key` must match `^[A-Z][A-Z0-9_]*$` (`ck_settings_key_format`). `value` is nullable JSONB. `description` is nullable. `updated_by` references `admin_users`. |
+
+Constraint names follow the existing naming convention: `ck_<table>_name_<lang>`
+(translation rule), `ck_<table>_<column>_digits`, `uq_<table>_<column>`, and
+`ix_<table>_active_sort`.
+
+### Runtime permissions
+
+`mokama_app` keeps SELECT only on `states`, `districts`, `blocks`, `trades`,
+`employer_categories` and `settings`. INSERT, UPDATE, DELETE and TRUNCATE are
+revoked. Writes go through the operator commands on the migration or seed
+connection. Asserted in `tests/integration/test_migrations.py`.
+
+### Downgrade
+
+`0005` downgrade raises SQLSTATE 55000 (`downgrade 0005 refused`) when a row holds
+data the 0004 shape cannot represent. Otherwise it restores the 0004 shape and
+grants. It never invents a translation and never drops data silently.
+
+### Pre-existing condition recorded, not changed
+
+`districts.code` is nullable and `states.code` is not. This comes from the 0004
+schema and is not altered by Prompt 03.
+
+### Known inconsistency recorded, not refactored
+
+Two `PaymentMode` enums exist: `app/core/config.py` (`ESCROW`, `RECORD_ONLY`,
+`MOCK`) and `app/db/models/enums.py` (`ESCROW`, `RECORD_ONLY`). See D-03-15.

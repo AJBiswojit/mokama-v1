@@ -1,6 +1,33 @@
 # Changelog
 
-## Prompt 02 — database schema and migrations (2026-12-08, in progress)
+## Prompt 03 — reference data (2026-12-08, implemented)
+
+- Migration `0005_reference_data_contract` (head): nullable Hindi and Odia names
+  with review status; namespaced LGD and Census codes; activity and sort order on
+  geography; `settings` key format; runtime role read-only for reference data and
+  settings. Downgrade refuses instead of discarding data. See
+  `docs/SCHEMA_INVENTORY.md`.
+- Typed settings registry (59 entries, 58 seeded, 12 public). Settings service
+  with a 60 s monotonic TTL, coalesced refresh, Redis invalidation on
+  `mokama:settings:invalidate` published after commit, a reconnecting listener
+  cancelled in lifespan, and fail-closed reads on database failure.
+- Operator commands: `make seed` (`scripts/seed_reference.py`) and
+  `make import-locations` (`scripts/import_locations.py`). The `seed` target was a
+  no-op and now runs the seed. Both are idempotent and report counts. The importer
+  validates the full dataset before writing, and refuses synthetic data unless
+  `--allow-synthetic` is given (never in prod). See `docs/DATA_IMPORT.md`.
+- Six public endpoints under `/api/v1/ref`: states, districts, blocks, trades,
+  employer-categories and config. Active items only, stable order, ETag and 304,
+  `Vary: Accept-Language`, 404 for unknown or inactive parents, 422 for malformed
+  IDs, and a strict `/ref/config` allowlist.
+- Production geography is **not** imported. No verified LGD export is in the
+  repository, so Odisha geography is incomplete. No codes were invented.
+- Pincodes are deferred (D3). Two `PaymentMode` enums remain, documented and not
+  refactored (D-03-15).
+- Documentation: `docs/DECISIONS.md` D-03-01 to D-03-15; `docs/PROGRESS.md` row 03
+  set to IMPLEMENTED and row 02 corrected to MERGED; `docs/HANDOVER.md` corrected.
+
+## Prompt 02 — database schema and migrations (2026-12-08, merged as PR #4)
 
 - Added 64 Prompt 02 ORM tables across identity, reference, jobs, work, payments,
   disputes and trust/operations while preserving Prompt 01's
