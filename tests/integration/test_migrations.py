@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -222,13 +223,62 @@ def test_history_is_linear_from_prompt_01_to_prompt_02_head(alembic_target: str)
     assert _output(heads).count("(head)") == 1
 
 
+def _diagnose_on_failure(func: Any) -> Any:
+    """Tag a failing migration test with a sanitized CI_DIAG_SAFE token (CI only signal).
+
+    Adds the test name and the exception class. Never copies the message, SQL or DSN.
+    The original exception is re-raised unchanged in meaning; only the message gains
+    the safe token that scripts/report_pytest_failures.py surfaces.
+    """
+    import functools
+
+    if inspect_iscoroutinefunction(func):
+
+        @functools.wraps(func)
+        async def _async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return await func(*args, **kwargs)
+            except AssertionError as exc:
+                raise AssertionError(
+                    f"CI_DIAG_SAFE:test={func.__name__},{_exc_token(exc)}"
+                ) from None
+
+        return _async_wrapper
+
+    @functools.wraps(func)
+    def _sync_wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return func(*args, **kwargs)
+        except AssertionError as exc:
+            raise AssertionError(f"CI_DIAG_SAFE:test={func.__name__},{_exc_token(exc)}") from None
+
+    return _sync_wrapper
+
+
+def inspect_iscoroutinefunction(func: Any) -> bool:
+    import inspect
+
+    return inspect.iscoroutinefunction(func)
+
+
+def _exc_token(exc: BaseException) -> str:
+    """Exception class of the underlying cause, safe to publish (no message)."""
+    cause = exc.__cause__ or exc.__context__
+    name = type(cause).__name__ if cause is not None else "AssertionError"
+    safe = name if re.fullmatch(r"[A-Za-z]{1,80}", name) else "UnknownError"
+    return f"cause={safe}"
+
+
+@_diagnose_on_failure
 def test_upgrade_head_on_an_empty_database(fresh_alembic_target: str) -> None:
     """Applying to an empty database must succeed from scratch."""
     downgrade = _alembic("downgrade", "base", database_url=fresh_alembic_target)
-    assert downgrade.returncode == 0, downgrade.stderr
+    assert downgrade.returncode == 0, (
+        f"CI_DIAG_SAFE:{_alembic_diagnostic('downgrade base', downgrade)}"
+    )
 
     upgrade = _alembic("upgrade", "head", database_url=fresh_alembic_target)
-    assert upgrade.returncode == 0, _output(upgrade)
+    assert upgrade.returncode == 0, f"CI_DIAG_SAFE:{_alembic_diagnostic('upgrade head', upgrade)}"
     assert HEAD_REVISION in _output(upgrade)
 
 
@@ -257,6 +307,7 @@ async def test_upgrade_creates_prompt01_and_prompt02_inventory(alembic_target: s
     )
 
 
+@_diagnose_on_failure
 async def test_downgrade_to_base_removes_everything(fresh_alembic_target: str) -> None:
     """Schema downgrade is complete but preserves the cluster-wide runtime role."""
     upgrade = _alembic("upgrade", "head", database_url=fresh_alembic_target)
@@ -285,6 +336,7 @@ async def test_downgrade_to_base_removes_everything(fresh_alembic_target: str) -
     assert restore.returncode == 0, restore.stderr
 
 
+@_diagnose_on_failure
 def test_round_trip_is_idempotent(fresh_alembic_target: str) -> None:
     """up -> down -> up must leave the same head (no data-dependent drift)."""
     for _ in range(2):
@@ -1007,6 +1059,7 @@ async def test_runtime_database_role_is_real_restricted_and_non_owner(
         await owner_engine.dispose()
 
 
+@_diagnose_on_failure
 async def test_existing_prompt01_records_survive_prompt02_upgrade(
     fresh_alembic_target: str,
 ) -> None:
@@ -1479,50 +1532,68 @@ REF_LOCALISED = REF_TABLES
 
 @pytest.fixture
 def fresh_alembic_target(alembic_target: str) -> Any:
-    """A guarded, empty copy of the owned migration database for one Prompt 03 test.
+    """The owned migration database, reset to an empty schema for one test.
 
-    The shared ``alembic_target`` carries state from the Prompt 01/02 tests that run
-    before these (``alembic_version``, idempotency and ledger rows), and resetting it
-    in place breaks their order-dependent chain. Each Prompt 03 downgrade test
-    therefore runs on its own ``*_fresh`` database, created and dropped here. The
-    name is checked against the same test-database guard, so it can never touch a
-    shared or production database.
+    CI pre-creates ``mokama_migrations_test`` and gives the test role ownership
+    *without* CREATEDB (ci.yml: the pipeline must not depend on CREATEDB). So this
+    fixture never creates a database. It resets the schema of the one database the
+    suite owns, then reinstalls the extensions the way CI does. The target is
+    checked by the same guard first.
     """
+    assert_safe_test_database(alembic_target)
+    reset_owned_database(alembic_target)
+    return alembic_target
+
+
+def reset_owned_database(alembic_target: str) -> None:
+    """Empty the owned migration database and restore its extensions (owner-only DDL)."""
     import asyncio
 
-    fresh_url = str(make_url(alembic_target).set(database=_fresh_name(alembic_target)))
-    assert_safe_test_database(fresh_url)
-    admin_url = str(make_url(alembic_target).set(database="postgres"))
-    name = _fresh_name(alembic_target)
+    assert_safe_test_database(alembic_target)
 
-    async def _recreate() -> None:
-        engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
+    async def _reset() -> None:
+        engine = create_async_engine(alembic_target, isolation_level="AUTOCOMMIT")
         try:
             async with engine.connect() as connection:
-                await connection.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
-                await connection.execute(text(f'CREATE DATABASE "{name}"'))
+                await connection.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
+                await connection.execute(text("CREATE SCHEMA public"))
+                for extension in ("pgcrypto", "btree_gist", "pg_trgm", "citext"):
+                    await connection.execute(text(f"CREATE EXTENSION IF NOT EXISTS {extension}"))
         finally:
             await engine.dispose()
 
-    async def _drop() -> None:
-        engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
-        try:
-            async with engine.connect() as connection:
-                await connection.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
-        finally:
-            await engine.dispose()
-
-    asyncio.run(_recreate())
-    try:
-        yield fresh_url
-    finally:
-        asyncio.run(_drop())
+    asyncio.run(_reset())
 
 
-def _fresh_name(alembic_target: str) -> str:
-    """Name of the per-test database: the migration DB name with a ``_fresh`` suffix."""
-    base = make_url(alembic_target).database or ""
-    return f"{base}_fresh_test"
+def _alembic_diagnostic(step: str, result: subprocess.CompletedProcess[str]) -> str:
+    """Safe summary of a failed alembic step: step, return code, error class and revision.
+
+    Only the exception class name and the revision id are read from the output. The
+    message, SQL, parameters and connection details are never returned.
+    """
+    text_ = (result.stderr or "") + (result.stdout or "")
+    classes = re.findall(r"\b([A-Z][A-Za-z]+Error)\b", text_)
+    error_class = classes[0] if classes else "none"
+    revision = re.findall(r"Running (?:up|down)grade (\S+) ->", text_)
+    rev = revision[-1] if revision else "none"
+    safe_rev = rev if re.fullmatch(r"[0-9A-Za-z_]{1,64}|none", rev) else "none"
+    safe_class = error_class if re.fullmatch(r"[A-Za-z]{1,80}|none", error_class) else "none"
+    return (
+        f"step={step.replace(' ', '_')},rc={result.returncode},"
+        f"error={safe_class},revision={safe_rev}"
+    )
+
+
+def _safe_diagnostic(exc: BaseException) -> str:
+    """A non-sensitive token for CI annotations: exception class and SQLSTATE only.
+
+    Never the message, SQL, parameters or connection details (see
+    scripts/report_pytest_failures.py). Used only on failure paths.
+    """
+    orig = getattr(exc, "orig", None) or getattr(exc, "__cause__", None) or exc
+    state = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None) or "none"
+    safe_state = str(state) if re.fullmatch(r"[0-9A-Z]{1,5}", str(state)) else "none"
+    return f"exc={type(orig).__name__},sqlstate={safe_state}"
 
 
 def _run_alembic_downgrade(database_url: str, revision: str) -> subprocess.CompletedProcess[str]:
@@ -1534,6 +1605,7 @@ async def _scalar(engine: Any, sql: str, params: dict[str, Any] | None = None) -
         return await connection.scalar(text(sql), params or {})
 
 
+@_diagnose_on_failure
 async def test_0005_adds_nullable_translations_with_review_status(
     fresh_alembic_target: str,
 ) -> None:
@@ -1568,6 +1640,7 @@ async def test_0005_adds_nullable_translations_with_review_status(
         await engine.dispose()
 
 
+@_diagnose_on_failure
 async def test_review_status_check_rejects_a_reviewed_missing_translation(
     fresh_alembic_target: str,
 ) -> None:
@@ -1590,6 +1663,7 @@ async def test_review_status_check_rejects_a_reviewed_missing_translation(
         await engine.dispose()
 
 
+@_diagnose_on_failure
 async def test_external_codes_are_namespaced_and_digits_only(
     fresh_alembic_target: str,
 ) -> None:
@@ -1617,6 +1691,7 @@ async def test_external_codes_are_namespaced_and_digits_only(
         await engine.dispose()
 
 
+@_diagnose_on_failure
 async def test_settings_key_format_is_enforced(fresh_alembic_target: str) -> None:
     assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
     engine = _engine(fresh_alembic_target)
@@ -1633,6 +1708,7 @@ async def test_settings_key_format_is_enforced(fresh_alembic_target: str) -> Non
         await engine.dispose()
 
 
+@_diagnose_on_failure
 async def test_runtime_role_is_read_only_for_reference_and_settings(
     fresh_alembic_target: str,
 ) -> None:
@@ -1657,6 +1733,7 @@ async def test_runtime_role_is_read_only_for_reference_and_settings(
         await engine.dispose()
 
 
+@_diagnose_on_failure
 async def test_downgrade_refuses_when_translations_would_be_lost(fresh_alembic_target: str) -> None:
     """Downgrade must not discard a reviewed translation or invent a missing one (D1)."""
     assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
