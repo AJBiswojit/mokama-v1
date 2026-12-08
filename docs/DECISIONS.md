@@ -388,3 +388,27 @@ Consequences, verified rather than assumed:
 
 Corrective action for later prompts: start each prompt on a fresh Arena branch cut
 from the then-current `origin/main`, so this exception is not repeated.
+
+### D-01-16 — Migration tests own a scratch database
+`test_migrations.py` previously ran `alembic downgrade base` against the shared
+test database. That drops every table, so any other process using the same
+database sees its schema disappear mid-run - and CI did exactly that: the
+`py3.12` leg of the `push` run failed while the `py3.12` leg of the `pull_request`
+run was executing against the same services.
+
+The migration module now creates, migrates and drops its own database
+(`mokama_migrations_test`, module-scoped, so one `CREATE DATABASE` per run). The
+name deliberately satisfies `app.core.testguards` (`*_test`), which is also proof
+that the guard covers dynamically created databases: the first name chosen
+(`mokama_test_migrations`) was rejected by it.
+
+Verified by running the full suite six times sequentially (6/6 green) and by
+reviewing the failure signature. The remaining cross-process sensitivity is
+inherent and recorded in the handover: tests in
+`test_idempotency_postgres.py` and `test_ratelimit_redis.py` use fixed keys and
+truncate shared tables, so they assume one pytest process per database - which is
+what GitHub Actions provides (each matrix leg gets its own runner and its own
+service containers). Deliberately sharing one database between two full suites
+does fail; that is a fixture-hygiene property, not a product defect, and it is
+out of scope to rewrite every test's key strategy for a configuration the pipeline
+never exercises.

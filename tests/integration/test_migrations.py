@@ -17,10 +17,12 @@ import datetime as dt
 import os
 import subprocess
 import sys
+from typing import Any
 
 import pytest
 from app.core.testguards import assert_safe_test_database
 from sqlalchemy import text
+from sqlalchemy.engine import make_url
 
 pytestmark = pytest.mark.integration
 
@@ -60,9 +62,75 @@ def _output(result: subprocess.CompletedProcess[str]) -> str:
     return result.stdout + result.stderr
 
 
-@pytest.fixture
-def alembic_target(test_database_url: str) -> str:
-    return test_database_url
+#: Name of the throwaway database these tests migrate. Never the shared test
+#: database: ``downgrade base`` drops every table, and a sibling pytest process
+#: (CI runs the 3.11 and 3.12 legs at the same time) would see its schema vanish
+#: mid-run. That is not hypothetical - it failed a CI leg during the audit.
+# The name must satisfy app.core.testguards (mokama_test, *_test, test_*), which
+# is itself proof that the guard covers dynamically created databases.
+SCRATCH_DB_NAME = "mokama_migrations_test"
+
+
+def _url_for(url: str, database: str) -> str:
+    """Swap the database name in a SQLAlchemy URL."""
+    from sqlalchemy.engine import make_url
+
+    return str(make_url(url).set(database=database))
+
+
+@pytest.fixture(scope="module")
+def alembic_target(test_database_url: str) -> Any:
+    """An isolated, empty database for the whole migration module.
+
+    Created once, migrated freely (including ``downgrade base``), and dropped at
+    the end. Module scope keeps the subprocess cost to one ``CREATE DATABASE``
+    instead of one per test.
+    """
+    import asyncio
+
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    assert_safe_test_database(test_database_url)
+    assert_safe_test_database(_url_for(test_database_url, SCRATCH_DB_NAME))
+
+    # Create the engine *inside* each ``asyncio.run`` block: an asyncpg engine
+    # created outside the loop that uses it fails on teardown with "attached to a
+    # different loop" (the setup path happened to work because a sync SQLAlchemy
+    # URL also accepts the default loop).
+    admin_url = str(make_url(test_database_url).set(database="postgres"))
+
+    async def _drop_database() -> None:
+        engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
+        try:
+            async with engine.connect() as connection:
+                await connection.execute(
+                    text(f'DROP DATABASE IF EXISTS "{SCRATCH_DB_NAME}" WITH (FORCE)')
+                )
+        finally:
+            await engine.dispose()
+
+    async def _create_database() -> None:
+        await _drop_database()
+        engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
+        try:
+            async with engine.connect() as connection:
+                await connection.execute(text(f'CREATE DATABASE "{SCRATCH_DB_NAME}"'))
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_create_database())
+    try:
+        yield _url_for(test_database_url, SCRATCH_DB_NAME)
+    finally:
+        asyncio.run(_drop_database())
+
+
+def _scratch_engine(alembic_target: str) -> Any:
+    """An engine bound to the isolated scratch database."""
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    return create_async_engine(alembic_target, pool_size=2, max_overflow=0)
 
 
 def _split_scratch(tables: set[str]) -> tuple[set[str], set[str]]:
@@ -109,11 +177,14 @@ def test_upgrade_head_on_an_empty_database(alembic_target: str) -> None:
     assert HEAD_REVISION in _output(upgrade)
 
 
-async def test_upgrade_creates_only_the_infrastructure_table(
-    alembic_target: str, db_engine: object
-) -> None:
+async def test_upgrade_creates_only_the_infrastructure_table(alembic_target: str) -> None:
     _alembic("upgrade", "head", database_url=alembic_target)
-    tables, scratch = _split_scratch(await _tables(db_engine))
+    engine = _scratch_engine(alembic_target)
+    try:
+        found = await _tables(engine)
+    finally:
+        await engine.dispose()
+    tables, scratch = _split_scratch(found)
     assert not scratch, (
         "a test leaked scratch table(s) into the schema; the owning fixture must "
         f"drop them: {sorted(scratch)}"
@@ -124,11 +195,16 @@ async def test_upgrade_creates_only_the_infrastructure_table(
     assert "idempotency_keys" in tables
 
 
-async def test_downgrade_to_base_removes_everything(alembic_target: str, db_engine: object) -> None:
+async def test_downgrade_to_base_removes_everything(alembic_target: str) -> None:
     """``alembic downgrade base`` must be complete, or a rollback is a lie."""
     result = _alembic("downgrade", "base", database_url=alembic_target)
     assert result.returncode == 0, result.stderr
-    tables, scratch = _split_scratch(await _tables(db_engine))
+    engine = _scratch_engine(alembic_target)
+    try:
+        found = await _tables(engine)
+    finally:
+        await engine.dispose()
+    tables, scratch = _split_scratch(found)
     assert tables == set(), f"downgrade left tables behind: {sorted(tables)}"
     assert not scratch, f"a test leaked scratch table(s): {sorted(scratch)}"
 
@@ -185,12 +261,11 @@ async def test_migration_uses_the_validated_database_url(
         _alembic("upgrade", "head", database_url=dev_url)
 
 
-async def test_constraints_are_enforced_by_the_database(
-    alembic_target: str, db_engine: object
-) -> None:
+async def test_constraints_are_enforced_by_the_database(alembic_target: str) -> None:
     """The CHECK constraints must reject invalid rows, not just document them."""
     _alembic("upgrade", "head", database_url=alembic_target)
-    async with db_engine.begin() as connection:  # type: ignore[attr-defined]
+    db_engine = _scratch_engine(alembic_target)
+    async with db_engine.begin() as connection:
         await connection.execute(text("TRUNCATE idempotency_keys"))
 
     # Native datetime objects: asyncpg rejects a string for a timestamptz column,
@@ -218,7 +293,7 @@ async def test_constraints_are_enforced_by_the_database(
 
     # state must be one of the two known values.
     with pytest.raises(Exception, match="idempotency_state_valid"):
-        async with db_engine.begin() as connection:  # type: ignore[attr-defined]
+        async with db_engine.begin() as connection:
             await connection.execute(
                 insert,
                 {**base, "state": "nonsense", "lease": future, "expires": future, "status": None},
@@ -226,7 +301,7 @@ async def test_constraints_are_enforced_by_the_database(
 
     # A completed row must carry a response status.
     with pytest.raises(Exception, match="completed_has_response"):
-        async with db_engine.begin() as connection:  # type: ignore[attr-defined]
+        async with db_engine.begin() as connection:
             await connection.execute(
                 insert,
                 {**base, "state": "completed", "lease": future, "expires": future, "status": None},
@@ -236,7 +311,7 @@ async def test_constraints_are_enforced_by_the_database(
     # outlives its replay window also trips this constraint first, which is why
     # the lease rule is asserted through the constraint it actually belongs to.)
     with pytest.raises(Exception, match="expiry_after_creation"):
-        async with db_engine.begin() as connection:  # type: ignore[attr-defined]
+        async with db_engine.begin() as connection:
             await connection.execute(
                 insert,
                 {**base, "state": "in_progress", "lease": future, "expires": past, "status": None},
@@ -244,7 +319,7 @@ async def test_constraints_are_enforced_by_the_database(
 
     # The lease must not outlive the replay window (both timestamps in the future).
     with pytest.raises(Exception, match="lease_within_expiry"):
-        async with db_engine.begin() as connection:  # type: ignore[attr-defined]
+        async with db_engine.begin() as connection:
             await connection.execute(
                 text(
                     "INSERT INTO idempotency_keys (key, user_id, route, request_hash, state,"
@@ -254,6 +329,7 @@ async def test_constraints_are_enforced_by_the_database(
                 ),
                 {**base, "state": "in_progress"},
             )
+    await db_engine.dispose()
 
 
 def test_scratch_table_detection_separates_leaks_from_schema() -> None:

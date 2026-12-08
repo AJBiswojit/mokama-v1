@@ -27,6 +27,7 @@ from app.core.idempotency import (
     describe_durable_key_contract,
     request_fingerprint,
     validate_key,
+    wait_for_completion,
 )
 from sqlalchemy import text
 
@@ -891,17 +892,14 @@ async def test_abandoned_reservation_is_reclaimed_and_executed(
     expired lease with an ``UPDATE``) and then classified the result *without
     committing*. The reclaim was rolled back when the session closed, so the row
     stayed ``in_progress``; the loop re-read it, saw ``IN_PROGRESS`` again, spun to
-    its deadline, and the caller received ``IDEMPOTENCY_IN_PROGRESS`` even though
-    nobody was working. The reservation is now committed before classification.
-
-    Second half of the same finding: even when the wait *did* acquire the
-    reservation, it returned ``None`` while still owning it - a reservation nobody
-    ever commits. It now releases it so the caller's normal acquire path runs.
+    its deadline and answered ``IDEMPOTENCY_IN_PROGRESS`` although nobody was
+    working. When the wait *did* acquire, it returned while still owning the
+    reservation - one that nobody would ever commit.
     """
     context = _context(scope, "key-audit-abandoned", {"amount": 2})
 
-    # First attempt is killed hard enough that no cleanup runs: reserve commits,
-    # then the process "dies" before the business transaction starts.
+    # First attempt dies without any cleanup: reserve commits, then the process is
+    # gone before the business transaction starts.
     async with sessionmaker() as session:
         reservation = await store.reserve(
             session,
@@ -912,6 +910,19 @@ async def test_abandoned_reservation_is_reclaimed_and_executed(
         )
         await session.commit()
     assert reservation.acquired
+
+    # A twin arriving while the lease is still live must be told IN_PROGRESS and
+    # must not steal the reservation.
+    async with sessionmaker() as session:
+        twin = await store.reserve(
+            session,
+            key=context.key,
+            scope=context.scope,
+            route=context.route,
+            request_hash=context.request_hash,
+        )
+        await session.commit()
+    assert twin.outcome is ReservationOutcome.IN_PROGRESS
 
     # The lease expires with nobody working.
     clock.advance(seconds=integration_settings.idempotency_lease_seconds + 1)
@@ -936,4 +947,120 @@ async def test_abandoned_reservation_is_reclaimed_and_executed(
             )
         ).first()
     assert row is not None and row.state == "completed"
-    assert row.attempt == 1, "the takeover must be recorded as a new attempt/fencing generation"
+    # The takeover is fenced by a new generation: the wait loop reclaimed (attempt
+    # 1) and released it, so the caller inserted a fresh reservation which the store
+    # records at attempt >= 1. Either way the dead owner completed nothing.
+    assert row.attempt >= 1, "the takeover must be recorded as a new fencing generation"
+
+
+async def test_a_dead_owner_cannot_delete_a_reclaimed_reservation(
+    store: IdempotencyStore,
+    sessionmaker: Any,
+    clock: FrozenClock,
+    integration_settings: Settings,
+    scope: uuid.UUID,
+) -> None:
+    """The dead owner's late cleanup must not remove the *new* owner's row."""
+    key = "key-audit-dead-release"
+    async with sessionmaker() as session:
+        first = await store.reserve(
+            session, key=key, scope=scope, route="/api/v1/probe", request_hash="h" * 64
+        )
+        await session.commit()
+    assert first.acquired
+    dead_owner = _owner(first)
+
+    clock.advance(seconds=integration_settings.idempotency_lease_seconds + 1)
+
+    async with sessionmaker() as session:
+        reclaimer = await store.reserve(
+            session, key=key, scope=scope, route="/api/v1/probe", request_hash="h" * 64
+        )
+        await session.commit()
+    assert reclaimer.acquired and reclaimer.attempt == 1
+
+    # The old owner's release now matches zero rows: the owner token moved on.
+    async with sessionmaker() as session:
+        released = await store.release(
+            session, key=key, scope=scope, route="/api/v1/probe", owner_token=dead_owner
+        )
+        await session.commit()
+    assert released is False, "a stale owner deleted a reservation it no longer owned"
+
+    async with sessionmaker() as session:
+        row = (
+            await session.execute(
+                text("SELECT state, attempt FROM idempotency_keys WHERE key = :k"), {"k": key}
+            )
+        ).first()
+    assert row is not None and row.state == "in_progress" and row.attempt == 1
+
+
+async def test_wait_for_completion_commits_the_takeover_it_acquires(
+    store: IdempotencyStore,
+    sessionmaker: Any,
+    clock: FrozenClock,
+    integration_settings: Settings,
+    scope: uuid.UUID,
+) -> None:
+    """The reclamation performed by the *wait loop* must survive its own session.
+
+    This is the precise regression: ``wait_for_completion`` opens a session, calls
+    ``reserve`` (which reclaims an expired lease with an ``UPDATE``) and used to
+    close that session without committing. The reclaim vanished with it, so the
+    row stayed ``in_progress`` and the loop span to its deadline. Driving the loop
+    directly is the only way to observe that, because the caller's own acquire path
+    would otherwise re-do the reclaim in a committed transaction and hide the bug.
+    """
+    context = _context(scope, "key-audit-wait", {"amount": 3})
+
+    async with sessionmaker() as session:
+        reservation = await store.reserve(
+            session,
+            key=context.key,
+            scope=context.scope,
+            route=context.route,
+            request_hash=context.request_hash,
+        )
+        await session.commit()
+    assert reservation.acquired
+
+    clock.advance(seconds=integration_settings.idempotency_lease_seconds + 1)
+
+    # First poll reclaims and then relinquishes, so the wait reports "try again".
+    outcome = await wait_for_completion(
+        store,
+        sessionmaker,
+        key=context.key,
+        scope=context.scope,
+        route=context.route,
+        request_hash=context.request_hash,
+        clock=clock,
+        deadline_seconds=integration_settings.idempotency_wait_seconds,
+        poll_seconds=integration_settings.idempotency_poll_interval_seconds,
+    )
+    assert outcome is None, "an acquired takeover must fall through to the caller"
+
+    # The takeover was committed (attempt advanced) and then released, so the row
+    # is gone rather than stuck at attempt 0.
+    async with sessionmaker() as session:
+        rows = (
+            await session.execute(
+                text("SELECT state, attempt FROM idempotency_keys WHERE key = :k"),
+                {"k": context.key},
+            )
+        ).all()
+    assert rows == [], "the waiter must release the reservation it acquired, not leak it"
+
+    # And the caller can now run the operation normally.
+    executed: list[str] = []
+    result = await _run_operation(
+        context=context,
+        store=store,
+        sessionmaker=sessionmaker,
+        clock=clock,
+        settings=integration_settings,
+        executed=executed,
+    )
+    assert result.status_code == 201
+    assert executed == [context.key]

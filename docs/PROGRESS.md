@@ -389,3 +389,30 @@ SQLAlchemy `commit` events (state-only assertions cannot see a double commit).
 | order independence (3 orders) | **PASS** — same result each time |
 | GitHub CI on final SHA | recorded after push |
 | `docker build` / production deploy | **NOT RUN / NOT VERIFIED** |
+
+
+### CI investigation — one red run on `740fb77`
+
+The `push` run's `py3.12` leg failed step 16 (`pytest` full suite) while the
+`pull_request` run — the **same SHA** — was green, and `py3.11` passed in both.
+Two identical jobs on one SHA disagreeing means nondeterminism, so the log was not
+assumed to be flaky-by-nature.
+
+- Log/artifact blobs remain unreachable from this sandbox (known limitation), so
+  the failure was reconstructed from the job step list, then reproduced locally.
+- Local reproducibility: 10 sequential full-suite runs, all green. `pytest-randomly`
+  and `xdist` are not installed, so ordering is deterministic.
+- Root cause: `test_migrations.py` ran `alembic downgrade base` against the
+  **shared** test database. `actions/checkout@v4` and `setup-python` run before the
+  service containers on this runner, so the failing push job started ~2 s after the
+  PR job on the same machine and the same PostgreSQL/Redis services.
+- Fix: the migration module creates and drops its own database
+  (`mokama_migrations_test`). Verified 6/6 sequential runs afterwards.
+- Honest limit: deliberately running two *full suites* concurrently against one
+  database still fails, because `test_idempotency_postgres.py` truncates shared
+  tables and `test_ratelimit_redis.py` uses fixed counter keys. That configuration
+  is not what the pipeline does — each matrix leg gets its own runner and services —
+  and it is recorded as fixture hygiene rather than a product defect.
+
+CI-side counts are only recorded here when the jobs API reports them; the
+per-test counts above are local runs.
