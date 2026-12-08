@@ -142,8 +142,11 @@ async def test_validation_error_lists_fields_but_not_values(client: Any) -> None
     assert isinstance(details, dict)
     errors = details["errors"]
     assert errors and "loc" in errors[0]
-    # The submitted value must not be echoed back into an error body.
-    assert "999" not in str(error)
+    # The submitted value must not be echoed back into an error body. Check the
+    # echoed error fields themselves, not the serialised envelope: the envelope
+    # carries a random uuid4 request id, which contains the substring "999" about
+    # 1.5% of the time and made this assertion flake in CI.
+    assert "999" not in str(details)
 
 
 async def test_unhandled_exception_is_a_clean_500(client: Any) -> None:
