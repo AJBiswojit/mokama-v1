@@ -17,7 +17,11 @@ from app.core.errors import RateLimited, ServiceUnavailable
 from app.core.logging import get_logger
 from app.core.security import generate_numeric_code
 from app.core.uow import assert_no_active_transaction
-from app.modules.reference.settings_service import SettingsService
+
+
+class OtpSettings(Protocol):
+    async def get_fresh(self, key: str) -> int: ...
+
 
 _PHONE = re.compile(r"^(?:(?:\+?91)|0)?([6-9][0-9]{9})$")
 logger = get_logger(__name__)
@@ -110,7 +114,7 @@ class OtpService:
     def __init__(
         self,
         redis: redis_asyncio.Redis,
-        settings_service: SettingsService,
+        settings_service: OtpSettings,
         sender: OtpSender,
         secret: str,
         namespace: str = "mokama:auth:otp",

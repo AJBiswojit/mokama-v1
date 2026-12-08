@@ -1,13 +1,13 @@
 # Implementation progress
 
-## Prompt 04 — authentication (2026-12-08, implementation in progress)
+## Prompt 04 — authentication (2026-12-08, audit in progress; merge blocked)
 
 Current branch `arena/5bab5d10-mokama-v1`, based on verified `main` commit
 `23740c5cc3af8e28fd906ca7a71b8382368ab50d`. Prompt 03 reviewed head
 `6adadfb7882f32a6c8be750a5d6763793080e783` and merged tree were verified equal
 (tree `ce53e4b6dbc5fdc52d5574bf16e60b6d8b44adce`); local absence of historical
-object is due to shallow clone. PR #5 is MERGED. Prompt 04 implementation is
-approved; Prompt 05 has not begun.
+object is due to shallow clone. PR #5 is MERGED. Prompt 04 implementation work is on PR #6; final audit is not approved and
+merge is blocked. Prompt 05 has not begun.
 
 - Reproduced baseline before implementation: 234 integration + 375 unit = 609
   passed, zero skipped; coverage 93.04% (Python 3.11.2, PostgreSQL 16.16, Redis 6.2.14).
@@ -20,8 +20,28 @@ approved; Prompt 05 has not begun.
   explicitly documented conservative choice because Prompt 04 omitted PIN shape.
 - Production SMS delivery remains unavailable in Arena; the app defaults to an
   unavailable sender, while integration tests inject an explicit fake.
-- Final unit/integration counts, coverage, CI and remaining limitations will be
-  entered here after all gates run.
+- Audit evidence on initial PR head `2f81e391172c0c2766a807aa7fd4a7053799eb34`:
+  push run 48132277451 and pull_request run 48132300359 both failed in strict
+  mypy before downstream test/docs/docker/lock steps. Dependency-audit and
+  workflow-syntax jobs passed. `gh run view` confirms both matrix mypy steps
+  failed; the log-download endpoint returned EOF. Local strict mypy exposed
+  three test double typing errors, fixed by expressing the OTP settings
+  dependency as a structural protocol and typing the sender correctly.
+- Latest local `make ci-tests`: 244 integration + 382 unit = 626 passed, zero
+  skipped; full coverage 87.45%. Authentication module coverage is approximately
+  60% combined (OTP 72%, recovery 14%, router 67%, service 43%, tokens 84%);
+  these low recovery/service branches mean high-risk phone-change/recovery paths
+  are not sufficiently exercised.
+- Audit gaps currently block merge: registration does not create the Prompt 04
+  empty profile/consent placeholder; CAPTCHA interface/adapter and requested
+  delivery fallback chain are not implemented; lost-phone flow records a pending
+  request but has no review executor, notice delivery or completed cooldown
+  transition. Several session revocation, phone-change and auth failure branches
+  lack end-to-end coverage. The observed auth-session replay and failed-PIN tests
+  do query PostgreSQL after actual HTTP failures, but this does not cover all
+  required concurrency/failure cases. Production SMS is unavailable.
+- Exact PR-head CI must be rerun after pushing corrections. Merge remains blocked
+  until mandatory audit contracts are covered and required checks pass.
 
 ## Prompt 03 — reference data (2026-12-08, MERGED)
 

@@ -2,16 +2,22 @@
 
 ## Current task — Prompt 04 authentication (2026-12-08)
 
-Branch `arena/5bab5d10-mokama-v1`, based on verified `main` at
-`23740c5cc3af8e28fd906ca7a71b8382368ab50d`. The reviewed Prompt 03 head
-`6adadfb7882f32a6c8be750a5d6763793080e783` and merged tree hash were verified
-against local HEAD; shallow clone explains the absent historical object. PR #5 is
-**MERGED**. Prompt 04 implementation is approved; do not start Prompt 05.
+Branch `arena/5bab5d10-mokama-v1`, based on `main` at
+`23740c5cc3af8e28fd906ca7a71b8382368ab50d`. Prompt 03 PR #5 is **MERGED**.
+Prompt 04 PR #6 is open and must not be merged yet. The initial PR head was
+`2f81e391172c0c2766a807aa7fd4a7053799eb34`; push and pull_request CI runs
+`48132277451` and `48132300359` both failed at strict mypy (app+scripts+tests).
+The local full tests passed, but the audit found feature and security evidence
+still incomplete. A Protocol typing correction is underway; rerun full CI on the
+new head. Do not begin Prompt 05 or merge PR #6.
 
-Before implementation the full Prompt 03 baseline was reproduced: 609 passed,
-zero skipped, 93.04% coverage (234 integration, 375 unit) on Python 3.11.2,
-PostgreSQL 16.16 and Redis 6.2.14. Current implementation and final validation
-status are recorded in the Prompt 04 section of `docs/PROGRESS.md` and this file.
+Before implementation the Prompt 03 baseline was reproduced: 609 passed,
+zero skipped, 93.04% coverage (234 integration, 375 unit). Latest local
+`make ci-tests`: 626 passed, zero skipped (244 integration, 382 unit), 87.45%
+overall coverage; auth-module combined coverage is approximately 60% (otp 72%,
+recovery 14%, router 67%, service 43%, tokens 84%). These local results do not
+replace CI; on the recorded head, all CI matrix jobs failed at mypy before tests.
+The full audit remains open; current gaps are recorded below.
 
 The authentication implementation reuses existing identity models, Base, UoW,
 Redis, settings service, security primitives and rate limiter. Migration
@@ -72,9 +78,10 @@ then, any feature that needs real Odisha districts or blocks is blocked.
 
 ### Next steps for the next session
 
-1. Obtain a verified LGD export for Odisha (states, districts, blocks) and write
-   its manifest. Run `make import-locations DRY_RUN=1` first, then the real run.
-2. Confirm the `HOLD_BUFFER_DAYS` value (seeded as 5, flagged unverified).
-3. Prompt 04 is the next prompt. It must not start before this PR is reviewed.
+1. Complete the Prompt 04 audit and resolve the documented CI/type and
+   implementation gaps on PR #6; rerun all required gates and verify exact-head CI.
+2. Keep PR #6 open and unmerged pending owner review. Do not start Prompt 05.
+3. Prompt 03 production geography remains incomplete; the next applicable
+   geography work still requires a verified LGD export and manifest.
 
 ## Prompt 02 — schema, migrations and CI investigation (historical, MERGED)

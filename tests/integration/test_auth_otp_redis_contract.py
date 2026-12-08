@@ -6,7 +6,7 @@ import uuid
 import pytest
 import redis.asyncio as redis_asyncio
 from app.core.errors import RateLimited, ServiceUnavailable
-from app.modules.auth.otp import DeliveryReceipt, OtpService
+from app.modules.auth.otp import DeliveryReceipt, OtpSender, OtpService
 
 pytestmark = pytest.mark.integration
 
@@ -47,7 +47,7 @@ class _FailedSender:
 
 
 async def _service(
-    test_redis_url: str, sender: object, *, settings: _Settings | None = None
+    test_redis_url: str, sender: OtpSender, *, settings: _Settings | None = None
 ) -> tuple[OtpService, redis_asyncio.Redis, str]:
     client = redis_asyncio.Redis.from_url(test_redis_url, decode_responses=True)
     namespace = f"mokama:test:auth:{uuid.uuid4().hex}"
