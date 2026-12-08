@@ -2,8 +2,7 @@
 
 Prompt 00 scope: process skeleton, configuration safeguards, lifecycle-managed
 engine/Redis, request correlation, the error envelope, and the two health
-signals. No business logic and no ``/api/v1`` routers exist yet - those arrive
-with Prompts 01+.
+signals and, from Prompt 03, the public reference endpoints under ``/api/v1``.
 
 Run locally::
 
@@ -12,6 +11,7 @@ Run locally::
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from collections.abc import AsyncIterator
 from typing import Final
@@ -21,6 +21,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.health import API_VERSION
 from app.api.health import router as health_router
+from app.api.reference import router as reference_router
 from app.core.clock import Clock, SystemClock
 from app.core.config import Settings, get_settings
 from app.core.db import create_engine, create_sessionmaker
@@ -30,6 +31,7 @@ from app.core.logging import configure_logging, get_logger
 from app.core.ratelimit import RateLimiter
 from app.core.redis import SlidingWindowLimiter, create_redis
 from app.core.request_context import RequestContextMiddleware
+from app.modules.reference.settings_service import SettingsService
 
 APP_NAME: Final[str] = "MoKama API"
 
@@ -81,10 +83,20 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
         # scripts are registered once per process.
         application.state.rate_limiter = RateLimiter(SlidingWindowLimiter(redis_client), settings)
         application.state.idempotency_store = IdempotencyStore(settings, clock)
+        settings_service = SettingsService(application.state.sessionmaker)
+        application.state.settings_service = settings_service
+        # Drops the settings snapshot whenever another process commits a change (D7).
+        invalidation_listener = asyncio.create_task(
+            settings_service.run_invalidation_listener(redis_client),
+            name="settings-invalidation-listener",
+        )
         try:
             yield
         finally:
             logger.info("app_stopping")
+            invalidation_listener.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await invalidation_listener
             await redis_client.aclose()
             await engine.dispose()
 
@@ -106,6 +118,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
 
     register_exception_handlers(app)
     app.include_router(health_router)
+    app.include_router(reference_router, prefix="/api/v1")
 
     return app
 
