@@ -21,6 +21,15 @@ from pydantic import ValidationError
 GOOD_SECRET = "A" * MIN_SECRET_LENGTH
 
 
+def make_settings(**overrides: object) -> Settings:
+    """Build ``Settings`` from test overrides.
+
+    Pydantic validates at runtime; mypy cannot see through ``**overrides``, so the
+    single suppression lives here rather than at every call site.
+    """
+    return Settings(_env_file=None, **overrides)  # type: ignore[arg-type]
+
+
 def prod_settings(**overrides: object) -> Settings:
     """A configuration that satisfies every production safeguard."""
     baseline: dict[str, object] = {
@@ -30,11 +39,16 @@ def prod_settings(**overrides: object) -> Settings:
         "otp_hmac_secret": "C" * MIN_SECRET_LENGTH,
         "payment_mode": PaymentMode.RECORD_ONLY,
         "storage_backend": StorageBackend.S3,
+        # Prompt 01 completes the C5 surface, so a *fully configured*
+        # production also needs a real SMS provider and an S3 bucket - both are
+        # enforced by the start-up validator now.
+        "s3_bucket": "mokama-prod-documents",
+        "sms_provider": "msg91",
         "allowed_origins": ["https://app.mokama.example"],
         "test_phone_numbers": [],
     }
     baseline.update(overrides)
-    return Settings(_env_file=None, **baseline)  # type: ignore[arg-type]
+    return make_settings(**baseline)
 
 
 def test_fully_configured_production_startup_is_accepted() -> None:
@@ -81,8 +95,7 @@ def test_production_rejects_the_shipped_development_secrets() -> None:
 
 def test_dev_default_constants_are_the_field_defaults() -> None:
     """Guard the constants against drifting away from the actual defaults."""
-    env = {"_env_file": None}
-    defaults = Settings(**env)  # type: ignore[arg-type]
+    defaults = make_settings()
     # An exported APP_SECRET would mask the field default, so compare only when
     # the environment does not override it.
     if not os.environ.get("APP_SECRET"):
@@ -148,8 +161,7 @@ def test_configuration_error_never_echoes_the_secret_value() -> None:
 
 def test_dev_and_test_environments_allow_developer_conveniences() -> None:
     for env in (AppEnv.DEV, AppEnv.TEST):
-        settings = Settings(
-            _env_file=None,  # type: ignore[call-arg]
+        settings = make_settings(
             app_env=env,
             app_secret="dev-only",
             payment_mode=PaymentMode.MOCK,
@@ -170,8 +182,7 @@ def test_safe_summary_excludes_secrets() -> None:
 
 
 def test_csv_environment_values_are_split() -> None:
-    settings = Settings(
-        _env_file=None,  # type: ignore[call-arg]
+    settings = make_settings(
         app_env=AppEnv.DEV,
         allowed_origins="http://a.example,http://b.example",
         jwt_secrets=f"{'x' * 40},{'y' * 40}",
@@ -186,20 +197,20 @@ def test_csv_environment_values_are_split() -> None:
 def test_invalid_test_phone_numbers_are_rejected(bad: str) -> None:
     """E.164 digits only; no separators, no digits-only local numbers."""
     with pytest.raises(ValidationError):
-        Settings(_env_file=None, app_env=AppEnv.DEV, test_phone_numbers=bad)  # type: ignore[call-arg]
+        make_settings(app_env=AppEnv.DEV, test_phone_numbers=bad)
 
 
 def test_invalid_test_phone_number_error_does_not_echo_the_number() -> None:
     number = "+91 9999000001"
     with pytest.raises(ValidationError) as excinfo:
-        Settings(_env_file=None, app_env=AppEnv.DEV, test_phone_numbers=number)  # type: ignore[call-arg]
+        make_settings(app_env=AppEnv.DEV, test_phone_numbers=number)
     assert "TEST_PHONE_NUMBERS entries must be E.164" in str(excinfo.value)
 
 
 def test_log_level_is_validated() -> None:
     with pytest.raises(ValidationError):
-        Settings(_env_file=None, log_level="VERBOSE")  # type: ignore[call-arg]
-    assert Settings(_env_file=None, log_level="debug").log_level == "DEBUG"  # type: ignore[call-arg]
+        make_settings(log_level="VERBOSE")
+    assert make_settings(log_level="debug").log_level == "DEBUG"
 
 
 @pytest.mark.parametrize(
@@ -218,8 +229,7 @@ def test_production_rejects_padded_or_embedded_cors_wildcard(origins: list[str])
 
 
 def test_allowed_origins_are_normalised_before_storage() -> None:
-    settings = Settings(
-        _env_file=None,  # type: ignore[call-arg]
+    settings = make_settings(
         app_env=AppEnv.DEV,
         allowed_origins=["  https://a.example  ", " https://b.example"],
     )
@@ -239,5 +249,5 @@ def test_environment_variable_path_also_blocks_padded_wildcard(
     for origins in (" * ", "  *  , https://a.example", "*,https://a.example"):
         monkeypatch.setenv("ALLOWED_ORIGINS", origins)
         with pytest.raises(ConfigurationError) as excinfo:
-            Settings(_env_file=None)  # type: ignore[call-arg]
+            Settings(_env_file=None)
         assert "wildcard" in str(excinfo.value), origins

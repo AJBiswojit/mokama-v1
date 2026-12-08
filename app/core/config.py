@@ -61,6 +61,27 @@ class StorageBackend(enum.StrEnum):
     S3 = "s3"
 
 
+class FundingMode(enum.StrEnum):
+    """Default escrow funding model (Part A D9 / Part F2).
+
+    ``FULL_UPFRONT`` funds the whole job at booking; ``PER_DAY_TRANCHE`` funds
+    rolling daily tranches. The per-job column overrides this default in
+    Prompt 13; Prompt 01 only records and validates the configured value.
+    """
+
+    FULL_UPFRONT = "full_upfront"
+    PER_DAY_TRANCHE = "per_day_tranche"
+
+
+class GatewayFeePayer(enum.StrEnum):
+    """Who absorbs payment-gateway fees (Part F, Part C5)."""
+
+    PLATFORM = "platform"
+    WORKER = "worker"
+    EMPLOYER = "employer"
+    SPLIT = "split"
+
+
 #: Anything shorter than this cannot be a real secret for HS256 tokens.
 MIN_SECRET_LENGTH = 32
 
@@ -103,6 +124,15 @@ def _looks_like_default_secret(value: str) -> bool:
         marker in normalised
         for marker in ("changeme", "change-me", "replace-me", "dev-only", "example-secret")
     )
+
+
+#: Provider values that print or simulate an effect instead of delivering it.
+CONSOLE_PROVIDERS: frozenset[str] = frozenset({"console"})
+DISABLED_PROVIDERS: frozenset[str] = frozenset({"disabled", "fake", "mock", "none", ""})
+
+#: Private aliases used inside the validator (kept short for line length).
+_CONSOLE_PROVIDERS = CONSOLE_PROVIDERS
+_DISABLED_PROVIDERS = DISABLED_PROVIDERS
 
 
 class Settings(BaseSettings):
@@ -155,13 +185,79 @@ class Settings(BaseSettings):
     local_upload_dir: str = "local_uploads"
     max_upload_mb: int = Field(default=10, ge=1, le=100)
 
-    # --- External providers (declared, not called in Prompt 00) ------------
+    # --- OTP delivery (Part C5) --------------------------------------------
+    #: ``console`` prints the OTP to the log in dev/test; ``real`` uses the SMS
+    #: provider and is required for production. No provider is called in
+    #: Prompt 01 - these are configuration only.
+    sms_provider: str = "console"
+    sms_api_key: SecretStr | None = None
+    whatsapp_provider: str = "disabled"
+    otp_sender_id: str | None = None
+    otp_template_id: str | None = None
+
+    # --- Bot check (Part C5) -----------------------------------------------
+    captcha_provider: str = "disabled"
+    captcha_secret: SecretStr | None = None
+
+    # --- Object storage (Part C5) ------------------------------------------
+    s3_endpoint: str | None = None
+    s3_bucket: str | None = None
+    s3_access_key: SecretStr | None = None
+    s3_secret_key: SecretStr | None = None
+
+    # --- Payments (Part C5) -------------------------------------------------
+    payment_key_id: str | None = None
+    payment_key_secret: SecretStr | None = None
+    payment_webhook_secret: SecretStr | None = None
+    funding_mode: FundingMode = FundingMode.FULL_UPFRONT
+    gateway_fee_payer: GatewayFeePayer = GatewayFeePayer.PLATFORM
+
+    # --- AI providers (Part C5) --------------------------------------------
+    ai_enabled: bool = False
+    stt_provider: str = "fake"
+    tts_provider: str = "fake"
+    llm_provider: str = "fake"
     stt_api_key: SecretStr | None = None
     tts_api_key: SecretStr | None = None
     llm_api_key: SecretStr | None = None
 
     # --- Observability -----------------------------------------------------
     metrics_enabled: bool = False
+    #: Error-reporting DSN. Optional; never logged (see ``redaction``).
+    sentry_dsn: str | None = None
+
+    # --- Idempotency (Prompt 01 infrastructure) ----------------------------
+    #: Part C4: HTTP idempotency keys are kept for 24 hours by default.
+    idempotency_ttl_seconds: int = Field(default=24 * 60 * 60, gt=0)
+    #: How long a reservation may be owned before another request may reclaim
+    #: it. This is the crash-recovery lease, not the replay window.
+    idempotency_lease_seconds: int = Field(default=30, gt=0)
+    #: Bounded wait for an in-flight twin request before answering 409.
+    idempotency_wait_seconds: float = Field(default=2.0, ge=0, le=30)
+    idempotency_poll_interval_seconds: float = Field(default=0.05, gt=0, le=1)
+    #: Responses larger than this are not persisted for replay.
+    idempotency_max_response_bytes: int = Field(default=256 * 1024, gt=0)
+
+    # --- Rate limiting (Prompt 01 infrastructure) --------------------------
+    #: Number of reverse-proxy hops in front of this process whose
+    #: ``X-Forwarded-For`` entries are trustworthy. ``0`` means "no proxy": the
+    #: header is ignored entirely and the socket peer address is used. This is
+    #: security-critical: with ``0`` (the default, and the only safe value for a
+    #: directly exposed process) a client cannot rotate its own identity by
+    #: sending the header, which previously let one caller bypass OTP and login
+    #: rate limits completely.
+    trusted_proxy_hops: int = Field(default=0, ge=0, le=10)
+    rate_limit_enabled: bool = True
+    #: Default policy: 60 requests per 60 seconds (owner-approved default).
+    rate_limit_default_limit: int = Field(default=60, ge=1)
+    rate_limit_default_window_seconds: int = Field(default=60, gt=0)
+    #: Security-critical limiters must fail closed when Redis is unavailable.
+    ratelimit_fail_closed: bool = True
+
+    # --- Pagination (Prompt 01 infrastructure) ----------------------------
+    pagination_cursor_ttl_seconds: int = Field(default=24 * 60 * 60, gt=0)
+    pagination_default_limit: int = Field(default=20, ge=1, le=100)
+    pagination_max_limit: int = Field(default=100, ge=1, le=500)
 
     # --- Derived helpers ---------------------------------------------------
     @field_validator("allowed_origins", "jwt_secrets", "test_phone_numbers", mode="before")
@@ -209,6 +305,37 @@ class Settings(BaseSettings):
                 )
         return value
 
+    @field_validator(
+        "sms_provider",
+        "whatsapp_provider",
+        "captcha_provider",
+        "stt_provider",
+        "tts_provider",
+        "llm_provider",
+        "payment_provider",
+    )
+    @classmethod
+    def _normalise_provider(cls, value: str) -> str:
+        """Lower-case and trim provider names so guards cannot be bypassed by case.
+
+        Without this, ``SMS_PROVIDER=CONSOLE`` would sail past a production
+        check written against ``"console"``.
+        """
+        return value.strip().lower()
+
+    @field_validator("sentry_dsn")
+    @classmethod
+    def _validate_sentry_dsn(cls, value: str | None) -> str | None:
+        """Accept only an http(s) DSN; the value is a credential and is never logged."""
+        if value is None or not value.strip():
+            return None
+        candidate = value.strip()
+        if not candidate.startswith(("http://", "https://")):
+            raise ValueError(
+                "SENTRY_DSN must start with http:// or https:// (value withheld from this message)"
+            )
+        return candidate
+
     @property
     def is_production(self) -> bool:
         return self.app_env is AppEnv.PROD
@@ -216,6 +343,29 @@ class Settings(BaseSettings):
     @property
     def is_test(self) -> bool:
         return self.app_env is AppEnv.TEST
+
+    @model_validator(mode="after")
+    def _validate_infrastructure_limits(self) -> Settings:
+        """Cross-field invariants for the Prompt 01 infrastructure settings."""
+        problems: list[str] = []
+
+        if self.pagination_default_limit > self.pagination_max_limit:
+            problems.append(
+                "PAGINATION_DEFAULT_LIMIT must not exceed PAGINATION_MAX_LIMIT "
+                f"({self.pagination_default_limit} > {self.pagination_max_limit})"
+            )
+        if self.idempotency_lease_seconds > self.idempotency_ttl_seconds:
+            problems.append(
+                "IDEMPOTENCY_LEASE_SECONDS must not exceed IDEMPOTENCY_TTL_SECONDS; "
+                "a lease that outlives the replay window strands reservations"
+            )
+        if self.idempotency_poll_interval_seconds > self.idempotency_wait_seconds > 0:
+            problems.append(
+                "IDEMPOTENCY_POLL_INTERVAL_SECONDS must not exceed IDEMPOTENCY_WAIT_SECONDS"
+            )
+        if problems:
+            raise ConfigurationError("invalid configuration:\n  - " + "\n  - ".join(problems))
+        return self
 
     @model_validator(mode="after")
     def _production_safeguards(self) -> Settings:
@@ -263,6 +413,30 @@ class Settings(BaseSettings):
                 "production requires scanned private object storage"
             )
 
+        # --- C5 variables that become reachable in Prompt 01 --------------
+        # Part C5 marks SMS_PROVIDER as console/real. ``console`` writes the
+        # OTP to the process log, which in production hands every operator the
+        # ability to impersonate any user, so it must not start there.
+        if self.sms_provider.strip().lower() in _CONSOLE_PROVIDERS:
+            problems.append(
+                "SMS_PROVIDER must be a real provider in production; "
+                f"{self.sms_provider!r} logs one-time codes"
+            )
+
+        if self.storage_backend is StorageBackend.S3 and not self.s3_bucket:
+            problems.append("S3_BUCKET must be set when STORAGE_BACKEND=s3")
+
+        if self.ai_enabled and not any(
+            provider.strip().lower() in _DISABLED_PROVIDERS
+            for provider in (self.stt_provider, self.tts_provider, self.llm_provider)
+        ):
+            pass  # every AI provider is configured; nothing to reject
+        elif self.ai_enabled:
+            problems.append(
+                "AI_ENABLED=true requires real STT_PROVIDER, TTS_PROVIDER and "
+                "LLM_PROVIDER values in production (fake providers are dev/test only)"
+            )
+
         if problems:
             raise ConfigurationError(
                 "unsafe production configuration:\n  - " + "\n  - ".join(problems)
@@ -279,6 +453,7 @@ class Settings(BaseSettings):
             "app_env": self.app_env.value,
             "app_name": self.app_name,
             "log_level": self.log_level,
+            "trusted_proxy_hops": self.trusted_proxy_hops,
             "payment_mode": self.payment_mode.value,
             "payment_provider": self.payment_provider,
             "storage_backend": self.storage_backend.value,
@@ -287,6 +462,16 @@ class Settings(BaseSettings):
             "allowed_origins_count": len(self.allowed_origins),
             "test_phone_numbers_count": len(self.test_phone_numbers),
             "jwt_secrets_count": len(self.jwt_secrets),
+            "sms_provider": self.sms_provider,
+            "whatsapp_provider": self.whatsapp_provider,
+            "captcha_provider": self.captcha_provider,
+            "ai_enabled": self.ai_enabled,
+            "funding_mode": self.funding_mode.value,
+            "gateway_fee_payer": self.gateway_fee_payer.value,
+            "rate_limit_enabled": self.rate_limit_enabled,
+            "ratelimit_fail_closed": self.ratelimit_fail_closed,
+            "idempotency_ttl_seconds": self.idempotency_ttl_seconds,
+            "pagination_max_limit": self.pagination_max_limit,
         }
 
 

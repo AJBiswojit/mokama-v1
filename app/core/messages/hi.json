@@ -1,0 +1,22 @@
+{
+  "language": "hi",
+  "messages": {
+    "error.bad_request": "अनुरोध संसाधित नहीं किया जा सका।",
+    "error.conflict": "अनुरोध वर्तमान स्थिति से टकराता है।",
+    "error.external_call_in_transaction": "अनुरोध सुरक्षित रूप से पूरा नहीं किया जा सका।",
+    "error.forbidden": "आपके पास यह कार्य करने की अनुमति नहीं है।",
+    "error.idempotency_conflict": "यह Idempotency-Key पहले किसी भिन्न अनुरोध के साथ उपयोग हो चुकी है। नए कार्य के लिए नई कुंजी उपयोग करें।",
+    "error.idempotency_in_progress": "एक समान अनुरोध अभी संसाधित हो रहा है।",
+    "error.internal": "एक अप्रत्याशित त्रुटि हुई।",
+    "error.invalid_cursor": "यह पृष्ठ लिंक अब मान्य नहीं है। पहले पृष्ठ से फिर शुरू करें।",
+    "error.invalid_state_transition": "यह स्थिति परिवर्तन अनुमत नहीं है।",
+    "error.not_found": "अनुरोधित संसाधन नहीं मिला।",
+    "error.provider_error": "एक आश्रित सेवा अनुरोध पूरा नहीं कर सकी।",
+    "error.rate_limit_unavailable": "अनुरोध सुरक्षा अस्थायी रूप से उपलब्ध नहीं है।",
+    "error.rate_limited": "बहुत अधिक अनुरोध। कृपया थोड़ी देर बाद पुनः प्रयास करें।",
+    "error.service_unavailable": "सेवा अस्थायी रूप से अनुपलब्ध है।",
+    "error.transaction_conflict": "अनुरोध पूर्ण रूप से पूरा नहीं किया जा सका।",
+    "error.unauthorized": "प्रमाणीकरण आवश्यक है।",
+    "error.validation_failed": "अनुरोध की जाँच विफल रही।"
+  }
+}

@@ -113,3 +113,121 @@ loopback-on-a-dynamic-port was initially left unmasked.
 
 Test totals: 84 -> 116 (96 unit, 20 integration). Coverage 88.75%, floor 85%.
 No business logic, schema, endpoint or deployment change was introduced.
+
+## Prompt 01 — Core platform (2026-12-08)
+
+Base `288b1d9` (Prompt 00 merged). Infrastructure only: no business table, no
+business endpoint, no auth flow, no payment logic.
+
+**Configuration — `app/core/config.py`**
+- All **37** Part C5 variables are present in `Settings` and `.env.example`.
+- Production start-up additionally refuses console SMS, `S3` storage without a
+  bucket, AI enabled with a fake provider, and a malformed `SENTRY_DSN`.
+- New knobs: `IDEMPOTENCY_TTL_SECONDS` (24 h), `CURSOR_TTL_SECONDS` (24 h),
+  rate-limit defaults, request-id limits.
+- `safe_summary()` renders the effective configuration without secrets.
+
+**Unit of work — `app/core/uow.py`**
+- Exactly one transaction per use case; commit on success, rollback on failure;
+  the session is always closed, including on cancellation.
+- Nested or repeated use is rejected, repositories cannot commit, locking helpers
+  are transaction-bound, and a ContextVar guard plus
+  `assert_no_active_transaction()` — the hook future external provider adapters
+  must call — refuse network work inside an open transaction.
+
+**Persistent idempotency — `app/core/idempotency.py` + migration `0001`**
+- Atomic reservation (`INSERT ... ON CONFLICT DO UPDATE ... RETURNING`), never
+  check-then-act; keys scoped to caller scope + operation identity, with length
+  and format validation.
+- Deterministic fingerprint over method, operation identity, path and body; a
+  mismatch is `409 IDEMPOTENCY_KEY_REUSED`.
+- Fenced ownership: token + lease validated under row lock; a stale owner can
+  never complete or release a reclaimed reservation.
+- Business mutation and replay record commit in one transaction; replay never
+  returns `Set-Cookie`/`Authorization`; expiry is 24 h by default.
+
+**Rate limiting — `app/core/redis.py`, `app/core/ratelimit.py`**
+- Sliding window in Lua (Redis 6.2 and 7 compatible), accurate across instances,
+  bounded memory, correct `Retry-After` and `RateLimit-*` headers.
+- Policies: `default` 60/60 s; `otp_request` 5/300 s and `login` 10/300 s
+  fail-closed; `public_read` 120/60 s may degrade. An outage is HTTP 503
+  `RATE_LIMIT_UNAVAILABLE` unless both the policy and the setting opt out.
+
+**Security and observability**
+- Argon2id verification returns a clean failure on malformed hashes;
+  cryptographically secure randomness via `secrets`/`os.urandom`.
+- Signed cursors bind filters, sort, version and expiry behind an HMAC.
+- Recursive log redaction (nested structures, URLs, exception payloads,
+  authorisation headers, passwords, OTPs, tokens, phone numbers).
+- Every error response — including unhandled 500s — carries a `request_id` and
+  an `X-Request-ID` header.
+
+**Translation catalogues** — `en`, `hi`, `or` core error messages, key-for-key
+consistent. The Hindi and Odia strings are **machine-generated and explicitly
+marked as not human-reviewed**; they must be replaced before a production launch.
+
+**Fixes found by the new tests**
+- `dict_tracebacks` leaked frame locals (plaintext secrets).
+- stdlib-formatted messages hid secrets from key-based masking.
+- `RateLimiter` passed a fixed ZSET member, so the limit never fired.
+- Unhandled 500s lost their correlation id.
+- A test-only scratch table leaked into the schema and made migration tests
+  order-dependent.
+
+Test totals: 116 -> **385 passed, 2 skipped** (the two skips are the registered
+`future_contract` payment-operation tests). Coverage 88.75% -> **91.09%**.
+Migration revision `0001_idempotency_keys`; upgrade/downgrade/`alembic check`
+verified against a real PostgreSQL 16. Pull request #3 against `main`, not merged.
+CI: 8/8 jobs green on `d0e19f3` (py3.11, py3.12, dependency audit, workflow
+syntax; both the push and pull_request runs).
+
+## Prompt 01 — pre-merge audit corrections (2026-12-08)
+
+Adversarial review of PR #3. Five defects were reproduced against real PostgreSQL
+and Redis before being fixed; none were detectable by the suite as written.
+
+| # | Defect | Severity | Fix |
+|---|---|---|---|
+| 1 | `X-Forwarded-For` trusted unconditionally: 12/12 requests admitted against a limit of 5 on the fail-closed OTP policy | **Critical** | `TRUSTED_PROXY_HOPS` (default 0) gates the header; client address taken from the right-hand end |
+| 2 | A stored 4xx was replayed forever, so a validation error made the key unusable for the real retry | **High** | `REPLAYABLE_STATUS = range(200, 400)`; errors are released, not stored |
+| 3 | `wait_for_completion` reclaimed a stale reservation without committing, spinning to a false `IDEMPOTENCY_IN_PROGRESS` | **High** | commit before classifying; release a takeover the waiter acquired |
+| 4 | Client `X-Request-ID` accepted any printable string, so `<script>` was reflected into headers, logs and the error body | **Medium** | strict charset; unsafe ids replaced with a generated id |
+| 5 | CI and `make typecheck` ran `mypy app` while the config declared `app, scripts, tests` | **Medium** | run `mypy` with the declared scope; no setting weakened |
+
+Also corrected: `REPLAYABLE_STATUS` was defined twice (the second shadowed the
+first, silently defeating the initial fix), and
+`tests/integration/test_migrations.py` now separates a leaked test scratch table
+from a real schema change instead of blaming the migration.
+
+New regression tests: 15 across `test_ratelimit_dependency.py` (3 proxy-trust),
+`test_idempotency_postgres.py` (3 replay/takeover), `test_error_handlers.py` (7
+request-id validation), `test_uow_postgres.py` (3 commit-count/guard-reset),
+`test_migrations.py` (2 leak/ownership), `test_durable_key_contract.py` (1
+deferral-scope), `test_clock_pagination_security.py` (2 caller binding).
+
+Two owner criteria were gaps rather than defects and are now implemented:
+cursors can be bound to a caller (`CursorCodec.encode(..., caller=...)`), and
+"commit happens exactly once" is now asserted by counting SQLAlchemy `commit`
+events rather than only by observing end state.
+
+Test totals: 393 -> **408 passed, 2 skipped**. Coverage 91.04% -> **91% (1828
+statements)**. mypy: 81 files, declared scope.
+
+### Test isolation fixes (audit follow-up)
+
+- The migration suite runs in its own database when the role may create one, and
+  otherwise serially against the shared test database. It never skips: an earlier
+  `pytest.skip` fallback removed eleven tests from the integration gate, which CI
+  correctly rejected.
+- The rate-limit integration modules no longer call `FLUSHDB` on the shared Redis
+  database; per-test unique namespaces replace the wipe.
+
+- Validation errors: the submitted value (`input`) is redacted when an exception or
+  `exc.errors()` is logged; the HTTP envelope already omitted it.
+
+- Idempotency: a returned non-replayable response now rolls the business
+  transaction back before releasing the reservation (it previously committed both).
+- Migrations: the suite requires its own database and fails rather than sharing
+  `mokama_test`; CI creates `mokama_migrations_test`, and
+  `MIGRATION_TEST_DATABASE_URL` supports environments without `CREATEDB`.
+- CI asserts PostgreSQL 16 and Redis 7 at runtime instead of trusting image tags.

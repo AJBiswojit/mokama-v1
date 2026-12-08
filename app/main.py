@@ -21,25 +21,34 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.health import API_VERSION
 from app.api.health import router as health_router
+from app.core.clock import Clock, SystemClock
 from app.core.config import Settings, get_settings
-from app.core.db import create_engine
+from app.core.db import create_engine, create_sessionmaker
 from app.core.errors import register_exception_handlers
+from app.core.idempotency import IdempotencyStore
 from app.core.logging import configure_logging, get_logger
-from app.core.redis import create_redis
+from app.core.ratelimit import RateLimiter
+from app.core.redis import SlidingWindowLimiter, create_redis
 from app.core.request_context import RequestContextMiddleware
 
 APP_NAME: Final[str] = "MoKama API"
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, *, clock: Clock | None = None) -> FastAPI:
     """Build the FastAPI application.
 
     ``settings`` may be injected by tests. When omitted the environment is read
     through the cached accessor, which raises
     :class:`app.core.config.ConfigurationError` for unsafe production settings -
     the process then fails to start, as Part C5 requires.
+
+    ``clock`` is injected the same way (Prompt 01 item 4). Production uses
+    :class:`~app.core.clock.SystemClock`; tests pass a
+    :class:`~app.core.clock.FrozenClock` so business deadlines are deterministic
+    without patching ``datetime`` globally.
     """
     settings = settings or get_settings()
+    clock = clock or SystemClock()
     configure_logging(settings)
     logger = get_logger(__name__)
 
@@ -53,6 +62,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         swagger_ui_parameters={"persistAuthorization": True},
     )
     app.state.settings = settings
+    app.state.clock = clock
 
     @contextlib.asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -66,6 +76,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         redis_client = create_redis(settings)
         application.state.engine = engine
         application.state.redis = redis_client
+        application.state.sessionmaker = create_sessionmaker(engine)
+        # Built eagerly so a request never pays construction cost, and so the
+        # scripts are registered once per process.
+        application.state.rate_limiter = RateLimiter(SlidingWindowLimiter(redis_client), settings)
+        application.state.idempotency_store = IdempotencyStore(settings, clock)
         try:
             yield
         finally:

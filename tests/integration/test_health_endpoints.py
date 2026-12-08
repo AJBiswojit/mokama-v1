@@ -31,7 +31,7 @@ def _closed_port() -> int:
     """Bind and release a port so nothing is listening on it."""
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
+    port: int = sock.getsockname()[1]
     sock.close()
     return port
 
@@ -186,7 +186,7 @@ async def test_redis_probe_rejects_unsupported_version(
         assert section == "server"
         return {"redis_version": "5.0.14"}
 
-    monkeypatch.setattr(client, "info", fake_info)  # type: ignore[arg-type]
+    monkeypatch.setattr(client, "info", fake_info)
     try:
         check = await check_redis(client, test_settings)
     finally:

@@ -1,0 +1,22 @@
+{
+  "language": "or",
+  "messages": {
+    "error.bad_request": "ଅନୁରୋଧକୁ ପ୍ରକ୍ରିୟା କରାଯାଇପାରିଲା ନାହିଁ।",
+    "error.conflict": "ଅନୁରୋଧ ବର୍ତ୍ତମାନ ସ୍ଥିତି ସହିତ ମେଳ ଖାଉନାହିଁ।",
+    "error.external_call_in_transaction": "ଅନୁରୋଧ ସୁରକ୍ଷିତ ଭାବରେ ସମ୍ପନ୍ନ କରାଯାଇପାରିଲା ନାହିଁ।",
+    "error.forbidden": "ଏହି କାର୍ଯ୍ୟ କରିବା ପାଇଁ ଆପଣଙ୍କର ଅନୁମତି ନାହିଁ।",
+    "error.idempotency_conflict": "ଏହି Idempotency-Key ପୂର୍ବରୁ ଅନ୍ୟ ଏକ ଅନୁରୋଧ ସହିତ ବ୍ୟବହୃତ ହୋଇଛି। ନୂଆ କାର୍ଯ୍ୟ ପାଇଁ ନୂଆ କୀ ବ୍ୟବହାର କରନ୍ତୁ।",
+    "error.idempotency_in_progress": "ଏକ ସମାନ ଅନୁରୋଧ ବର୍ତ୍ତମାନ ପ୍ରକ୍ରିୟା ହେଉଛି।",
+    "error.internal": "ଏକ ଅପ୍ରତ୍ୟାଶିତ ତ୍ରୁଟି ଘଟିଛି।",
+    "error.invalid_cursor": "ଏହି ପୃଷ୍ଠା ଲିଙ୍କ ଏବେ ବୈଧ ନୁହେଁ। ପ୍ରଥମ ପୃଷ୍ଠାରୁ ପୁନଃ ଆରମ୍ଭ କରନ୍ତୁ।",
+    "error.invalid_state_transition": "ଏହି ସ୍ଥିତି ପରିବର୍ତ୍ତନ ଅନୁମତିପ୍ରାପ୍ତ ନୁହେଁ।",
+    "error.not_found": "ଅନୁରୋଧିତ ସମ୍ବଳ ମିଳିଲା ନାହିଁ।",
+    "error.provider_error": "ଏକ ନିର୍ଭରଶୀଳ ସେବା ଅନୁରୋଧ ସମ୍ପୂର୍ଣ୍ଣ କରିପାରିଲା ନାହିଁ।",
+    "error.rate_limit_unavailable": "ଅନୁରୋଧ ସୁରକ୍ଷା ସାମୟିକ ଭାବରେ ଉପଲବ୍ଧ ନାହିଁ।",
+    "error.rate_limited": "ଅତ୍ୟଧିକ ଅନୁରୋଧ। ଦୟାକରି କିଛି ସମୟ ପରେ ପୁନଃ ଚେଷ୍ଟା କରନ୍ତୁ।",
+    "error.service_unavailable": "ସେବା ସାମୟିକ ଭାବରେ ଅନୁପଲବ୍ଧ।",
+    "error.transaction_conflict": "ଅନୁରୋଧ ସମ୍ପୂର୍ଣ୍ଣ ରୂପେ ସମ୍ପନ୍ନ କରାଯାଇପାରିଲା ନାହିଁ।",
+    "error.unauthorized": "ପ୍ରମାଣୀକରଣ ଆବଶ୍ୟକ।",
+    "error.validation_failed": "ଅନୁରୋଧ ଯାଞ୍ଚ ବିଫଳ ହେଲା।"
+  }
+}

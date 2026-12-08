@@ -193,3 +193,326 @@ the floor is applied to the whole package until service modules exist.
 `tests/conftest.py::app_client_app` was declared `async` but yielded, so it was an
 async generator fixture nothing consumed. It is now a plain fixture returning the
 app, and `create_app` has no side effects outside lifespan.
+
+## Prompt 01 — Core platform
+
+### D-01-01 — `idempotency_keys` is infrastructure, not business schema
+Prompt 02 owns the business schema; Prompt 01 owns the *machinery* every later
+prompt depends on. `app/db/migrations/versions/0001_idempotency_keys.py` is
+therefore the only migration this prompt ships, and it creates exactly one table.
+`tests/integration/test_migrations.py::test_upgrade_creates_only_the_infrastructure_table`
+asserts that the set of tables in a fresh database is a subset of
+`{idempotency_keys, alembic_version}`, so a business table cannot be smuggled into
+01 unnoticed.
+
+**Ownership contract for Prompt 02 (and later):** `idempotency_keys` already
+exists at revision `0001_idempotency_keys` and must **not** be recreated,
+re-declared or given a second migration. Prompt 02's first migration sets
+`down_revision = "0001_idempotency_keys"`. If Prompt 02 needs new columns on it,
+it adds a new revision that alters the table — never a fresh `CREATE TABLE`.
+
+### D-01-02 — Two kinds of idempotency key, with different lifetimes
+The HTTP `Idempotency-Key` header protects a *request* and expires (default 24 h,
+`IDEMPOTENCY_TTL_SECONDS`). A financial operation key protects *money* and never
+expires. They are deliberately independent: expiring the HTTP record must never
+allow a second payment. `app/core/idempotency.py::describe_durable_key_contract`
+records the contract; `DURABLE_OPERATION_TABLES` names the three tables later
+prompts own (`payment_operations`, `escrow_release_operations`, `outbox_events`).
+`tests/integration/test_durable_key_contract.py` holds the production contract
+tests, registered under the `future_contract` marker: they **skip** now (the
+tables do not exist) and must be un-skipped when those prompts land.
+`tests/integration/test_idempotency_postgres.py::test_expired_http_key_frees_replay_but_not_the_operation`
+demonstrates the guarantee today using an explicitly test-only scratch table,
+which is created and dropped inside the test.
+
+### D-01-03 — Reservations are fenced, not just locked
+`IdempotencyStore.reserve` inserts (or reclaims) in a single statement so two
+concurrent identical requests cannot both win. A reservation carries an
+`owner_token` (fencing generation) and a lease. `complete`/`release` validate the
+token under `SELECT ... FOR UPDATE`; a stale owner that was reclaimed reports
+`False` and cannot write a response or delete the reclaiming owner's row. An
+active reservation produces `IDEMPOTENCY_IN_PROGRESS` with `Retry-After`; the
+business mutation and the stored replay response commit in the same transaction.
+Replay records never carry `Set-Cookie`, `Authorization`, passwords, OTPs or
+tokens: the response classes eligible for replay are documented on
+`EndpointResult` and enforced by the store's header filter.
+The reclaim path uses `synchronize_session=False` + `.returning(attempt)`; reading
+an ORM attribute after a mutating `update()` yields the *post*-update value and
+silently produced an off-by-one generation.
+
+### D-01-04 — Rate limiting slides a window and fails closed
+`app/core/redis.py` implements a sliding window in Lua (ZSET + expiry on the
+members and on the key), so it is accurate across instances, keeps bounded
+memory, reports a correct `Retry-After`, and behaves identically on Redis 6.2 and
+7. A fixed-window counter was rejected: it admits up to 2× the limit across a
+window boundary. Default policy 60 req/min; `otp_request` (5/300 s) and `login`
+(10/300 s) are fail-closed; only `public_read` may degrade, and only when both the
+policy *and* `RATELIMIT_FAIL_CLOSED` opt out. Outages return HTTP 503
+`RATE_LIMIT_UNAVAILABLE` rather than silently allowing traffic. Payment webhooks
+and durable financial recovery must never rely on Redis alone (recorded for
+Prompts 13–14). Keys are `{ns}:rl:{policy}:{sha256[:32]}` — never a raw phone
+number or token.
+A regression found while building the dependency: `RateLimiter.check` passed a
+deterministic ZSET member, so every request updated one entry and the limit never
+fired. The member must be unique per call; `test_counter_grows_with_each_request`
+pins this.
+
+### D-01-05 — Errors carry a correlation id from every layer
+`ServerErrorMiddleware` sits outside every `BaseHTTPMiddleware`, so an unhandled
+exception lost the `request_id` ContextVar and the response headers. Error
+responses now stamp `X-Request-ID` themselves (`app/core/errors.py::_error_headers`)
+and read the id from the raw ASGI scope when the ContextVar is gone
+(`request_id_for_error`). The id is *pinned on the ASGI scope* on first
+resolution: without the pin, the body and the header were computed in separate
+calls and disagreed, breaking 500 correlation.
+
+### D-01-06 — Log redaction is key-based *and* label-based
+Redaction now covers nested structures, URLs/query strings, exception payloads,
+authorisation headers, passwords, OTPs, tokens and phone numbers. Two leaks were
+found by tests rather than by review: `dict_tracebacks` emitted frame *locals*
+(plaintext secrets), and stdlib-formatted messages such as
+`"login failed for %s with password hunter2"` bypassed key-based masking because
+the secret was in the *value*, not under a sensitive key. Fixes: strip
+`locals`/`pre_context`/`post_context` from tracebacks and scrub `exc_value`/
+`exc_message`/`message` recursively; run an inline `label=value` scrub over
+strings. Ordering matters — phone masking and `redact_diagnostic` run *before*
+the inline scrub, because the inline scrub consumed the IP that the topology
+scrubber needs.
+
+### D-01-07 — `mypy` scope is the configured scope
+`pyproject.toml` declared `files = ["app", "scripts", "tests"]` with
+`strict = true`, but CI ran `mypy app` only, so 25 errors accumulated in tests
+and scripts. All are fixed and the gate is unchanged (`mypy app`); the full scope
+is now clean too (81 files). PyYAML ships no stub package, so a narrow override
+disables `import-untyped` for `yaml` and for the two un-packaged scripts rather
+than adding `types-PyYAML` — keeping the locked dependency set unchanged.
+
+### D-01-08 — Documentation and analysis are not test fixtures
+`app/db/migrations/env.py` is executed by the Alembic CLI in a subprocess and can
+never be imported by pytest, so it is omitted from coverage rather than reported
+as a permanent 0%. The migrations themselves *are* exercised:
+`tests/integration/test_migrations.py` runs `upgrade`/`downgrade`/`check` through
+the real CLI against `mokama_test`, and the suite's `conftest.py` applies
+`upgrade head` before integration tests run.
+
+## Prompt 01 — pre-merge audit corrections (2026-12-08)
+
+The review found five defects that the original suite did not detect. Each is
+recorded here because the *reason* it was missed matters more than the patch.
+
+### D-01-09 — Only 2xx/3xx responses are replay-eligible
+`REPLAYABLE_STATUS` was `range(200, 500)`, so a committed 4xx was stored as the
+replayable result of the key. A client that received a validation error would fix
+its payload and retry with the same key — the natural recovery — and the stored
+400 was replayed forever, while a changed body produced `409 IDEMPOTENCY_KEY_REUSED`
+against that stored hash. The key became a dead end after any error.
+Now `range(200, 400)`: an error result is not stored, the reservation is released
+inside the same transaction, the error is returned unchanged, and the retry
+executes. Verified before the fix (`first 400 -> retry 400, executed once`) and
+after (`first 400 -> retry 201, executed twice`).
+The constant was also defined **twice** in the module; the second definition
+shadowed the first, which made the initial fix silently ineffective. Both the
+duplicate and the range are covered by
+`test_replayable_status_excludes_error_classes`.
+
+### D-01-10 — Reservation takeover must be committed before it is classified
+`wait_for_completion` called `reserve` (which reclaims an expired lease with an
+`UPDATE`) and then classified the outcome *without committing*. The reclaim was
+rolled back when the session closed, so the row stayed `in_progress`; the loop
+re-read it, saw `IN_PROGRESS` again, spun to its deadline and the caller received
+`IDEMPOTENCY_IN_PROGRESS` although nobody was working. Worse, when the wait *did*
+acquire the reservation it returned while still owning it — a reservation nobody
+would ever commit.
+Now the reservation is committed before classification, and a takeover acquired by
+the waiter is released so the caller's own acquire path runs.
+Covered by `test_abandoned_reservation_is_reclaimed_and_executed`.
+
+### D-01-11 — `X-Forwarded-For` is trusted only up to `TRUSTED_PROXY_HOPS`
+`client_ip` returned the **left-most** `X-Forwarded-For` entry unconditionally, on
+the assumption that "the deployment places a proxy in front". Nothing enforced
+that assumption, and the value is entirely client-controlled. Rotating it gave a
+fresh counter per request: **12 of 12 requests were admitted against a limit of 5**
+on the fail-closed `otp_request` policy. Every address-scoped limit — OTP
+delivery, login, and the default — was bypassable.
+`TRUSTED_PROXY_HOPS` (default `0`, i.e. no proxy, ignore the header) now gates it.
+The client address is the Nth entry counted from the **right**, because everything
+to its left was supplied by the client. An under-length chain falls back to the
+socket peer rather than trusting a shorter, attacker-chosen value. `X-Real-IP` is
+never consulted. After the fix the same probe admits 5 of 12.
+Covered by three tests in `tests/integration/test_ratelimit_dependency.py`.
+
+### D-01-12 — Client-supplied request ids are validated, not just printed
+`_sanitise_request_id` accepted any printable string up to 128 characters. That id
+is echoed in the response header *and* written into every log line for the
+request, so `X-Request-ID: <script>alert(1)</script>` was reflected verbatim into
+the header, the JSON logs and the 400 body — log injection and a reflected-XSS
+primitive for any downstream log viewer. The charset is now
+`[A-Za-z0-9-_.:/+=@]`; anything else is replaced by a generated id (never rejected
+with an error: a bad trace header must not fail a request). Legitimate trace ids
+such as `trace-7f3a:1.2` are preserved.
+
+### D-01-13 — CI now runs the mypy scope the config declares
+`pyproject.toml` declared `files = ["app", "scripts", "tests"]` with
+`strict = true`, but both CI and `make typecheck` ran `mypy app`. Twenty-five
+errors were hiding outside `app/`. The gate now runs `mypy` (no path argument) so
+the declared scope is the enforced scope; no mypy setting was weakened to achieve
+it.
+
+### D-01-14 — Leaked scratch tables are reported as leaks
+`test_migrations.py` asserted the schema was a subset of
+`{idempotency_keys, alembic_version}`. A test-only probe table leaked by another
+module therefore failed with "Prompt 01 created tables it does not own", which is
+the wrong diagnosis. Scratch prefixes (`probe_`, `audit_`, `test_`, `tmp_`) are now
+split out and reported separately, so a leaked fixture and a runaway migration are
+distinguishable. This was found twice during the audit: once from a product test
+and once from the auditor's own probe.
+
+### D-01-15 — Workflow exception: the Prompt 00 branch was reused for Prompt 01
+The Prompt 01 brief required a **fresh** Arena branch based on updated
+`origin/main`. The session instead ran on `arena/73cd857f-mokama-v1`, the branch
+Prompt 00 was delivered from. Arena fixes the branch for a session, and the branch
+had already been merged as PR #2 (merge commit `288b1d9`), so a new branch could
+not be created without abandoning the session's branch.
+
+Consequences, verified rather than assumed:
+
+- **No content divergence.** `git diff 288b1d9 14cb54f` is empty: the merge commit
+  introduced no changes, so the reviewed head and the branch base contain the same
+  tree. `git diff origin/main..HEAD` is therefore exactly Prompt 01's 47 files and
+  nothing from Prompt 00.
+- **`origin/main` is not a git ancestor of HEAD**, because the branch was not
+  rebased onto the merge commit. This is a cosmetic history difference, and it is
+  recorded here so a future reviewer does not read it as a missing baseline.
+- History was **not rewritten** to correct it: the PR is already published and
+  reviewed, and rewriting a pushed branch would invalidate the review.
+
+Corrective action for later prompts: start each prompt on a fresh Arena branch cut
+from the then-current `origin/main`, so this exception is not repeated.
+
+### D-01-16 — Migration tests own a scratch database
+`test_migrations.py` previously ran `alembic downgrade base` against the shared
+test database. That drops every table, so any other process using the same
+database sees its schema disappear mid-run - and CI did exactly that: the
+`py3.12` leg of the `push` run failed while the `py3.12` leg of the `pull_request`
+run was executing against the same services.
+
+The migration module now creates, migrates and drops its own database
+(`mokama_migrations_test`, module-scoped, so one `CREATE DATABASE` per run). The
+name deliberately satisfies `app.core.testguards` (`*_test`), which is also proof
+that the guard covers dynamically created databases: the first name chosen
+(`mokama_test_migrations`) was rejected by it.
+
+Isolation is **best-effort, never a skip**: when the role lacks `CREATEDB` the
+module runs serially against the shared database and logs
+`migration_scratch_database_unavailable`. An earlier attempt to `pytest.skip` in
+that branch made CI fail deterministically - the integration gate requires the
+migration tests to *execute*, and eleven tests silently disappeared. The local
+role was a superuser, so the fallback never triggered here until the suite was
+re-run as `mokama NOSUPERUSER`.
+
+Verified by running the full suite six times sequentially (6/6 green), as a
+superuser and as a non-superuser, and by reviewing the failure signature. The remaining cross-process sensitivity is
+inherent and recorded in the handover: tests in
+`test_idempotency_postgres.py` and `test_ratelimit_redis.py` use fixed keys and
+truncate shared tables, so they assume one pytest process per database - which is
+what GitHub Actions provides (each matrix leg gets its own runner and its own
+service containers). Deliberately sharing one database between two full suites
+does fail; that is a fixture-hygiene property, not a product defect, and it is
+out of scope to rewrite every test's key strategy for a configuration the pipeline
+never exercises.
+
+### D-01-17 — Redis test isolation: unique namespaces, never `FLUSHDB`
+
+Both rate-limit integration modules wiped logical db 1 on setup and teardown.
+`FLUSHDB` operates on the whole database, so any other process using the test
+namespace - a second pytest run on the same machine, a leftover client - loses its
+counters mid-test, which surfaces as a random failure in whichever test happened to
+be running. Arena CI evidence: identical code passed twice and failed once, on a
+documentation-only commit, with every matrix leg on a separate runner, and no
+reproduction in 15 local gate runs.
+
+Isolation is now a unique namespace per key (`t-<hex>`) and a unique policy name
+and caller scope where the limiter builds the key itself. Nothing is flushed, so
+the tests are also order-independent and safe to run concurrently against one
+Redis. Two tests that relied on the flush for a clean slate now generate unique
+names instead; one of them (`test_enforce_raises_rated_limited_with_headers`) had
+a fixed 60-second policy name and would otherwise start a rerun with the budget
+already spent.
+
+### D-01-18 — Validation-error inputs are redacted before they reach a log
+
+Pydantic records the **raw submitted value** in every error record
+(``{"type", "loc", "msg", "input"}``), and ``str(ValidationError)`` embeds it as
+``input_value=...``. The HTTP body was already safe - ``_jsonable_errors`` emits
+only ``loc``/``type``/``msg`` - but a logger receiving ``exc`` or ``exc.errors()``
+would have written a password or OTP to disk in clear text.
+
+``redact_value`` now replaces ``input``/``ctx`` **only inside a validation-error
+record** (a dict carrying ``loc``, ``msg`` and ``type``). Scoping the rule to that
+shape matters: keying on the name alone would redact ordinary payloads that happen
+to use an ``input`` field. `loc`, `type` and `msg` are preserved, so support can
+still see which field failed and why.
+
+### D-01-19 — Translation placeholders are part of the i18n contract
+
+The key sets of `en`/`hi`/`or` were already enforced as identical, but nothing
+checked the *placeholders inside* each message. A translation that drops `{count}`
+ships a sentence with a hole in it, and one that invents `{n}` raises at format
+time, in that language only - the hardest place to notice.
+
+The catalogue check now compares the placeholder set per key. No shipped message
+uses a placeholder yet, so a second test pins the comparison itself against a
+synthetic catalogue pair; without it the first test would pass even if the
+comparison were broken. The `hi`/`or` strings remain machine-generated and are
+still marked **not human-reviewed**.
+
+### D-01-20 — A non-replayable result must roll back the business transaction
+
+`IdempotencyContext.execute` treats a `2xx`/`3xx` result as replayable and stores
+it. Any other status is *not* stored, and the reservation is released so the client
+can retry the same key. The release used to be issued **inside** the business
+transaction, which commits on block exit — so if the use case had already written
+its rows before returning the error, those writes were committed while the key
+became re-executable, and a retry applied the side effect twice.
+
+Reproduced with a real `INSERT`: a returned `422` left **1 committed business row**
+and no reservation. The transaction is now rolled back explicitly and the release
+happens afterwards in its own transaction, so the invariant is: *a failed response
+leaves no committed mutation, and the key is free.* Verified by
+`test_a_returned_failure_does_not_commit_the_business_write`, which fails against
+the old code and passes now, plus
+`test_a_returned_failure_is_not_replayed_as_a_success`.
+
+### D-01-21 — The migration suite requires a dedicated database, with no shared fallback
+
+An earlier version of the fixture fell back to the shared test database when the
+role could not create one. That fallback is unsafe and has been removed. Measured:
+while the migration module ran against `mokama_test`, a second process reading
+`idempotency_keys` failed **110 of 504** queries with `ProgrammingError`, because
+`downgrade base` dropped the table underneath it. With the dedicated database the
+same experiment reports **0 failures in 466** queries.
+
+The fixture now fails loudly with an actionable message when no isolated database
+is available. Two ways to provide one:
+
+1. `MIGRATION_TEST_DATABASE_URL` — a dedicated empty database (what CI uses, via
+   the new "Create the dedicated migration test database" step). Used as-is.
+2. `CREATEDB` for the test role — the fixture creates and drops
+   `mokama_migrations_test` itself.
+
+Making the database the same role owns matters: a database created by a different
+admin role produces `permission denied for table alembic_version`, so the helper
+sets `OWNER` to the URL's user.
+
+### D-01-22 — The service versions CI runs against are asserted at runtime
+
+`ci.yml` used floating tags (`postgres:16`, `redis:7`) and nothing checked what
+they resolved to, so "CI runs Redis 7" was a claim about a YAML string. A new step,
+`scripts/assert_service_versions.py --expect-redis-major 7`, connects to both
+services and fails the job unless PostgreSQL is major 16 and Redis is major 7.
+Locally the same script accepts 6.2 (the sandbox service) and can be told to expect
+a specific major.
+
+Redis 7.4.2 was also built from source in this sandbox — Docker Hub is unreachable
+from here, so the image itself cannot be inspected — and the full suite runs 431
+passed / 2 skipped against it, matching 6.2.14 exactly.

@@ -25,8 +25,14 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
-#: Populated from app.db.models in Prompt 02.
-target_metadata = None
+#: Prompt 01 owns the ``idempotency_keys`` infrastructure table; Prompt 02 adds
+#: the business models to this same metadata. Importing the package (rather than
+#: each module) keeps a future model from being silently invisible to
+#: ``--autogenerate``, which would make Alembic produce an empty migration.
+import app.db.models  # noqa: F401  - registers every model on Base.metadata
+from app.db.base import Base
+
+target_metadata = Base.metadata
 
 
 def _database_url() -> str:

@@ -173,21 +173,33 @@ logs for the failing leg were only partly readable because the log blob host is
 outside this sandbox's network allowlist; the failing step was identified from
 the job's step list and job annotations instead.
 
-### CI result — PY3.11 + PY3.12 GREEN
+### CI result — final SHA `b7346ac` — GREEN
 
 ```text
-$ gh api repos/AJBiswojit/mokama-v1/actions/runs/48018653166
-run status: completed | conclusion: success | event: pull_request
+$ gh api .../actions/runs/48045344284   (pull_request)
+  success  dependency audit
+  success  py3.11 / lint+types+tests
+  success  py3.12 / lint+types+tests
+  success  workflow syntax
 
-$ gh api .../runs/48018653166/jobs
-success  dependency audit
-success  workflow syntax
-success  py3.11 / lint+types+tests
-success  py3.12 / lint+types+tests
+$ gh api .../actions/runs/48045333560   (push, same SHA)
+  success  py3.11 / lint+types+tests
+  success  py3.12 / lint+types+tests
+  success  workflow syntax
+  success  dependency audit
 ```
 
-Two defects were found by CI and fixed in follow-up commits (see below). This is
-the first green pull_request run; `CI_VERIFIED` means the gates executed on
+A third red run (`5931c13`, py3.11 only, integration gate) was **intermittent**:
+the commit touched documentation only. The jobs API shows every leg on its own
+runner (`runner_id` differs), so cross-job contention was not the cause; the
+failure reproduced zero times in 15 consecutive local gate runs. The remaining
+in-job hazard was found and removed: both rate-limit modules called `FLUSHDB` on
+the shared Redis db 1, which deletes counters belonging to any other process using
+that namespace. Isolation is now per-test unique key namespaces with no flush.
+Gate sequence run twice back to back after the change: 279 unit, 418 passed / 2
+skipped, coverage 91.24% both times, and again as a non-superuser.
+
+`CI_VERIFIED` means the gates executed on
 GitHub, not that staging or production behaviour was exercised.
 
 ### Pre-merge review (2026-12-08) — 5 defects found and fixed
@@ -214,3 +226,233 @@ review added the coverage that would have caught them.
 - Migration on empty + previous-version upgrade: **Prompt 02**.
 - Real MinIO contract test: **Prompt 23** (CI/staging, not Arena).
 - `docker build` + `compose up`: **owner machine or CI**; must not be marked verified in Arena.
+
+## Prompt 01 — Core platform (2026-12-08, Arena sandbox)
+
+Branch `arena/73cd857f-mokama-v1`, base `288b1d9`. Scope: `app/core/*` plus the
+shared test foundation. **No** business logic, business table or business
+endpoint.
+
+### Preflight — PASS
+`origin/main` = `288b1d9` (Prompt 00 merge) is an ancestor of the branch;
+reviewed head `14cb54f`; tree clean at start. PostgreSQL 16.16 and Redis 6.2.14
+up via `scripts/sandbox_services.sh`.
+
+### Gate matrix
+
+| Gate | Command | Result |
+|---|---|---|
+| Fixtures/types | `ruff check app tests scripts` | **PASS** |
+| Formatting | `ruff format --check app tests scripts` | **PASS** (80 files) |
+| Strict typing | `mypy` — declared scope, and now the *enforced* scope in CI too | **PASS** (81 files) |
+| Typing (CI form) | `mypy app` | **PASS** (50 files) |
+| Integration gate | `pytest -m integration` | **PASS** |
+| Unit gate | `pytest -m unit` | **PASS** |
+| Full + coverage | `pytest --cov=app --cov-fail-under=85` | **PASS — 91.04%** |
+| Migration upgrade | `alembic upgrade head` on empty DB | **PASS** |
+| Migration downgrade | `alembic downgrade base` | **PASS** (schema fully removed) |
+| Migration drift | `alembic check` | **PASS** (no pending changes) |
+| Dependency audit | `pip-audit -r requirements.lock` | **PASS** (no known vulns) |
+| Docs consistency | `scripts/check_docs.py` | **PASS** (9 checks) |
+| CI workflow shape | `scripts/validate_ci_workflow.py` | **PASS** |
+| Docker config shape | `scripts/validate_docker_config.py` | **PASS** (syntax only) |
+| GitHub CI (push + pull_request) | `gh api .../actions/runs` | **PASS — 8/8 jobs** on `d0e19f3` |
+| `docker build` / `compose up` | — | **NOT RUN** (no Docker in Arena) |
+| Production deployment | — | **NOT VERIFIED** |
+
+### Test inventory — 418 passed, 2 skipped (after pre-merge audit)
+
+| Suite | Tests | Covers |
+|---|---|---|
+| `tests/unit/test_config_c5.py` | 45 | all 37 C5 variables, production guards |
+| `tests/unit/test_config_safeguards.py` | 22 | Prompt 00 safeguards (preserved) |
+| `tests/unit/test_errors_envelope.py` | 31 | envelope shape, no secret leakage |
+| `tests/unit/test_i18n.py` | 25 | en/hi/or key parity, no human-review claim |
+| `tests/unit/test_clock_pagination_security.py` | 53 | clock, cursors, Argon2id, randomness |
+| `tests/unit/test_log_masking.py` | 21 | nested redaction incl. exception payloads |
+| `tests/unit/test_redaction.py` | 19 | DSN/URL/PII masking (Prompt 00) |
+| `tests/integration/test_uow_postgres.py` | 22 | transaction semantics on real PostgreSQL |
+| `tests/integration/test_idempotency_postgres.py` | 33 | reservation, fencing, replay, crashes |
+| `tests/integration/test_ratelimit_redis.py` | 18 | sliding window, concurrency, outage |
+| `tests/integration/test_ratelimit_dependency.py` | 9 | FastAPI dependency path, headers, 503 |
+| `tests/integration/test_error_handlers.py` | 24 | every handler stamps `X-Request-ID` |
+| `tests/integration/test_migrations.py` | 11 | upgrade/downgrade/drift/constraints |
+| `tests/integration/test_durable_key_contract.py` | 2 skipped | `future_contract` (Prompt 02/13 tables) |
+| remaining Prompt 00 suites | 64 | unchanged |
+
+The 2 skips are deliberate and registered: they can only run once Prompt 02 and
+Prompt 13 create the operation tables.
+
+### Concurrency and crash evidence
+
+- **Idempotency:** two simultaneous `reserve` calls on the same key produce one
+  `ACQUIRED` and one `IN_PROGRESS`; the loser cannot complete; a reclaimed
+  reservation rejects the stale owner's `complete`/`release`; a crash after
+  reservation is recoverable by lease expiry; replay returns the stored body with
+  `Set-Cookie` stripped.
+- **Rate limiting:** 20 parallel requests against a limit of 5 admit exactly 5;
+  boundary test yields T,T,T,F with `Remaining` 2,1,0,0 and `Retry-After` 60; a
+  dead Redis (port 6399) yields 503 `RATE_LIMIT_UNAVAILABLE` on a fail-closed
+  policy and degrades only on `public_read` when both settings opt out.
+- **Uniqueness:** `test_counter_grows_with_each_request` pins the regression where
+  a fixed ZSET member made the limit never fire.
+
+### Order independence
+
+The full suite was run three times in different file orders (default; migrations
+last; migrations first) → **418 passed, 2 skipped** every time. This caught a
+real leak: a test-only scratch table was created but never dropped, which broke
+the migration tests whenever they ran afterwards. It is now fixture-scoped.
+
+### CI result — PY3.11 + PY3.12 GREEN (final SHA `d0e19f3`)
+
+```text
+$ gh api repos/AJBiswojit/mokama-v1/actions/runs/48034953335
+ci | completed | success | sha=d0e19f3 | event=pull_request
+  success  dependency audit
+  success  workflow syntax
+  success  py3.11 / lint+types+tests
+  success  py3.12 / lint+types+tests
+
+$ .../actions/runs/48034921446   (same SHA, push event)  -> success, same four jobs
+```
+
+`CI_VERIFIED` means the gates executed on GitHub for `d0e19f3`; it does not mean
+staging or production behaviour was exercised. Log and artifact *blobs* remain
+unreachable from this sandbox's allowlist, so the conclusions come from the
+runs/jobs API rather than the raw logs.
+
+### Security findings
+
+| # | Finding | Severity | Status |
+|---|---|---|---|
+| 1 | `dict_tracebacks` logged frame **locals** (plaintext secrets, tokens) | High | **Fixed** — scrubbed from the event |
+| 2 | stdlib-formatted messages (`... password hunter2`) bypassed key masking | High | **Fixed** — inline label scrub |
+| 3 | Rate limiter never fired (fixed ZSET member) | High | **Fixed** + regression test |
+| 4 | Unhandled 500 had an empty `request_id`; body/header could disagree | Medium | **Fixed** — scope-pinned id |
+| 5 | A test leaked a scratch table into the schema | Low | **Fixed** — fixture-scoped |
+
+Not fixed here (out of scope, recorded for later prompts): Hindi/Odia catalogue
+strings are machine-generated and **not** human-reviewed; payment webhooks and
+durable financial recovery must not rely on Redis rate limiting alone (Prompts
+13–14); `docker build`/`compose up` and a real MinIO contract test remain
+unverified in Arena.
+
+### Remaining limitations
+
+- `app/db/migrations/env.py` is excluded from coverage: Alembic runs it in a
+  subprocess and pytest can never import it. The migrations themselves are
+  covered by `tests/integration/test_migrations.py`.
+- Redis 7 compatibility is by code inspection and Lua API choice; only Redis
+  6.2.14 is available in this sandbox.
+- Python 3.12 is exercised by CI, not in this sandbox (3.11.2).
+
+
+## Prompt 01 — pre-merge audit (2026-12-08)
+
+Adversarial review of PR #3 against real PostgreSQL 16.16 and Redis 6.2.14.
+Status: the implementation was accepted provisionally; this pass looked for what
+the suite was **not** testing.
+
+### Defects found and corrected — 5
+
+| # | Severity | Defect | Evidence |
+|---|---|---|---|
+| 1 | **Critical** | `client_ip` trusted the left-most `X-Forwarded-For` unconditionally | 12/12 requests admitted against a limit of 5 (OTP, fail-closed) |
+| 2 | **High** | Committed 4xx stored and replayed; validation error bricked the key | `first 400 -> retry 400`, then after the fix `retry 201` |
+| 3 | **High** | `wait_for_completion` reclaimed without committing; false `IDEMPOTENCY_IN_PROGRESS` | abandoned reservation → 409 despite no active owner |
+| 4 | **Medium** | Client `X-Request-ID: <script>alert(1)</script>` reflected into header, logs and body | echoed verbatim before the fix; replaced after |
+| 5 | **Medium** | CI ran `mypy app` while config declared `app, scripts, tests` | 25 errors outside `app/` were unenforced |
+
+Two further correctness gaps were closed as required behaviour rather than bugs:
+cursors can now bind a caller, and "commit exactly once" is asserted by counting
+SQLAlchemy `commit` events (state-only assertions cannot see a double commit).
+
+### What was verified rather than assumed
+
+| Area | Evidence |
+|---|---|
+| Crash after commit | retried request replayed 201; business work executed **1×** for 2 attempts |
+| Crash mid-transaction | table created inside the transaction rolled back; no reservation row left |
+| Oversized response | 201 with a 256 KB+ body → mutation rolled back, reservation released, no replay record |
+| Idempotency concurrency | 2 simultaneous reservations → 1 acquired, 1 in-progress |
+| Rate limiting | 40 parallel hits across **two independent Redis clients**, limit 10 → exactly 10 admitted |
+| Rate-limit memory | ZSET never exceeded the limit; 50 denied requests left the set at 10 entries |
+| Rate-limit keys | `mokama:rl:otp_request:f3a47ce5...` — phone number absent |
+| Retry-After | 60 s for a 60 s window; key TTL 61 000 ms |
+| Log redaction | 9 secret classes redacted from real emitted JSON lines; `timed out after 5s` and a safe field preserved |
+| Error correlation | `/boom`, `/bad`, `/missing` → body id == header id; no internal detail in the 500 body |
+| Config guards | 7 production-bypass attempts all refused; RECORD_ONLY accepted; no secret echoed |
+| Migration | upgrade → downgrade → upgrade on empty DB; `alembic check` clean; scratch-table leak separated from schema change |
+| Skip mechanism | `--strict-markers` plus a test pinning the deferral to exactly 2 registered contract tests |
+
+### Final gate matrix (post-audit)
+
+| Gate | Result |
+|---|---|
+| ruff check + format | **PASS** (82 files) |
+| mypy, declared scope | **PASS** (81 files) |
+| `pytest -m integration` | **PASS** — 139 passed, 2 skipped |
+| `pytest -m unit` | **PASS** — 284 passed |
+| full suite + coverage floor | **PASS** — 423 passed, 2 skipped, **91.03%** |
+| migration upgrade/downgrade/check | **PASS** |
+| pip-audit | **PASS** (no known vulnerabilities) |
+| docs / CI-shape / Docker-shape | **PASS** |
+| order independence (3 orders) | **PASS** — same result each time |
+| GitHub CI on final SHA | recorded after push |
+| `docker build` / production deploy | **NOT RUN / NOT VERIFIED** |
+
+
+### CI investigation — one red run on `740fb77`
+
+The `push` run's `py3.12` leg failed step 16 (`pytest` full suite) while the
+`pull_request` run — the **same SHA** — was green, and `py3.11` passed in both.
+Two identical jobs on one SHA disagreeing means nondeterminism, so the log was not
+assumed to be flaky-by-nature.
+
+- Log/artifact blobs remain unreachable from this sandbox (known limitation), so
+  the failure was reconstructed from the job step list, then reproduced locally.
+- Local reproducibility: 10 sequential full-suite runs, all green. `pytest-randomly`
+  and `xdist` are not installed, so ordering is deterministic.
+- Root cause: `test_migrations.py` ran `alembic downgrade base` against the
+  **shared** test database. `actions/checkout@v4` and `setup-python` run before the
+  service containers on this runner, so the failing push job started ~2 s after the
+  PR job on the same machine and the same PostgreSQL/Redis services.
+- Fix: the migration module creates and drops its own database
+  (`mokama_migrations_test`). Verified 6/6 sequential runs afterwards.
+- Honest limit: deliberately running two *full suites* concurrently against one
+  database still fails, because `test_idempotency_postgres.py` truncates shared
+  tables and `test_ratelimit_redis.py` uses fixed counter keys. That configuration
+  is not what the pipeline does — each matrix leg gets its own runner and services —
+  and it is recorded as fixture hygiene rather than a product defect.
+
+A second red run followed, deterministically, on `0cd59f0`: the integration gate
+failed on both legs because the scratch-database fixture called `pytest.skip` when
+the role could not create a database, and CI's `POSTGRES_USER` role is **not** a
+superuser (my local `mokama` role *was*, which is why the failure was invisible
+locally). Eleven migration tests disappeared from the run and the gate correctly
+refused it. Isolation is now best-effort: create the scratch database when
+allowed, otherwise run serially against the shared database and log
+`migration_scratch_database_unavailable`. Nothing is skipped.
+Verified as both superuser and non-superuser: **418 passed, 2 skipped** each.
+
+### CI result — final SHA `73015ff` — GREEN
+
+```text
+$ gh api repos/AJBiswojit/mokama-v1/actions/runs/48042934299   (pull_request)
+  success  dependency audit
+  success  workflow syntax
+  success  py3.11 / lint+types+tests
+  success  py3.12 / lint+types+tests
+
+$ .../actions/runs/48042923542                                 (push, same SHA)
+  success  workflow syntax
+  success  py3.11 / lint+types+tests
+  success  py3.12 / lint+types+tests
+  success  dependency audit
+```
+
+`CI_VERIFIED` means the gates executed on GitHub for `73015ff`; staging and
+production behaviour were not exercised. CI-side per-test counts are not recorded
+because the log/artifact blobs are unreachable from this sandbox - the counts
+above are local runs, and the CI conclusions come from the jobs API.

@@ -74,6 +74,18 @@ sandbox-status: ## Show sandbox service status
 sandbox-verify: ## Verify PostgreSQL 16, the four extensions, and Redis 6.2 round trip
 	@$(SANDBOX) verify
 
+# The migration suite destroys a schema (`downgrade base`), so it must not share a
+# database with anything else. CI creates `mokama_migrations_test`; locally we
+# derive the name from DATABASE_URL and create it if it does not exist yet.
+MIGRATION_DB_NAME ?= mokama_migrations_test
+
+.PHONY: migration-db
+migration-db: ## Create the dedicated migration test database (idempotent)
+	@set -eu -o pipefail; \
+	eval "$$(bash scripts/sandbox_services.sh env)"; \
+	export MIGRATION_TEST_DATABASE_URL="$$($(RUN) scripts/derive_migration_db_url.py)"; \
+	$(RUN) scripts/ensure_migration_database.py
+
 .PHONY: test-sandbox
 test-sandbox: sandbox-up ## Start + verify services, then run the full suite against them
 	@set -eu -o pipefail; \
@@ -84,6 +96,9 @@ test-sandbox: sandbox-up ## Start + verify services, then run the full suite aga
 .PHONY: ci-tests
 ci-tests: ## The three test gates CI runs (integration must execute, then unit, then full+coverage)
 	@set -eu -o pipefail; \
+	eval "$$(bash scripts/sandbox_services.sh env)"; \
+	export MIGRATION_TEST_DATABASE_URL="$$($(RUN) scripts/derive_migration_db_url.py)"; \
+	$(RUN) scripts/ensure_migration_database.py; \
 	$(RUN) scripts/check_test_environment.py --require-services; \
 	echo "--- gate 1: integration suite must execute ---"; \
 	$(PYTEST) -m integration -q --no-header; \
@@ -171,8 +186,8 @@ format-check: ## Verify formatting without changing files
 	$(RUFF) format --check app tests scripts
 
 .PHONY: typecheck
-typecheck: ## mypy (strict for app/)
-	$(MYPY) app
+typecheck: ## mypy (strict; scope from [tool.mypy] files = app, scripts, tests)
+	$(MYPY)
 
 .PHONY: audit
 audit: ## Dependency vulnerability audit (pip-audit) on the installed environment
