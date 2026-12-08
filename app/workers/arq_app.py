@@ -16,12 +16,12 @@ false capability claim, so this module sets :data:`WORKER_IMPLEMENTED` to
 
 from __future__ import annotations
 
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Final
 
 from app.core.config import Settings, get_settings
 
 #: Flipped to True by the prompt that ships the first real job consumer.
-WORKER_IMPLEMENTED: ClassVar[bool] = False
+WORKER_IMPLEMENTED: Final[bool] = False
 
 #: Queue name used by future job registration. Stable so deployments can be
 #: prepared, but nothing enqueues or consumes yet.

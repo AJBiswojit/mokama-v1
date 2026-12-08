@@ -7,7 +7,6 @@ development or production data. These tests prove the guards fail closed.
 from __future__ import annotations
 
 import pytest
-
 from app.core.testguards import (
     MAX_REDIS_DB_INDEX,
     UnsafeTestTargetError,
@@ -54,7 +53,9 @@ def test_unsafe_targets_are_refused(url: str) -> None:
 
 def test_guard_never_leaks_credentials_in_its_error() -> None:
     with pytest.raises(UnsafeTestTargetError) as excinfo:
-        assert_safe_test_database("postgresql+asyncpg://user:topsecret@prod.example.com:5432/mokama_dev")
+        assert_safe_test_database(
+            "postgresql+asyncpg://user:topsecret@prod.example.com:5432/mokama_dev"
+        )
     assert "topsecret" not in str(excinfo.value)
 
 
@@ -70,7 +71,9 @@ def test_test_redis_namespace_is_accepted(url: str) -> None:
     assert assert_safe_test_redis(url) == 1
 
 
-@pytest.mark.parametrize("url", ["redis://127.0.0.1:6379/0", "redis://redis:6379", "redis://redis:6379/5"])
+@pytest.mark.parametrize(
+    "url", ["redis://127.0.0.1:6379/0", "redis://redis:6379", "redis://redis:6379/5"]
+)
 def test_non_test_redis_namespaces_are_refused(url: str) -> None:
     with pytest.raises(UnsafeTestTargetError):
         assert_safe_test_redis(url)

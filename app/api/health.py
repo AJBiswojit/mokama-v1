@@ -84,9 +84,7 @@ BACKGROUND_COMPONENTS: Final[dict[str, str]] = {
 
 
 def _to_report(check: DependencyCheck) -> ComponentReport:
-    state = (
-        ComponentState.OK if check.status is DependencyStatus.OK else ComponentState.UNAVAILABLE
-    )
+    state = ComponentState.OK if check.status is DependencyStatus.OK else ComponentState.UNAVAILABLE
     return ComponentReport(
         status=state,
         detail=check.detail,
@@ -156,10 +154,12 @@ async def readyz(request: Request, response: Response) -> ReadinessResponse:
         checks=checks,
         background=_background_report(),
         notes=[
-            "background components are reported as not_implemented placeholders in Prompt 00 and are "
-            "deliberately excluded from the readiness decision",
+            "background components are reported as not_implemented placeholders in "
+            "Prompt 00 and are deliberately excluded from the readiness decision",
             "scheduler heartbeat check is added in Prompt 09",
         ],
     )
-    response.status_code = status.HTTP_200_OK if required_ok else status.HTTP_503_SERVICE_UNAVAILABLE
+    response.status_code = (
+        status.HTTP_200_OK if required_ok else status.HTTP_503_SERVICE_UNAVAILABLE
+    )
     return body

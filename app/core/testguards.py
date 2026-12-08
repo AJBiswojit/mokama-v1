@@ -82,11 +82,11 @@ def redis_db_index_from_url(url: str) -> int:
     try:
         index = int(path.split("/")[0])
     except ValueError as exc:
-        raise UnsafeTestTargetError(
-            f"cannot parse a Redis database index from {url!r}"
-        ) from exc
+        raise UnsafeTestTargetError(f"cannot parse a Redis database index from {url!r}") from exc
     if not 0 <= index <= MAX_REDIS_DB_INDEX:
-        raise UnsafeTestTargetError(f"Redis database index {index} is outside 0-{MAX_REDIS_DB_INDEX}")
+        raise UnsafeTestTargetError(
+            f"Redis database index {index} is outside 0-{MAX_REDIS_DB_INDEX}"
+        )
     return index
 
 

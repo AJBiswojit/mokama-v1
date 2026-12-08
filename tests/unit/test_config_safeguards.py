@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import pytest
-from pydantic import ValidationError
-
 from app.core.config import (
     DEFAULT_SECRET_VALUES,
     MIN_SECRET_LENGTH,
@@ -14,6 +12,7 @@ from app.core.config import (
     Settings,
     StorageBackend,
 )
+from pydantic import ValidationError
 
 GOOD_SECRET = "A" * MIN_SECRET_LENGTH
 
@@ -154,9 +153,7 @@ def test_csv_environment_values_are_split() -> None:
     assert settings.test_phone_numbers == ["+919999000001", "+919999000002"]
 
 
-@pytest.mark.parametrize(
-    "bad", ["9999000001", "+91-9999000001", "+91 9999000001", "+91abc", "+"]
-)
+@pytest.mark.parametrize("bad", ["9999000001", "+91-9999000001", "+91 9999000001", "+91abc", "+"])
 def test_invalid_test_phone_numbers_are_rejected(bad: str) -> None:
     """E.164 digits only; no separators, no digits-only local numbers."""
     with pytest.raises(ValidationError):

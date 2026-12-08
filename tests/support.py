@@ -16,16 +16,22 @@ import httpx
 
 
 @asynccontextmanager
-async def lifespan_client(app: object, *, base_url: str = "http://testserver") -> AsyncIterator[httpx.AsyncClient]:
+async def lifespan_client(
+    app: object, *, base_url: str = "http://testserver"
+) -> AsyncIterator[httpx.AsyncClient]:
     """Client that runs the app's lifespan (creating engine/redis) then closes it."""
     transport = httpx.ASGITransport(app=app)  # type: ignore[arg-type]
-    async with app.router.lifespan_context(app):  # type: ignore[attr-defined]
-        async with httpx.AsyncClient(transport=transport, base_url=base_url) as client:
-            yield client
+    async with (
+        app.router.lifespan_context(app),  # type: ignore[attr-defined]
+        httpx.AsyncClient(transport=transport, base_url=base_url) as client,
+    ):
+        yield client
 
 
 @asynccontextmanager
-async def bare_client(app: object, *, base_url: str = "http://testserver") -> AsyncIterator[httpx.AsyncClient]:
+async def bare_client(
+    app: object, *, base_url: str = "http://testserver"
+) -> AsyncIterator[httpx.AsyncClient]:
     """Client without lifespan, for tests that inject their own app state."""
     transport = httpx.ASGITransport(app=app)  # type: ignore[arg-type]
     async with httpx.AsyncClient(transport=transport, base_url=base_url) as client:

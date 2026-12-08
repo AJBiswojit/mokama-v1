@@ -16,12 +16,12 @@ from __future__ import annotations
 import socket
 
 import pytest
-from sqlalchemy.ext.asyncio import create_async_engine
-
 from app.core.config import Settings
 from app.core.db import REQUIRED_EXTENSIONS, DependencyStatus, check_database
 from app.core.redis import MIN_SUPPORTED_REDIS, check_redis, parse_redis_version
 from app.main import create_app
+from sqlalchemy.ext.asyncio import create_async_engine
+
 from tests.support import bare_client, lifespan_client
 
 pytestmark = pytest.mark.integration
@@ -107,9 +107,7 @@ async def test_readyz_is_503_when_database_is_unreachable(test_settings: Setting
 
 
 async def test_readyz_is_503_when_redis_is_unreachable(test_settings: Settings) -> None:
-    broken = test_settings.model_copy(
-        update={"redis_url": f"redis://127.0.0.1:{_closed_port()}/1"}
-    )
+    broken = test_settings.model_copy(update={"redis_url": f"redis://127.0.0.1:{_closed_port()}/1"})
     app = create_app(broken)
     async with lifespan_client(app) as client:
         response = await client.get("/readyz")

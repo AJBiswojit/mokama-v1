@@ -24,13 +24,14 @@ MIN_SUPPORTED_REDIS: tuple[int, int, int] = (6, 2, 0)
 
 def create_redis(settings: Settings) -> redis_asyncio.Redis:
     """Create the shared async Redis client with bounded timeouts."""
-    return redis_asyncio.Redis.from_url(
+    client: redis_asyncio.Redis = redis_asyncio.Redis.from_url(
         settings.redis_url,
         socket_timeout=settings.redis_socket_timeout_seconds,
         socket_connect_timeout=settings.redis_connect_timeout_seconds,
         health_check_interval=30,
         decode_responses=True,
     )
+    return client
 
 
 def parse_redis_version(raw: str) -> tuple[int, int, int]:
@@ -81,7 +82,7 @@ async def check_redis(client: redis_asyncio.Redis, settings: Settings) -> Depend
             status=DependencyStatus.UNAVAILABLE,
             detail=f"timed out after {settings.redis_socket_timeout_seconds}s",
         )
-    except Exception as exc:  # noqa: BLE001 - reported to the caller, never raised
+    except Exception as exc:
         return DependencyCheck(
             name="redis",
             status=DependencyStatus.UNAVAILABLE,

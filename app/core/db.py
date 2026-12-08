@@ -14,7 +14,12 @@ import enum
 from dataclasses import dataclass
 
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
 from app.core.config import Settings
 
@@ -59,7 +64,7 @@ def create_engine(settings: Settings) -> AsyncEngine:
     )
 
 
-def create_sessionmaker(engine: AsyncEngine) -> async_sessionmaker[object]:
+def create_sessionmaker(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
     """Session factory used by Prompt 01's UnitOfWork."""
     return async_sessionmaker(engine, expire_on_commit=False)
 
@@ -82,10 +87,7 @@ async def check_database(engine: AsyncEngine, settings: Settings) -> DependencyC
                 extensions = set(
                     (
                         await connection.execute(
-                            text(
-                                "SELECT extname FROM pg_extension "
-                                "WHERE extname = ANY(:names)"
-                            ),
+                            text("SELECT extname FROM pg_extension WHERE extname = ANY(:names)"),
                             {"names": list(REQUIRED_EXTENSIONS)},
                         )
                     ).scalars()
@@ -105,7 +107,7 @@ async def check_database(engine: AsyncEngine, settings: Settings) -> DependencyC
             status=DependencyStatus.UNAVAILABLE,
             detail=f"timed out after {settings.db_readiness_timeout_seconds}s",
         )
-    except Exception as exc:  # noqa: BLE001 - reported, never raised, to the caller
+    except Exception as exc:
         return DependencyCheck(
             name="database",
             status=DependencyStatus.UNAVAILABLE,

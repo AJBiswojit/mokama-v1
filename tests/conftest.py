@@ -20,7 +20,6 @@ import os
 from collections.abc import AsyncIterator, Iterator
 
 import pytest
-
 from app.core.config import AppEnv, PaymentMode, Settings, StorageBackend, reset_settings_cache
 from app.core.testguards import (
     UnsafeTestTargetError,
@@ -44,9 +43,7 @@ def test_database_url() -> str:
     """Return ``DATABASE_URL``, validated as an isolated test database."""
     url = os.environ.get("DATABASE_URL", "")
     if not url:
-        pytest.skip(
-            "DATABASE_URL is not set; run: eval \"$(bash scripts/sandbox_services.sh env)\""
-        )
+        pytest.skip('DATABASE_URL is not set; run: eval "$(bash scripts/sandbox_services.sh env)"')
     assert_safe_test_database(url)
     return url
 
@@ -56,9 +53,7 @@ def test_redis_url() -> str:
     """Return ``REDIS_URL``, validated as the isolated test namespace (db 1)."""
     url = os.environ.get("REDIS_URL", "")
     if not url:
-        pytest.skip(
-            "REDIS_URL is not set; run: eval \"$(bash scripts/sandbox_services.sh env)\""
-        )
+        pytest.skip('REDIS_URL is not set; run: eval "$(bash scripts/sandbox_services.sh env)"')
     try:
         assert_safe_test_redis(url)
     except UnsafeTestTargetError as exc:  # pragma: no cover - environment misuse
