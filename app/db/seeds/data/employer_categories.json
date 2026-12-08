@@ -1,0 +1,75 @@
+{
+  "_source": "Appendix B (docs/guide/APPENDICES.md), suggested employer categories. English names only. Slugs are proposed by the implementer (Prompt 03, D5) and are permanent. Hindi and Odia names were not supplied and are NULL.",
+  "records": [
+    {
+      "slug": "household",
+      "name_en": "Household",
+      "name_hi": null,
+      "name_or": null,
+      "sort_order": 10
+    },
+    {
+      "slug": "farmer",
+      "name_en": "Farmer",
+      "name_hi": null,
+      "name_or": null,
+      "sort_order": 20
+    },
+    {
+      "slug": "contractor",
+      "name_en": "Contractor",
+      "name_hi": null,
+      "name_or": null,
+      "sort_order": 30
+    },
+    {
+      "slug": "construction_company",
+      "name_en": "Construction company",
+      "name_hi": null,
+      "name_or": null,
+      "sort_order": 40
+    },
+    {
+      "slug": "factory_or_manufacturing",
+      "name_en": "Factory or manufacturing",
+      "name_hi": null,
+      "name_or": null,
+      "sort_order": 50
+    },
+    {
+      "slug": "shop_or_small_business",
+      "name_en": "Shop or small business",
+      "name_hi": null,
+      "name_or": null,
+      "sort_order": 60
+    },
+    {
+      "slug": "ngo",
+      "name_en": "NGO",
+      "name_hi": null,
+      "name_or": null,
+      "sort_order": 70
+    },
+    {
+      "slug": "government_project",
+      "name_en": "Government project",
+      "name_hi": null,
+      "name_or": null,
+      "sort_order": 80
+    },
+    {
+      "slug": "transport_or_logistics",
+      "name_en": "Transport or logistics",
+      "name_hi": null,
+      "name_or": null,
+      "sort_order": 90
+    },
+    {
+      "slug": "event_or_catering",
+      "name_en": "Event or catering",
+      "name_hi": null,
+      "name_or": null,
+      "sort_order": 100
+    }
+  ]
+}
