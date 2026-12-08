@@ -127,8 +127,11 @@ Files: `app/core/redis.py` (`_SLIDING_WINDOW_SCRIPT`), `app/core/ratelimit.py`,
   entirely. Regression: a forged header went from 12/12 admitted (7 clients
   spoofed) to 5/12 against a limit of 5. Proxy-trust semantics documented in
   `docs/DECISIONS.md` (D-01-09).
-- **Redis 6.2 compatibility:** all 27 rate-limit tests executed against Redis
-  6.2.14. Redis 7 was **not** executed in this sandbox (see §Remaining limits).
+- **Redis 6.2 and 7:** all 27 rate-limit tests executed against Redis 6.2.14 in
+  the sandbox, and — after the follow-up verification — against **Redis 7.4.2
+  built from source** on this machine. The full suite is 431 passed / 2 skipped on
+  both. CI runs `redis:7` and now *asserts* the major version at runtime rather
+  than trusting the tag.
 - **FastAPI dependency test:** `tests/integration/test_ratelimit_dependency.py`
   drives a real `Depends` chain through `AsyncClient` and asserts the configured
   limit is enforced end-to-end.
@@ -332,8 +335,11 @@ before), and CI went green on both legs.
 - **Docker build/compose: NOT RUN.** No Docker in this sandbox. Configuration is
   checked statically by `scripts/validate_docker_config.py`; that is not a build.
 - **Production deployment: NOT VERIFIED.**
-- **Redis 7: NOT EXECUTED.** Redis 6.2.14 was used; the 6.2+ script surface is
-  compatible with 7, which is a reading of the API, not a test run.
+- **Redis 7 in CI: asserted, not observed from here.** CI runs `redis:7` and the
+  new `scripts/assert_service_versions.py --expect-redis-major 7` step fails the
+  job if the container is not major 7. Redis 7.4.2 was additionally built from
+  source and the full suite run against it locally, but that is this sandbox's
+  build, not the container image GitHub serves.
 - **CI log/artifact downloads: BLOCKED** from this sandbox; only runs/jobs/steps/
   annotations are readable.
 - **`hi`/`or` translations: machine-generated, not human-reviewed.**

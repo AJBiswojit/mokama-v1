@@ -505,6 +505,129 @@ async def test_dependency_concurrent_calls_execute_once(
     assert all(isinstance(r, (EndpointResult, IdempotencyInProgress)) for r in results)
 
 
+@pytest.fixture
+async def probe_business_table(db_engine: Any) -> Any:
+    """A test-only table standing in for a business mutation.
+
+    Prompt 01 creates no business tables, so the write a use case would perform is
+    modelled here. Created and dropped around the test, like
+    ``probe_operation_table``, so nothing leaks into the migrated schema.
+    """
+    async with db_engine.begin() as connection:
+        await connection.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS probe_business_rows ("
+                " id serial PRIMARY KEY, note text NOT NULL)"
+            )
+        )
+        await connection.execute(text("TRUNCATE probe_business_rows"))
+    try:
+        yield db_engine
+    finally:
+        async with db_engine.begin() as connection:
+            await connection.execute(text("DROP TABLE IF EXISTS probe_business_rows"))
+
+
+async def test_a_returned_failure_does_not_commit_the_business_write(
+    store: IdempotencyStore,
+    sessionmaker: Any,
+    clock: FrozenClock,
+    integration_settings: Settings,
+    scope: uuid.UUID,
+    db_engine: Any,
+    probe_business_table: Any,
+) -> None:
+    """A non-replayable result must not leave a committed mutation behind.
+
+    The operation *returned* a 4xx rather than raising. The dependency releases the
+    reservation so the client can retry, and the release used to happen inside the
+    business transaction - which commits on exit. Any INSERT performed by the use
+    case was therefore committed while the key became re-executable, so a retry
+    applied the side effect twice. The transaction must be rolled back, and the
+    release issued separately.
+    """
+    executed: list[str] = []
+
+    async def work(session: Any) -> EndpointResult:
+        executed.append("first")
+        await session.execute(text("INSERT INTO probe_business_rows (note) VALUES ('side effect')"))
+        return EndpointResult(status_code=422, body={"error": "invalid"})
+
+    first = await _context(scope, "dep-key-fail-return").execute(
+        store=store,
+        sessionmaker=sessionmaker,
+        work=work,
+        clock=clock,
+        settings=integration_settings,
+    )
+    assert first.status_code == 422
+
+    async with db_engine.connect() as connection:
+        committed = (
+            await connection.execute(text("SELECT count(*) FROM probe_business_rows"))
+        ).scalar_one()
+    assert committed == 0, f"{committed} business row(s) committed with a failed response"
+
+    # And the key is genuinely re-executable, which is the point of releasing it.
+    async def retry_work(session: Any) -> EndpointResult:
+        executed.append("retry")
+        await session.execute(text("INSERT INTO probe_business_rows (note) VALUES ('retried')"))
+        return EndpointResult(status_code=201, body={"ok": True})
+
+    second = await _context(scope, "dep-key-fail-return").execute(
+        store=store,
+        sessionmaker=sessionmaker,
+        work=retry_work,
+        clock=clock,
+        settings=integration_settings,
+    )
+    assert second.status_code == 201
+    assert executed == ["first", "retry"]
+    async with db_engine.connect() as connection:
+        committed = (
+            await connection.execute(text("SELECT count(*) FROM probe_business_rows"))
+        ).scalar_one()
+    assert committed == 1, "the successful retry must be committed exactly once"
+
+
+async def test_a_returned_failure_is_not_replayed_as_a_success(
+    store: IdempotencyStore,
+    sessionmaker: Any,
+    clock: FrozenClock,
+    integration_settings: Settings,
+    scope: uuid.UUID,
+) -> None:
+    """The failed result is not stored, so a retry executes instead of replaying."""
+    executed: list[str] = []
+
+    async def work(session: Any) -> EndpointResult:
+        executed.append("fail")
+        return EndpointResult(status_code=409, body={"error": "conflict"})
+
+    first = await _context(scope, "dep-key-fail-replay").execute(
+        store=store,
+        sessionmaker=sessionmaker,
+        work=work,
+        clock=clock,
+        settings=integration_settings,
+    )
+    assert first.status_code == 409
+
+    async def ok_work(session: Any) -> EndpointResult:
+        executed.append("ok")
+        return EndpointResult(status_code=201, body={"ok": True})
+
+    second = await _context(scope, "dep-key-fail-replay").execute(
+        store=store,
+        sessionmaker=sessionmaker,
+        work=ok_work,
+        clock=clock,
+        settings=integration_settings,
+    )
+    assert second.status_code == 201, "the retry must execute, not replay the 409"
+    assert executed == ["fail", "ok"]
+
+
 async def test_dependency_releases_the_key_when_the_use_case_fails(
     store: IdempotencyStore,
     sessionmaker: Any,

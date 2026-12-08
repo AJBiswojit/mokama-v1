@@ -224,3 +224,10 @@ statements)**. mypy: 81 files, declared scope.
 
 - Validation errors: the submitted value (`input`) is redacted when an exception or
   `exc.errors()` is logged; the HTTP envelope already omitted it.
+
+- Idempotency: a returned non-replayable response now rolls the business
+  transaction back before releasing the reservation (it previously committed both).
+- Migrations: the suite requires its own database and fails rather than sharing
+  `mokama_test`; CI creates `mokama_migrations_test`, and
+  `MIGRATION_TEST_DATABASE_URL` supports environments without `CREATEDB`.
+- CI asserts PostgreSQL 16 and Redis 7 at runtime instead of trusting image tags.

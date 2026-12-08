@@ -90,9 +90,19 @@ def alembic_target(test_database_url: str) -> Any:
     instead of one per test.
     """
     import asyncio
+    import os
 
     from sqlalchemy import text
     from sqlalchemy.ext.asyncio import create_async_engine
+
+    # An environment that cannot grant CREATEDB (a managed database, a locked-down
+    # CI role) supplies a dedicated empty database instead. It is used as-is: it
+    # must be *ours*, so the name is checked and nothing is created or dropped.
+    dedicated = os.environ.get("MIGRATION_TEST_DATABASE_URL", "").strip()
+    if dedicated:
+        assert_safe_test_database(dedicated)
+        yield dedicated
+        return
 
     assert_safe_test_database(test_database_url)
     assert_safe_test_database(_url_for(test_database_url, SCRATCH_DB_NAME))
@@ -122,27 +132,31 @@ def alembic_target(test_database_url: str) -> Any:
         finally:
             await engine.dispose()
 
-    isolated = True
+    # The migration suite is the only suite that destroys a schema
+    # (``downgrade base``). For that to be safe it must own its database
+    # *outright*: a shared database does not contain the damage to this process.
+    # Measured while developing this fixture: with the migration module running
+    # against ``mokama_test``, a second process selecting from ``idempotency_keys``
+    # failed 110 of 504 queries with ``ProgrammingError`` because the table was
+    # dropped underneath it. There is therefore no shared-database fallback - if
+    # the scratch database cannot be created, the module fails loudly and the
+    # environment must provide ``MIGRATION_TEST_DATABASE_URL`` or ``CREATEDB``.
     try:
         asyncio.run(_create_database())
-    except Exception as exc:  # depends on the server's grants, not on our code
-        # The role may lack CREATEDB (a restricted service user, a managed
-        # database). Fall back to the shared test database rather than skipping:
-        # a skip would disable the migration gate entirely, and CI requires the
-        # migration tests to *execute*. Isolation is a safety margin for
-        # concurrent runs; it is not a correctness requirement for one sequential
-        # suite, which is how the pipeline runs.
-        isolated = False
-        logger.warning(
-            "migration_scratch_database_unavailable",
-            error_type=type(exc).__name__,
-            fallback="shared test database (run serially)",
+    except Exception as exc:
+        pytest.fail(
+            "the migration suite needs its own database and could not create "
+            f"{SCRATCH_DB_NAME!r}: {type(exc).__name__}: {exc}\n"
+            "It must never run against the shared test database, because "
+            "downgrade base would destroy another process's schema. Grant "
+            "CREATEDB to the test role, or set MIGRATION_TEST_DATABASE_URL to a "
+            "dedicated, empty database whose name ends in _test.",
+            pytrace=False,
         )
     try:
-        yield _url_for(test_database_url, SCRATCH_DB_NAME) if isolated else test_database_url
+        yield _url_for(test_database_url, SCRATCH_DB_NAME)
     finally:
-        if isolated:
-            asyncio.run(_drop_database())
+        asyncio.run(_drop_database())
 
 
 def _scratch_engine(alembic_target: str) -> Any:

@@ -465,3 +465,54 @@ uses a placeholder yet, so a second test pins the comparison itself against a
 synthetic catalogue pair; without it the first test would pass even if the
 comparison were broken. The `hi`/`or` strings remain machine-generated and are
 still marked **not human-reviewed**.
+
+### D-01-20 — A non-replayable result must roll back the business transaction
+
+`IdempotencyContext.execute` treats a `2xx`/`3xx` result as replayable and stores
+it. Any other status is *not* stored, and the reservation is released so the client
+can retry the same key. The release used to be issued **inside** the business
+transaction, which commits on block exit — so if the use case had already written
+its rows before returning the error, those writes were committed while the key
+became re-executable, and a retry applied the side effect twice.
+
+Reproduced with a real `INSERT`: a returned `422` left **1 committed business row**
+and no reservation. The transaction is now rolled back explicitly and the release
+happens afterwards in its own transaction, so the invariant is: *a failed response
+leaves no committed mutation, and the key is free.* Verified by
+`test_a_returned_failure_does_not_commit_the_business_write`, which fails against
+the old code and passes now, plus
+`test_a_returned_failure_is_not_replayed_as_a_success`.
+
+### D-01-21 — The migration suite requires a dedicated database, with no shared fallback
+
+An earlier version of the fixture fell back to the shared test database when the
+role could not create one. That fallback is unsafe and has been removed. Measured:
+while the migration module ran against `mokama_test`, a second process reading
+`idempotency_keys` failed **110 of 504** queries with `ProgrammingError`, because
+`downgrade base` dropped the table underneath it. With the dedicated database the
+same experiment reports **0 failures in 466** queries.
+
+The fixture now fails loudly with an actionable message when no isolated database
+is available. Two ways to provide one:
+
+1. `MIGRATION_TEST_DATABASE_URL` — a dedicated empty database (what CI uses, via
+   the new "Create the dedicated migration test database" step). Used as-is.
+2. `CREATEDB` for the test role — the fixture creates and drops
+   `mokama_migrations_test` itself.
+
+Making the database the same role owns matters: a database created by a different
+admin role produces `permission denied for table alembic_version`, so the helper
+sets `OWNER` to the URL's user.
+
+### D-01-22 — The service versions CI runs against are asserted at runtime
+
+`ci.yml` used floating tags (`postgres:16`, `redis:7`) and nothing checked what
+they resolved to, so "CI runs Redis 7" was a claim about a YAML string. A new step,
+`scripts/assert_service_versions.py --expect-redis-major 7`, connects to both
+services and fails the job unless PostgreSQL is major 16 and Redis is major 7.
+Locally the same script accepts 6.2 (the sandbox service) and can be told to expect
+a specific major.
+
+Redis 7.4.2 was also built from source in this sandbox — Docker Hub is unreachable
+from here, so the image itself cannot be inspected — and the full suite runs 431
+passed / 2 skipped against it, matching 6.2.14 exactly.

@@ -852,17 +852,26 @@ class IdempotencyContext:
                             }
                         )
                 else:
-                    # Not a replay-eligible class (the operation itself failed).
-                    # Record nothing, release the reservation so the client can
-                    # retry the same key after fixing the request, and return the
-                    # error unchanged - a 4xx body is not a replayable result.
-                    await store.release(
-                        session,
-                        key=self.key,
-                        scope=self.scope,
-                        route=self.route,
-                        owner_token=owner_token,
-                    )
+                    # Not a replay-eligible class: the operation itself failed.
+                    # The caller's mutation must NOT commit. Releasing the row
+                    # inside this transaction would commit on block exit and take
+                    # the business writes with it, so the client could retry a key
+                    # that had already applied its side effects. Undo the
+                    # transaction here instead; the release happens below, in its
+                    # own transaction, once nothing is pending.
+                    await session.rollback()
+            if result.status_code not in REPLAYABLE_STATUS:
+                # A failed operation is not a replayable result: record nothing,
+                # release the reservation so the client can retry the same key
+                # after fixing the request, and return the error unchanged.
+                await _safe_release(
+                    store,
+                    sessionmaker,
+                    key=self.key,
+                    scope=self.scope,
+                    route=self.route,
+                    owner_token=owner_token,
+                )
             return result
         except BaseException:
             # Release conditionally, in a fresh transaction: the business

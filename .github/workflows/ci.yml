@@ -25,6 +25,10 @@ permissions:
 env:
   # Services are reachable on localhost because we publish their ports.
   DATABASE_URL: postgresql+asyncpg://mokama:mokama@127.0.0.1:5432/mokama_test
+  # The migration suite is the only one that destroys a schema (`downgrade base`),
+  # so it runs against its own database. Sharing `mokama_test` would drop tables
+  # underneath any other process using it.
+  MIGRATION_TEST_DATABASE_URL: postgresql+asyncpg://mokama:mokama@127.0.0.1:5432/mokama_migrations_test
   REDIS_URL: redis://127.0.0.1:6379/1
   APP_ENV: test
   APP_SECRET: ci-only-app-secret-000000000000000000
@@ -94,6 +98,24 @@ jobs:
             -c 'CREATE EXTENSION IF NOT EXISTS btree_gist;' \
             -c 'CREATE EXTENSION IF NOT EXISTS pg_trgm;' \
             -c 'CREATE EXTENSION IF NOT EXISTS citext;'
+
+      # A separate database for the migration suite, empty and owned by the test
+      # role. Created here (not by the fixture) so the pipeline does not depend on
+      # the service role holding CREATEDB.
+      - name: Create the dedicated migration test database
+        run: |
+          PGPASSWORD=mokama createdb -h 127.0.0.1 -U mokama mokama_migrations_test
+          PGPASSWORD=mokama psql -h 127.0.0.1 -U mokama -d mokama_migrations_test \
+            -v ON_ERROR_STOP=1 \
+            -c 'CREATE EXTENSION IF NOT EXISTS pgcrypto;' \
+            -c 'CREATE EXTENSION IF NOT EXISTS btree_gist;' \
+            -c 'CREATE EXTENSION IF NOT EXISTS pg_trgm;' \
+            -c 'CREATE EXTENSION IF NOT EXISTS citext;'
+
+      # The versions the suite is certified against are asserted, not assumed: a
+      # floating service tag must not silently change what "CI green" means.
+      - name: Assert service versions
+        run: python scripts/assert_service_versions.py --expect-redis-major 7
 
       - name: Verify the test environment is isolated and reachable
         run: python scripts/check_test_environment.py --require-services
