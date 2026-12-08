@@ -55,12 +55,17 @@ def policy_name() -> str:
 
 @pytest.fixture
 async def redis_client(settings: Settings) -> Any:
+    """A client in the test namespace.
+
+    Deliberately does **not** flush the database: ``FLUSHDB`` wipes every counter
+    in db 1, including those of another pytest process running on the same machine.
+    Isolation comes from the unique policy name each test requests, so nothing
+    needs wiping.
+    """
     client = create_redis(settings)
-    await client.flushdb()
     try:
         yield client
     finally:
-        await client.flushdb()
         await client.aclose()
 
 

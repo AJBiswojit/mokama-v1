@@ -12,6 +12,7 @@ Redis-7-only commands.
 from __future__ import annotations
 
 import asyncio
+import uuid
 from typing import Any
 
 import pytest
@@ -30,15 +31,25 @@ from app.core.redis import SlidingWindowLimiter, create_redis, rate_limit_key
 pytestmark = pytest.mark.integration
 
 
+def _ns() -> str:
+    """A unique key namespace per call.
+
+    Tests used a fixed ``"test"`` namespace plus a module-wide ``FLUSHDB``. Flushing
+    the whole logical database is destructive to any other process using db 1 (a
+    second pytest run on the same machine, a leftover dev client), and a fixed
+    namespace makes the tests order-dependent within the run. A per-call unique
+    namespace keeps every assertion local to the test that wrote it.
+    """
+    return "t-" + uuid.uuid4().hex[:10]
+
+
 @pytest.fixture
 async def redis_client(test_redis_url: str) -> Any:
     """A client in the test namespace (db 1), flushed before and after."""
     client = redis_asyncio.Redis.from_url(test_redis_url, decode_responses=True)
-    await client.flushdb()
     try:
         yield client
     finally:
-        await client.flushdb()
         await client.aclose()
 
 
@@ -63,7 +74,7 @@ def rl_settings(test_redis_url: str) -> Settings:
 
 
 async def test_exact_limit_is_enforced(limiter: SlidingWindowLimiter) -> None:
-    key = rate_limit_key("test", "exact", "caller-1")
+    key = rate_limit_key(_ns(), "exact", "caller-1")
     decisions = [await limiter.hit(key, limit=3, window_seconds=60) for _ in range(5)]
     assert [d.allowed for d in decisions] == [True, True, True, False, False]
     assert [d.remaining for d in decisions] == [2, 1, 0, 0, 0]
@@ -71,7 +82,7 @@ async def test_exact_limit_is_enforced(limiter: SlidingWindowLimiter) -> None:
 
 async def test_retry_after_is_positive_and_bounded(limiter: SlidingWindowLimiter) -> None:
     """``Retry-After: 0`` would make a well-behaved client hot-loop."""
-    key = rate_limit_key("test", "retry", "caller-2")
+    key = rate_limit_key(_ns(), "retry", "caller-2")
     await limiter.hit(key, limit=1, window_seconds=2)
     denied = await limiter.hit(key, limit=1, window_seconds=2)
     assert denied.allowed is False
@@ -80,7 +91,7 @@ async def test_retry_after_is_positive_and_bounded(limiter: SlidingWindowLimiter
 
 
 async def test_window_expiry_frees_the_budget(limiter: SlidingWindowLimiter) -> None:
-    key = rate_limit_key("test", "expiry", "caller-3")
+    key = rate_limit_key(_ns(), "expiry", "caller-3")
     assert (await limiter.hit(key, limit=1, window_seconds=1)).allowed is True
     assert (await limiter.hit(key, limit=1, window_seconds=1)).allowed is False
     await asyncio.sleep(1.1)
@@ -96,7 +107,7 @@ async def test_sliding_window_does_not_double_count_across_boundaries(
     window N+1 would all pass a "2 per window" limit even though 4 arrived within
     one window's width. A sliding log rejects the third.
     """
-    key = rate_limit_key("test", "sliding", "caller-4")
+    key = rate_limit_key(_ns(), "sliding", "caller-4")
     assert (await limiter.hit(key, limit=2, window_seconds=2)).allowed is True
     assert (await limiter.hit(key, limit=2, window_seconds=2)).allowed is True
     # A fixed-window implementation would reset here; a sliding one must not.
@@ -106,7 +117,7 @@ async def test_sliding_window_does_not_double_count_across_boundaries(
 
 async def test_key_lifetime_is_bounded(limiter: SlidingWindowLimiter, redis_client: Any) -> None:
     """Memory safety: the counter key must always expire."""
-    key = rate_limit_key("test", "ttl", "caller-5")
+    key = rate_limit_key(_ns(), "ttl", "caller-5")
     await limiter.hit(key, limit=10, window_seconds=5)
     ttl_ms = await redis_client.pttl(key)
     assert 0 < ttl_ms <= 6_000, f"key TTL {ttl_ms}ms must be bounded by the window"
@@ -125,7 +136,7 @@ async def test_counter_grows_with_each_request(
     ``RateLimiter.check`` hashed the key and scope into the member, and the limit
     silently stopped enforcing while every other test still passed.
     """
-    key = rate_limit_key("test", "growth", "caller-growth")
+    key = rate_limit_key(_ns(), "growth", "caller-growth")
     for expected in range(1, 4):
         decision = await limiter.hit(key, limit=10, window_seconds=60)
         assert decision.allowed is True
@@ -140,7 +151,7 @@ async def test_counter_grows_with_each_request(
 
 async def test_concurrent_requests_admit_exactly_the_limit(limiter: SlidingWindowLimiter) -> None:
     """Atomicity across callers: 50 parallel requests, limit 10 -> exactly 10."""
-    key = rate_limit_key("test", "concurrent", "caller-6")
+    key = rate_limit_key(_ns(), "concurrent", "caller-6")
     decisions = await asyncio.gather(
         *[limiter.hit(key, limit=10, window_seconds=60) for _ in range(50)]
     )
@@ -152,7 +163,7 @@ async def test_multiple_instances_share_one_counter(
 ) -> None:
     """Two "instances" (separate limiter objects, same Redis) share the budget."""
     other = SlidingWindowLimiter(redis_client)
-    key = rate_limit_key("test", "instances", "caller-7")
+    key = rate_limit_key(_ns(), "instances", "caller-7")
     first = await limiter.hit(key, limit=2, window_seconds=60)
     second = await other.hit(key, limit=2, window_seconds=60)
     third = await other.hit(key, limit=2, window_seconds=60)
@@ -160,8 +171,8 @@ async def test_multiple_instances_share_one_counter(
 
 
 async def test_independent_scopes_do_not_share_budget(limiter: SlidingWindowLimiter) -> None:
-    first = rate_limit_key("test", "scopes", "caller-a")
-    second = rate_limit_key("test", "scopes", "caller-b")
+    first = rate_limit_key(_ns(), "scopes", "caller-a")
+    second = rate_limit_key(_ns(), "scopes", "caller-b")
     assert (await limiter.hit(first, limit=1, window_seconds=60)).allowed is True
     assert (await limiter.hit(first, limit=1, window_seconds=60)).allowed is False
     assert (await limiter.hit(second, limit=1, window_seconds=60)).allowed is True
@@ -252,15 +263,18 @@ async def test_enforce_raises_rated_limited_with_headers(rl_settings: Settings) 
     redis_client = create_redis(rl_settings)
     try:
         limiter = RateLimiter(SlidingWindowLimiter(redis_client), rl_settings)
-        policy = RateLimitPolicy(name="tight", limit=1, window_seconds=60)
-        await limiter.enforce(policy, "caller-13")
+        # Unique policy + scope: this test used a fixed name, and without the old
+        # FLUSHDB its counter now survives between runs (60 s window), so a rerun
+        # would see the budget already spent.
+        policy = RateLimitPolicy(name=f"tight-{uuid.uuid4().hex[:8]}", limit=1, window_seconds=60)
+        scope = f"caller-{uuid.uuid4().hex[:8]}"
+        await limiter.enforce(policy, scope)
         with pytest.raises(RateLimited) as excinfo:
-            await limiter.enforce(policy, "caller-13")
+            await limiter.enforce(policy, scope)
         assert excinfo.value.http_status == 429
         assert excinfo.value.headers["Retry-After"].isdigit()
         assert excinfo.value.details["limit"] == 1
     finally:
-        await redis_client.flushdb()
         await redis_client.aclose()
 
 
