@@ -838,19 +838,26 @@ async def test_runtime_database_role_is_real_restricted_and_non_owner(
             """)
                 )
             ).one()
-            assert privileges == (
-                False,
-                False,
-                False,
-                False,
-                False,
-                False,
-                False,
-                False,
-                False,
-                False,
-                False,
-                False,
+            privilege_names = (
+                "superuser",
+                "createdb",
+                "createrole",
+                "inherit",
+                "schema_create",
+                "ledger_update",
+                "ledger_delete",
+                "ledger_truncate",
+                "role_membership",
+                "public_audit_mutation",
+                "public_schema_create",
+                "ledger_owner",
+            )
+            assert privileges == (False,) * len(privilege_names), (
+                "CI_DIAG_SAFE:mokama_app_flags_grants="
+                + ",".join(
+                    f"{name}={value!r}"
+                    for name, value in zip(privilege_names, privileges, strict=True)
+                )
             )
         runtime_url = str(make_url(alembic_target).set(username="mokama_app", password=password))
         runtime_engine = _engine(runtime_url)

@@ -110,28 +110,6 @@ def url_redis_index(url: str) -> int:
     return redis_db_index_from_url(url)
 
 
-def pytest_runtest_logreport(report: pytest.TestReport) -> None:
-    """Publish safe GitHub annotations for failed CI tests.
-
-    GitHub's downloadable job logs are not always available to reviewers. Keep
-    the annotation deliberately non-sensitive: emit only the validated Python
-    test function name and pytest phase, never exception text, locals or URLs.
-    """
-    if os.environ.get("GITHUB_ACTIONS") != "true" or report.outcome != "failed":
-        return
-
-    import re
-
-    function_name = report.location[2].split("[", maxsplit=1)[0]
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", function_name):
-        function_name = "unknown_test"
-    phase = report.when if report.when in {"setup", "call", "teardown"} else "unknown"
-    print(
-        "::error title=Pytest failure::"
-        f"{function_name} failed during {phase}; details withheld for safety."
-    )
-
-
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Apply the ``unit``/``integration`` markers by directory.
 

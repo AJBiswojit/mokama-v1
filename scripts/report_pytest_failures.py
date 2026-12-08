@@ -42,9 +42,14 @@ def emit_failure_annotations(report_path: Path) -> int:
         failure_type = failure.get("type", "")
         if not SAFE_IDENTIFIER.fullmatch(failure_type):
             failure_type = "unknown_exception"
+        diagnostic = re.search(
+            r"CI_DIAG_SAFE:([A-Za-z0-9_=,.-]{1,400})", failure.get("message", "")
+        )
+        detail = (
+            f"; {diagnostic.group(1)}" if diagnostic is not None else "; sensitive details withheld"
+        )
         print(
-            "::error title=Integration test failure::"
-            f"{test_name} failed ({failure_type}); sensitive details withheld."
+            f"::error title=Integration test failure::{test_name} failed ({failure_type}){detail}."
         )
         count += 1
 
