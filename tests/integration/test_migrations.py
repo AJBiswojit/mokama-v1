@@ -26,7 +26,7 @@ import pytest
 from app.core.logging import get_logger
 from app.core.testguards import assert_safe_test_database
 from sqlalchemy import text
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
 pytestmark = pytest.mark.integration
@@ -420,7 +420,7 @@ def test_prompt_02_extends_prompt_01_without_recreating_its_table() -> None:
 
 
 # Prompt 02 real-PostgreSQL acceptance tests; run on the owned migration DB.
-def _engine(database_url: str) -> Any:
+def _engine(database_url: str | URL) -> Any:
     return create_async_engine(database_url, pool_size=2, max_overflow=0)
 
 
@@ -958,8 +958,8 @@ async def test_runtime_database_role_is_real_restricted_and_non_owner(
                     for name, value in zip(privilege_names, privileges, strict=True)
                 )
             )
-        runtime_url = str(make_url(alembic_target).set(username="mokama_app", password=password))
-        runtime_engine = _engine(runtime_url)
+            runtime_url = make_url(alembic_target).set(username="mokama_app", password=password)
+            runtime_engine = _engine(runtime_url)
         try:
             stage = "connect"
             try:
