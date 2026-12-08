@@ -69,12 +69,16 @@ async def test_restricted_runtime_auth_and_refresh_replay_revoke_family(
             )
             await uow.session.flush()
         runtime_url = make_url(test_database_url).set(username="mokama_app", password=password)
-        runtime_engine = create_async_engine(str(runtime_url), pool_size=5, max_overflow=0)
+        # SQLAlchemy URL.__str__ intentionally masks passwords as `***`. Using
+        # that display form as a DSN authenticates with the literal mask. Render
+        # explicitly only for the in-memory test engine/settings; never log it.
+        runtime_database_url = runtime_url.render_as_string(hide_password=False)
+        runtime_engine = create_async_engine(runtime_database_url, pool_size=5, max_overflow=0)
         runtime_sessions = create_sessionmaker(runtime_engine)
         settings = Settings(
             _env_file=None,
             app_env=AppEnv.TEST,
-            database_url=str(runtime_url),
+            database_url=runtime_database_url,
             redis_url=test_redis_url,
             jwt_secrets=["r" * 40],
         )
