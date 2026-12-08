@@ -402,8 +402,16 @@ name deliberately satisfies `app.core.testguards` (`*_test`), which is also proo
 that the guard covers dynamically created databases: the first name chosen
 (`mokama_test_migrations`) was rejected by it.
 
-Verified by running the full suite six times sequentially (6/6 green) and by
-reviewing the failure signature. The remaining cross-process sensitivity is
+Isolation is **best-effort, never a skip**: when the role lacks `CREATEDB` the
+module runs serially against the shared database and logs
+`migration_scratch_database_unavailable`. An earlier attempt to `pytest.skip` in
+that branch made CI fail deterministically - the integration gate requires the
+migration tests to *execute*, and eleven tests silently disappeared. The local
+role was a superuser, so the fallback never triggered here until the suite was
+re-run as `mokama NOSUPERUSER`.
+
+Verified by running the full suite six times sequentially (6/6 green), as a
+superuser and as a non-superuser, and by reviewing the failure signature. The remaining cross-process sensitivity is
 inherent and recorded in the handover: tests in
 `test_idempotency_postgres.py` and `test_ratelimit_redis.py` use fixed keys and
 truncate shared tables, so they assume one pytest process per database - which is

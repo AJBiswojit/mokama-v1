@@ -414,5 +414,33 @@ assumed to be flaky-by-nature.
   is not what the pipeline does — each matrix leg gets its own runner and services —
   and it is recorded as fixture hygiene rather than a product defect.
 
-CI-side counts are only recorded here when the jobs API reports them; the
-per-test counts above are local runs.
+A second red run followed, deterministically, on `0cd59f0`: the integration gate
+failed on both legs because the scratch-database fixture called `pytest.skip` when
+the role could not create a database, and CI's `POSTGRES_USER` role is **not** a
+superuser (my local `mokama` role *was*, which is why the failure was invisible
+locally). Eleven migration tests disappeared from the run and the gate correctly
+refused it. Isolation is now best-effort: create the scratch database when
+allowed, otherwise run serially against the shared database and log
+`migration_scratch_database_unavailable`. Nothing is skipped.
+Verified as both superuser and non-superuser: **418 passed, 2 skipped** each.
+
+### CI result — final SHA `73015ff` — GREEN
+
+```text
+$ gh api repos/AJBiswojit/mokama-v1/actions/runs/48042934299   (pull_request)
+  success  dependency audit
+  success  workflow syntax
+  success  py3.11 / lint+types+tests
+  success  py3.12 / lint+types+tests
+
+$ .../actions/runs/48042923542                                 (push, same SHA)
+  success  workflow syntax
+  success  py3.11 / lint+types+tests
+  success  py3.12 / lint+types+tests
+  success  dependency audit
+```
+
+`CI_VERIFIED` means the gates executed on GitHub for `73015ff`; staging and
+production behaviour were not exercised. CI-side per-test counts are not recorded
+because the log/artifact blobs are unreachable from this sandbox - the counts
+above are local runs, and the CI conclusions come from the jobs API.
