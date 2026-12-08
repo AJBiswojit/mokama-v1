@@ -285,3 +285,27 @@ Totals after the fixes: **116 tests (96 unit, 20 integration)**, coverage
   a skipped integration suite a failing check rather than an assumption.
 * **Docker build / compose up**, MinIO contract, load/chaos/restore drills, and
   any production or staging deployment: no Docker in Arena, external by design.
+
+## Prompt 01 final audit — closing state
+
+Verdict **MERGE RECOMMENDED**, PR #3 left open and unmerged by instruction.
+Full evidence: `docs/AUDIT_REPORT_PROMPT_01.md`.
+
+For the Prompt 02 session:
+
+- Start from `origin/main` **after** PR #3 merges if it has merged; otherwise branch
+  from the PR head. Do not rebuild `idempotency_keys`.
+- Add a revision with `down_revision = "0001_idempotency_keys"`. The migration suite
+  (`tests/integration/test_migrations.py`, 11 tests) asserts that revision's own
+  contents and runs in its own database, so a chained revision does not conflict
+  with it.
+- Reuse `app/core/{uow,idempotency,ratelimit,pagination,i18n}.py` rather than
+  reimplementing. Three behaviours are load-bearing and easy to regress:
+  the UoW commits exactly once (proven with a `commit` event counter), idempotent
+  replay covers only `2xx`/`3xx`, and the rate-limit window is computed from Redis
+  `TIME`, never from the application clock.
+- Test isolation rules learned the hard way here: never `FLUSHDB` the shared Redis
+  database, never `downgrade base` against the shared PostgreSQL database, and never
+  assert a literal against a random uuid (D-01-16 … D-01-18).
+- The provider-call guard is an in-process helper, **not** a network sandbox:
+  adapters must call it at entry.

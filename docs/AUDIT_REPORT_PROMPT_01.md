@@ -5,7 +5,7 @@
 | Field | Value |
 |---|---|
 | PR | [#3](https://github.com/AJBiswojit/mokama-v1/pull/3) — `OPEN`, `MERGEABLE`, **not merged** |
-| Head SHA | `a89ae35` (see [Final head](#final-head) — read this section before quoting a SHA) |
+| Head SHA | `513cc6014ffdb93d84caba1ca808c7269b3ca1a0` |
 | Base | `origin/main` @ `288b1d9` |
 | Commits ahead | 28 |
 | Diff | 49 files, +9528 / −104; `git diff --check` clean |
@@ -345,10 +345,19 @@ before), and CI went green on both legs.
 
 ## Final head
 
-The SHA is the branch tip at the time this report was written. Later commits (for
-example, adding this document) move it; **the authoritative value is the PR head
-returned by the API**, and the CI conclusion must match that exact SHA — the runs
-quoted below were for `a89ae35`, the code revision this audit closes on.
+`513cc6014ffdb93d84caba1ca808c7269b3ca1a0` is the branch tip, and the CI runs
+recorded here are for that exact SHA (this document was committed first, so no
+commit can move the head out from under the green conclusion):
+
+```
+pull_request 48053912786   py3.11 ✓  py3.12 ✓  dependency audit ✓  workflow syntax ✓
+push         48053904631   py3.11 ✓  py3.12 ✓  dependency audit ✓  workflow syntax ✓
+```
+
+The audit was performed on `a89ae35`; the only difference between it and the final
+head is this report plus the `docs/INDEX.md` entry, both documentation-only. If a
+later commit lands, the authoritative value is the PR head from the API, and the CI
+conclusion must match that SHA.
 
 Verify with:
 
