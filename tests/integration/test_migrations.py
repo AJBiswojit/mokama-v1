@@ -20,11 +20,14 @@ import sys
 from typing import Any
 
 import pytest
+from app.core.logging import get_logger
 from app.core.testguards import assert_safe_test_database
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 
 pytestmark = pytest.mark.integration
+
+logger = get_logger(__name__)
 
 #: The revision this prompt owns.
 HEAD_REVISION = "0001_idempotency_keys"
@@ -119,11 +122,27 @@ def alembic_target(test_database_url: str) -> Any:
         finally:
             await engine.dispose()
 
-    asyncio.run(_create_database())
+    isolated = True
     try:
-        yield _url_for(test_database_url, SCRATCH_DB_NAME)
+        asyncio.run(_create_database())
+    except Exception as exc:  # depends on the server's grants, not on our code
+        # The role may lack CREATEDB (a restricted service user, a managed
+        # database). Fall back to the shared test database rather than skipping:
+        # a skip would disable the migration gate entirely, and CI requires the
+        # migration tests to *execute*. Isolation is a safety margin for
+        # concurrent runs; it is not a correctness requirement for one sequential
+        # suite, which is how the pipeline runs.
+        isolated = False
+        logger.warning(
+            "migration_scratch_database_unavailable",
+            error_type=type(exc).__name__,
+            fallback="shared test database (run serially)",
+        )
+    try:
+        yield _url_for(test_database_url, SCRATCH_DB_NAME) if isolated else test_database_url
     finally:
-        asyncio.run(_drop_database())
+        if isolated:
+            asyncio.run(_drop_database())
 
 
 def _scratch_engine(alembic_target: str) -> Any:
