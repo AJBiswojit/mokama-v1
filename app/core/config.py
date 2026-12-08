@@ -239,6 +239,14 @@ class Settings(BaseSettings):
     idempotency_max_response_bytes: int = Field(default=256 * 1024, gt=0)
 
     # --- Rate limiting (Prompt 01 infrastructure) --------------------------
+    #: Number of reverse-proxy hops in front of this process whose
+    #: ``X-Forwarded-For`` entries are trustworthy. ``0`` means "no proxy": the
+    #: header is ignored entirely and the socket peer address is used. This is
+    #: security-critical: with ``0`` (the default, and the only safe value for a
+    #: directly exposed process) a client cannot rotate its own identity by
+    #: sending the header, which previously let one caller bypass OTP and login
+    #: rate limits completely.
+    trusted_proxy_hops: int = Field(default=0, ge=0, le=10)
     rate_limit_enabled: bool = True
     #: Default policy: 60 requests per 60 seconds (owner-approved default).
     rate_limit_default_limit: int = Field(default=60, ge=1)
@@ -445,6 +453,7 @@ class Settings(BaseSettings):
             "app_env": self.app_env.value,
             "app_name": self.app_name,
             "log_level": self.log_level,
+            "trusted_proxy_hops": self.trusted_proxy_hops,
             "payment_mode": self.payment_mode.value,
             "payment_provider": self.payment_provider,
             "storage_backend": self.storage_backend.value,

@@ -201,3 +201,98 @@ def test_policy_from_settings_uses_the_configured_defaults(settings: Settings) -
     assert policy.limit == 2
     assert policy.window_seconds == 60
     assert policy.fail_closed is True
+
+
+# --- proxy trust (audit finding) ------------------------------------------
+# `client_ip` used to trust the left-most `X-Forwarded-For` entry
+# unconditionally. That was a complete bypass of every policy that scopes by
+# client address: rotating the header bought a fresh counter per request. It was
+# reproducible against the fail-closed OTP policy (5 per 300 s): twelve requests,
+# twelve 200s.
+
+
+async def test_forged_forwarded_for_cannot_bypass_the_limit(
+    redis_client: Any, policy_name: str
+) -> None:
+    """With no trusted proxy configured, the header must not change identity."""
+    settings = Settings(
+        _env_file=None,
+        app_env=AppEnv.TEST,
+        redis_url=str(redis_client.connection_pool.connection_kwargs.get("host", "")),
+        rate_limit_default_limit=2,
+        ratelimit_fail_closed=True,
+        trusted_proxy_hops=0,
+    )
+    app = build_app(settings, redis_client, policy_name)
+    codes = []
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        for index in range(6):
+            response = await client.get(
+                "/limited", headers={"X-Forwarded-For": f"203.0.113.{index}"}
+            )
+            codes.append(response.status_code)
+
+    assert codes[:2] == [200, 200], f"the real peer must be counted: {codes}"
+    assert codes[2:] == [429, 429, 429, 429], (
+        "rotating X-Forwarded-For defeated the limiter: " + str(codes)
+    )
+
+
+async def test_trusted_proxy_uses_the_hop_the_deployment_promised(
+    redis_client: Any, policy_name: str
+) -> None:
+    """With one trusted hop, the client address is the last entry, not the first.
+
+    The left-most value is whatever the client chose to send; the proxy appends
+    the address it actually saw. Taking the left-most entry is the bug.
+    """
+    settings = Settings(
+        _env_file=None,
+        app_env=AppEnv.TEST,
+        redis_url="redis://127.0.0.1:6379/1",
+        rate_limit_default_limit=2,
+        ratelimit_fail_closed=True,
+        trusted_proxy_hops=1,
+    )
+    app = build_app(settings, redis_client, policy_name)
+
+    # Same real client behind the proxy, but the client prepends a rotating lie.
+    codes = []
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        for index in range(4):
+            response = await client.get(
+                "/limited",
+                headers={"X-Forwarded-For": f"198.51.100.{index}, 203.0.113.7"},
+            )
+            codes.append(response.status_code)
+        # A genuinely different client (different last hop) gets its own budget.
+        other = await client.get("/limited", headers={"X-Forwarded-For": "203.0.113.8"})
+
+    assert codes[:2] == [200, 200]
+    assert codes[2:] == [429, 429], f"spoofed left-most hop was trusted: {codes}"
+    assert other.status_code == 200, "an independent caller must have its own counter"
+
+
+async def test_forwarded_for_shorter_than_the_trusted_hops_falls_back_to_peer(
+    redis_client: Any, policy_name: str
+) -> None:
+    """An under-length chain is not what the deployment promised: ignore it."""
+    settings = Settings(
+        _env_file=None,
+        app_env=AppEnv.TEST,
+        redis_url="redis://127.0.0.1:6379/1",
+        rate_limit_default_limit=2,
+        ratelimit_fail_closed=True,
+        trusted_proxy_hops=3,
+    )
+    # ``build_app`` declares limit=2 for its probe policy; the point here is that
+    # all three requests share one counter despite three different header values.
+    app = build_app(settings, redis_client, policy_name)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        codes = []
+        for index in range(3):
+            response = await client.get(
+                "/limited", headers={"X-Forwarded-For": f"203.0.113.{20 + index}"}
+            )
+            codes.append(response.status_code)
+    assert codes == [200, 200, 429], f"a short chain minted a new identity: {codes}"

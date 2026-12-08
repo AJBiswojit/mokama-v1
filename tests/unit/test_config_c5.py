@@ -23,6 +23,7 @@ from app.core.config import (
     Settings,
     StorageBackend,
 )
+from pydantic import ValidationError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PART_C = REPO_ROOT / "docs" / "guide" / "PART_C_architecture.md"
@@ -267,3 +268,33 @@ def test_dev_environment_is_unconstrained() -> None:
     settings = make_settings(app_env=AppEnv.DEV)
     assert settings.is_production is False
     assert settings.sms_provider == "console"
+
+
+def test_trusted_proxy_hops_defaults_to_no_proxy() -> None:
+    """The safe default is "trust nothing": the header is then ignored entirely.
+
+    Audit finding: the limiter read the left-most `X-Forwarded-For` entry with no
+    configuration at all, so any client could mint a fresh rate-limit identity per
+    request. The default must stay 0 (no proxy) so a directly exposed process is
+    safe out of the box.
+    """
+    settings = make_settings()
+    assert settings.trusted_proxy_hops == 0
+
+
+@pytest.mark.parametrize("hops", [1, 2, 5])
+def test_trusted_proxy_hops_accepts_realistic_chains(hops: int) -> None:
+    assert make_settings(trusted_proxy_hops=hops).trusted_proxy_hops == hops
+
+
+@pytest.mark.parametrize("bad", [-1, 11, "many"])
+def test_trusted_proxy_hops_rejects_impossible_values(bad: object) -> None:
+    """A negative or absurd hop count must fail at start-up, not at 3 a.m."""
+    with pytest.raises(ValidationError):
+        make_settings(trusted_proxy_hops=bad)
+
+
+def test_trusted_proxy_hops_is_visible_in_the_safe_summary() -> None:
+    """An operator must be able to see the effective trust model."""
+    summary = make_settings(trusted_proxy_hops=2).safe_summary()
+    assert summary["trusted_proxy_hops"] == 2

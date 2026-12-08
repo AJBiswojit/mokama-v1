@@ -51,20 +51,52 @@ KEY_NAMESPACE = "mokama"
 ScopeFn = Callable[[Request], str]
 
 
-def client_ip(request: Request) -> str:
-    """Best-effort client identity for anonymous limiters.
+def _trusted_hop_count(request: Request) -> int:
+    """How many proxy hops may be trusted, from the app's own settings.
 
-    ``X-Forwarded-For`` is trusted **only** for the left-most hop because the
-    deployment places a proxy in front; a cookie or header the client controls
-    would let an attacker rotate identity and defeat the limit. Once auth exists
-    (Prompt 04) authenticated limiters use the user id instead, and this is only
-    reached by pre-auth endpoints.
+    Read from ``app.state.settings`` so the value cannot be influenced by the
+    request itself. A missing app or setting means *zero* trusted hops: failing
+    towards "ignore the header" is the safe direction, because trusting it when
+    the deployment has no proxy lets any client forge its own identity.
     """
+    settings = getattr(request.app.state, "settings", None)
+    hops = getattr(settings, "trusted_proxy_hops", 0)
+    return hops if isinstance(hops, int) and hops > 0 else 0
+
+
+def client_ip(request: Request) -> str:
+    """Client identity for anonymous limiters.
+
+    ``X-Forwarded-For`` is honoured **only** when ``TRUSTED_PROXY_HOPS`` says a
+    proxy we control is in front of the process. The old implementation read the
+    left-most entry unconditionally, which was a complete bypass: a client that
+    rotated that header got a fresh counter every request (verified - 12 of 12
+    requests admitted against a limit of 5 on the fail-closed OTP policy).
+
+    With N trusted hops the client address is the Nth entry counted from the
+    **right** of the header. Everything to the left of it was supplied by the
+    client and is therefore attacker-controlled. ``X-Real-IP`` is never
+    consulted: it is client-settable and has no defined semantics here.
+
+    Once auth exists (Prompt 04) authenticated limiters use the user id through
+    :func:`user_scope`; this function is only reached by pre-auth endpoints.
+    """
+    peer = getattr(getattr(request, "client", None), "host", None) or "unknown"
+    hops = _trusted_hop_count(request)
+    if hops == 0:
+        return peer
+
     forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip() or "unknown"
-    client = request.client
-    return getattr(client, "host", None) or "unknown"
+    if not forwarded:
+        return peer
+    parts = [part.strip() for part in forwarded.split(",") if part.strip()]
+    # A proxy appends the address it saw; with N trusted hops the client address
+    # is position -N from the end. If the header is shorter than the configured
+    # hop count the chain is not what the deployment promised, so fall back to
+    # the socket peer rather than trusting an attacker-chosen value.
+    if len(parts) < hops:
+        return peer
+    return parts[-hops]
 
 
 def user_scope(request: Request) -> str:

@@ -275,20 +275,25 @@ def test_default_policies_are_security_sensible() -> None:
 
 
 def test_user_scope_prefers_the_principal() -> None:
+    from starlette.applications import Starlette
     from starlette.requests import Request
 
-    request = Request(
-        {
-            "type": "http",
-            "method": "GET",
-            "path": "/x",
-            "headers": [],
-            "query_string": b"",
-            "client": ("203.0.113.5", 1234),
-            "server": ("testserver", 80),
-            "scheme": "http",
-        }
-    )
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/x",
+        "headers": [],
+        "query_string": b"",
+        "client": ("203.0.113.5", 1234),
+        "server": ("testserver", 80),
+        "scheme": "http",
+        # `client_ip` reads TRUSTED_PROXY_HOPS from app.state.settings. A request
+        # is always built by an app in production; a bare scope is only a test
+        # artefact, and its default (no app => zero trusted hops) must stay the
+        # safe one rather than raising.
+        "app": Starlette(),
+    }
+    request = Request(scope)
     assert user_scope(request) == "anon:203.0.113.5"
     request.state.user_id = "550e8400-e29b-41d4-a716-446655440000"
     assert user_scope(request).startswith("user:")
