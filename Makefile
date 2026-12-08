@@ -151,8 +151,12 @@ downgrade: ## Roll back one migration (usage: make downgrade [STEPS=-1])
 	$(RUN) -m alembic downgrade $(or $(STEPS),-1)
 
 .PHONY: seed
-seed: ## Seed reference data (no-op until Prompt 03 ships seeds)
-	@echo "seed: no seed scripts exist yet (Prompt 03). Nothing was changed."
+seed: ## Seed trades, employer categories and default settings (idempotent; operator values kept)
+	$(RUN) scripts/seed_reference.py
+
+.PHONY: import-locations
+import-locations: ## Import LGD states/districts/blocks from DATASET_DIR (default data/locations; DRY_RUN=1 to plan only)
+	$(RUN) scripts/import_locations.py --dataset-dir $(or $(DATASET_DIR),data/locations) $(if $(filter 1 true yes,$(DRY_RUN)),--dry-run,)
 
 # ----------------------------------------------------------------- test ------
 .PHONY: test

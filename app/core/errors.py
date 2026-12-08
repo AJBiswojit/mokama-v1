@@ -222,6 +222,18 @@ class RateLimitUnavailable(AppError):
         )
 
 
+class ServiceUnavailable(AppError):
+    """A required dependency (for example the database) cannot serve fresh data (503).
+
+    Used where a stale answer would be unsafe or wrong and the caller must retry.
+    """
+
+    code = "SERVICE_UNAVAILABLE"
+    http_status = 503
+    message_code = "error.service_unavailable"
+    default_message = "The service is temporarily unavailable."
+
+
 class ProviderError(AppError):
     """An external provider failed or returned an unusable answer (502).
 

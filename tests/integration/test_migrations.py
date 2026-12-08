@@ -20,6 +20,7 @@ import secrets
 import subprocess
 import sys
 import uuid
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -35,7 +36,7 @@ logger = get_logger(__name__)
 
 #: Prompt 01 remains the ancestor; Prompt 02 owns the current linear head.
 PROMPT_01_REVISION = "0001_idempotency_keys"
-HEAD_REVISION = "0004_schema_integrity"
+HEAD_REVISION = "0005_reference_data_contract"
 #: Prompt 01 alone owns this infrastructure table. Prompt 02 extends, never recreates it.
 PROMPT_01_TABLES = {"idempotency_keys", "alembic_version"}
 
@@ -206,8 +207,14 @@ def test_history_is_linear_from_prompt_01_to_prompt_02_head(alembic_target: str)
     result = _alembic("history", database_url=alembic_target)
     assert result.returncode == 0, result.stderr
     history = _output(result)
+    # One "-> <revision>" edge per migration file (the base edge is the first file's
+    # edge). Counted from the files on disk so a new revision never needs a literal.
     revisions = [line for line in history.splitlines() if "->" in line]
-    assert len(revisions) == 5, f"expected five linear revisions, saw:\n{history}"
+    versions_dir = Path(__file__).resolve().parents[2] / "app/db/migrations/versions"
+    migration_files = [p for p in versions_dir.glob("*.py") if not p.name.startswith("__")]
+    assert len(revisions) == len(migration_files), (
+        f"expected one edge per migration file ({len(migration_files)}), saw:\n{history}"
+    )
     assert PROMPT_01_REVISION in history
     assert HEAD_REVISION in history
     heads = _alembic("heads", database_url=alembic_target)
@@ -215,12 +222,12 @@ def test_history_is_linear_from_prompt_01_to_prompt_02_head(alembic_target: str)
     assert _output(heads).count("(head)") == 1
 
 
-def test_upgrade_head_on_an_empty_database(alembic_target: str) -> None:
+def test_upgrade_head_on_an_empty_database(fresh_alembic_target: str) -> None:
     """Applying to an empty database must succeed from scratch."""
-    downgrade = _alembic("downgrade", "base", database_url=alembic_target)
+    downgrade = _alembic("downgrade", "base", database_url=fresh_alembic_target)
     assert downgrade.returncode == 0, downgrade.stderr
 
-    upgrade = _alembic("upgrade", "head", database_url=alembic_target)
+    upgrade = _alembic("upgrade", "head", database_url=fresh_alembic_target)
     assert upgrade.returncode == 0, _output(upgrade)
     assert HEAD_REVISION in _output(upgrade)
 
@@ -250,13 +257,13 @@ async def test_upgrade_creates_prompt01_and_prompt02_inventory(alembic_target: s
     )
 
 
-async def test_downgrade_to_base_removes_everything(alembic_target: str) -> None:
+async def test_downgrade_to_base_removes_everything(fresh_alembic_target: str) -> None:
     """Schema downgrade is complete but preserves the cluster-wide runtime role."""
-    upgrade = _alembic("upgrade", "head", database_url=alembic_target)
+    upgrade = _alembic("upgrade", "head", database_url=fresh_alembic_target)
     assert upgrade.returncode == 0, upgrade.stderr
-    result = _alembic("downgrade", "base", database_url=alembic_target)
+    result = _alembic("downgrade", "base", database_url=fresh_alembic_target)
     assert result.returncode == 0, result.stderr
-    engine = _scratch_engine(alembic_target)
+    engine = _scratch_engine(fresh_alembic_target)
     try:
         found = await _tables(engine)
     finally:
@@ -264,7 +271,7 @@ async def test_downgrade_to_base_removes_everything(alembic_target: str) -> None
     tables, scratch = _split_scratch(found)
     assert tables == set(), f"downgrade left tables behind: {sorted(tables)}"
     assert not scratch, f"a test leaked scratch table(s): {sorted(scratch)}"
-    role_engine = _scratch_engine(alembic_target)
+    role_engine = _scratch_engine(fresh_alembic_target)
     try:
         async with role_engine.connect() as connection:
             assert await connection.scalar(
@@ -274,17 +281,17 @@ async def test_downgrade_to_base_removes_everything(alembic_target: str) -> None
         await role_engine.dispose()
 
     # Restore for the rest of the suite.
-    restore = _alembic("upgrade", "head", database_url=alembic_target)
+    restore = _alembic("upgrade", "head", database_url=fresh_alembic_target)
     assert restore.returncode == 0, restore.stderr
 
 
-def test_round_trip_is_idempotent(alembic_target: str) -> None:
+def test_round_trip_is_idempotent(fresh_alembic_target: str) -> None:
     """up -> down -> up must leave the same head (no data-dependent drift)."""
     for _ in range(2):
-        assert _alembic("upgrade", "head", database_url=alembic_target).returncode == 0
-        assert _alembic("downgrade", "base", database_url=alembic_target).returncode == 0
-    assert _alembic("upgrade", "head", database_url=alembic_target).returncode == 0
-    current = _alembic("current", database_url=alembic_target)
+        assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+        assert _alembic("downgrade", "base", database_url=fresh_alembic_target).returncode == 0
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    current = _alembic("current", database_url=fresh_alembic_target)
     assert HEAD_REVISION in _output(current)
 
 
@@ -415,11 +422,12 @@ def test_scratch_table_detection_separates_leaks_from_schema() -> None:
 def test_prompt_02_extends_prompt_01_without_recreating_its_table() -> None:
     """Prompt 01's revision/table ownership stays stable as Prompt 02 advances."""
     assert PROMPT_01_REVISION == "0001_idempotency_keys"
-    assert HEAD_REVISION == "0004_schema_integrity"
+    assert HEAD_REVISION == "0005_reference_data_contract"
     assert {"idempotency_keys", "alembic_version"} == PROMPT_01_TABLES
 
 
 # Prompt 02 real-PostgreSQL acceptance tests; run on the owned migration DB.
+# (Prompt 03 0005 structure, grants and downgrade safety are at the end of this file.)
 def _engine(database_url: str | URL) -> Any:
     return create_async_engine(database_url, pool_size=2, max_overflow=0)
 
@@ -443,37 +451,27 @@ async def _seed_ledger_prerequisites(connection: Any) -> dict[str, uuid.UUID]:
     suffix = uuid.uuid4().hex[:10]
     state_id = (
         await connection.execute(
-            text(
-                "INSERT INTO states (code, name_en, name_hi, name_or) "
-                "VALUES (:code, 'Test State', 'Test State', 'Test State') RETURNING id"
-            ),
+            text("INSERT INTO states (code, name_en) VALUES (:code, 'Test State') RETURNING id"),
             {"code": f"T{suffix[:3]}"},
         )
     ).scalar_one()
     district_id = (
         await connection.execute(
-            text(
-                "INSERT INTO districts (state_id, name_en, name_hi, name_or) "
-                "VALUES (:state, :name, :name, :name) RETURNING id"
-            ),
+            text("INSERT INTO districts (state_id, name_en) VALUES (:state, :name) RETURNING id"),
             {"state": state_id, "name": f"Test District {suffix}"},
         )
     ).scalar_one()
     block_id = (
         await connection.execute(
             text(
-                "INSERT INTO blocks (district_id, name_en, name_hi, name_or) "
-                "VALUES (:district, :name, :name, :name) RETURNING id"
+                "INSERT INTO blocks (district_id, name_en) VALUES (:district, :name) RETURNING id"
             ),
             {"district": district_id, "name": f"Test Block {suffix}"},
         )
     ).scalar_one()
     trade_id = (
         await connection.execute(
-            text(
-                "INSERT INTO trades (slug, name_en, name_hi, name_or) "
-                "VALUES (:slug, 'Test Trade', 'Test Trade', 'Test Trade') RETURNING id"
-            ),
+            text("INSERT INTO trades (slug, name_en) VALUES (:slug, 'Test Trade') RETURNING id"),
             {"slug": f"test-{uuid.uuid4().hex}"},
         )
     ).scalar_one()
@@ -1010,13 +1008,13 @@ async def test_runtime_database_role_is_real_restricted_and_non_owner(
 
 
 async def test_existing_prompt01_records_survive_prompt02_upgrade(
-    alembic_target: str,
+    fresh_alembic_target: str,
 ) -> None:
-    down = _alembic("downgrade", "base", database_url=alembic_target)
+    down = _alembic("downgrade", "base", database_url=fresh_alembic_target)
     assert down.returncode == 0, down.stdout + down.stderr
-    base = _alembic("upgrade", "0001_idempotency_keys", database_url=alembic_target)
+    base = _alembic("upgrade", "0001_idempotency_keys", database_url=fresh_alembic_target)
     assert base.returncode == 0, base.stdout + base.stderr
-    engine = _engine(alembic_target)
+    engine = _engine(fresh_alembic_target)
     row_key = f"preserved-{uuid.uuid4().hex}"
     try:
         async with engine.begin() as connection:
@@ -1031,9 +1029,9 @@ async def test_existing_prompt01_records_survive_prompt02_upgrade(
             )
     finally:
         await engine.dispose()
-    up = _alembic("upgrade", "head", database_url=alembic_target)
+    up = _alembic("upgrade", "head", database_url=fresh_alembic_target)
     assert up.returncode == 0, up.stdout + up.stderr
-    engine = _engine(alembic_target)
+    engine = _engine(fresh_alembic_target)
     try:
         async with engine.connect() as connection:
             assert (
@@ -1465,5 +1463,451 @@ async def test_composite_foreign_keys_reject_cross_entity_links(alembic_target: 
             with pytest.raises(Exception, match="uq_disputes_open_job_kind"):
                 async with connection.begin_nested():
                     await connection.execute(job_dispute_sql, dispute_values)
+    finally:
+        await engine.dispose()
+
+
+# ===========================================================================
+# Prompt 03 (migration 0005): reference data contract. Uses the same owned
+# ``alembic_target`` database as the suite above, so the downgrade tests stay on
+# ``mokama_migrations_test`` only (D1).
+# ===========================================================================
+
+REF_TABLES = ("states", "districts", "blocks", "trades", "employer_categories")
+REF_LOCALISED = REF_TABLES
+
+
+@pytest.fixture
+def fresh_alembic_target(alembic_target: str) -> Any:
+    """The owned migration database, reset to an empty schema for one test.
+
+    CI pre-creates ``mokama_migrations_test`` and gives the test role ownership
+    *without* CREATEDB (ci.yml: the pipeline must not depend on CREATEDB). So this
+    fixture never creates a database. It resets the schema of the one database the
+    suite owns, then reinstalls the extensions the way CI does. The target is
+    checked by the same guard first.
+    """
+    assert_safe_test_database(alembic_target)
+    reset_owned_database(alembic_target)
+    return alembic_target
+
+
+def reset_owned_database(alembic_target: str) -> None:
+    """Empty the owned migration database and restore its extensions (owner-only DDL)."""
+    import asyncio
+
+    assert_safe_test_database(alembic_target)
+
+    async def _reset() -> None:
+        engine = create_async_engine(alembic_target, isolation_level="AUTOCOMMIT")
+        try:
+            async with engine.connect() as connection:
+                await connection.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
+                await connection.execute(text("CREATE SCHEMA public"))
+                for extension in ("pgcrypto", "btree_gist", "pg_trgm", "citext"):
+                    await connection.execute(text(f"CREATE EXTENSION IF NOT EXISTS {extension}"))
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_reset())
+
+
+def _run_alembic_downgrade(database_url: str, revision: str) -> subprocess.CompletedProcess[str]:
+    return _alembic("downgrade", revision, database_url=database_url)
+
+
+async def _scalar(engine: Any, sql: str, params: dict[str, Any] | None = None) -> Any:
+    async with engine.connect() as connection:
+        return await connection.scalar(text(sql), params or {})
+
+
+async def test_0005_adds_nullable_translations_with_review_status(
+    fresh_alembic_target: str,
+) -> None:
+    upgraded = _alembic("upgrade", "head", database_url=fresh_alembic_target)
+    assert upgraded.returncode == 0, _output(upgraded)
+    engine = _engine(fresh_alembic_target)
+    try:
+        for table in REF_LOCALISED:
+            for lang in ("hi", "or"):
+                nullable = await _scalar(
+                    engine,
+                    "SELECT is_nullable FROM information_schema.columns "
+                    "WHERE table_schema='public' AND table_name=:t AND column_name=:c",
+                    {"t": table, "c": f"name_{lang}"},
+                )
+                assert nullable == "YES", f"{table}.name_{lang} must be nullable (D1)"
+                review = await _scalar(
+                    engine,
+                    "SELECT column_default FROM information_schema.columns "
+                    "WHERE table_schema='public' AND table_name=:t AND column_name=:c",
+                    {"t": table, "c": f"name_{lang}_review"},
+                )
+                assert review is not None and "missing" in review, table
+            en_nullable = await _scalar(
+                engine,
+                "SELECT is_nullable FROM information_schema.columns "
+                "WHERE table_schema='public' AND table_name=:t AND column_name='name_en'",
+                {"t": table},
+            )
+            assert en_nullable == "NO", f"{table}.name_en stays required (D1)"
+    finally:
+        await engine.dispose()
+
+
+async def test_review_status_check_rejects_a_reviewed_missing_translation(
+    fresh_alembic_target: str,
+) -> None:
+    """A missing translation cannot be marked reviewed (D1)."""
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    engine = _engine(fresh_alembic_target)
+    try:
+        async with engine.begin() as connection:
+            with pytest.raises(Exception, match="ck_trades_name_hi"):
+                await connection.execute(
+                    text(
+                        "INSERT INTO trades (id, slug, name_en, name_hi, name_hi_review, "
+                        "name_or, name_or_review, created_at, updated_at) "
+                        "VALUES (:id, 'probe_missing_reviewed', 'Probe', NULL, 'reviewed', "
+                        "NULL, 'missing', now(), now())"
+                    ),
+                    {"id": uuid.uuid4()},
+                )
+    finally:
+        await engine.dispose()
+
+
+async def test_external_codes_are_namespaced_and_digits_only(
+    fresh_alembic_target: str,
+) -> None:
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    engine = _engine(fresh_alembic_target)
+    try:
+        async with engine.connect() as connection:
+            rows = (
+                await connection.execute(
+                    text(
+                        "SELECT table_name, column_name FROM information_schema.columns "
+                        "WHERE table_schema='public' AND column_name IN "
+                        "('lgd_code','census_2011_code') ORDER BY table_name, column_name"
+                    )
+                )
+            ).all()
+        assert {(r.table_name, r.column_name) for r in rows} == {
+            ("blocks", "lgd_code"),
+            ("districts", "census_2011_code"),
+            ("districts", "lgd_code"),
+            ("states", "census_2011_code"),
+            ("states", "lgd_code"),
+        }
+    finally:
+        await engine.dispose()
+
+
+async def test_settings_key_format_is_enforced(fresh_alembic_target: str) -> None:
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    engine = _engine(fresh_alembic_target)
+    try:
+        async with engine.begin() as connection:
+            with pytest.raises(Exception, match="ck_settings_key_format"):
+                await connection.execute(
+                    text(
+                        "INSERT INTO settings (key, value, description, created_at, updated_at) "
+                        "VALUES ('lower_case', '1', 'x', now(), now())"
+                    )
+                )
+    finally:
+        await engine.dispose()
+
+
+async def test_runtime_role_is_read_only_for_reference_and_settings(
+    fresh_alembic_target: str,
+) -> None:
+    """D1/D4: mokama_app may read reference data and settings but never write them."""
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    engine = _engine(fresh_alembic_target)
+    try:
+        for table in (*REF_TABLES, "settings"):
+            for privilege in ("SELECT",):
+                assert await _scalar(
+                    engine,
+                    "SELECT has_table_privilege('mokama_app', :t, :p)",
+                    {"t": f"public.{table}", "p": privilege},
+                ), f"mokama_app must keep {privilege} on {table}"
+            for privilege in ("INSERT", "UPDATE", "DELETE", "TRUNCATE"):
+                assert not await _scalar(
+                    engine,
+                    "SELECT has_table_privilege('mokama_app', :t, :p)",
+                    {"t": f"public.{table}", "p": privilege},
+                ), f"mokama_app must not hold {privilege} on {table}"
+    finally:
+        await engine.dispose()
+
+
+async def test_downgrade_refuses_when_translations_would_be_lost(fresh_alembic_target: str) -> None:
+    """Downgrade must not discard a reviewed translation or invent a missing one (D1)."""
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    engine = _engine(fresh_alembic_target)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text(
+                    "INSERT INTO trades (id, slug, name_en, name_hi, name_hi_review, "
+                    "name_or, name_or_review, is_active, sort_order, created_at, updated_at) "
+                    "VALUES (:id, 'probe_downgrade', 'Probe', 'परीक्षण', 'reviewed', "
+                    "NULL, 'missing', true, 0, now(), now())"
+                ),
+                {"id": uuid.uuid4()},
+            )
+    finally:
+        await engine.dispose()
+    result = _run_alembic_downgrade(fresh_alembic_target, "0004_schema_integrity")
+    assert result.returncode != 0, _output(result)
+    assert "downgrade 0005 refused" in _output(result)
+    # The refused downgrade is transactional: the schema is still at 0005.
+    current = _alembic("current", database_url=fresh_alembic_target)
+    assert "0005_reference_data_contract" in _output(current)
+    engine = _engine(fresh_alembic_target)
+    try:
+        assert (
+            await _scalar(engine, "SELECT count(*) FROM trades WHERE slug = 'probe_downgrade'") == 1
+        ), "the refused downgrade must not destroy the row"
+        async with engine.begin() as connection:
+            await connection.execute(text("DELETE FROM trades WHERE slug = 'probe_downgrade'"))
+    finally:
+        await engine.dispose()
+
+
+async def test_downgrade_succeeds_on_an_empty_reference_schema(fresh_alembic_target: str) -> None:
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    result = _run_alembic_downgrade(fresh_alembic_target, "0004_schema_integrity")
+    assert result.returncode == 0, _output(result)
+    engine = _engine(fresh_alembic_target)
+    try:
+        assert (
+            await _scalar(
+                engine,
+                "SELECT count(*) FROM information_schema.columns "
+                "WHERE table_schema='public' AND table_name='states' AND column_name='lgd_code'",
+            )
+            == 0
+        ), "0004 shape must not contain lgd_code"
+    finally:
+        await engine.dispose()
+    reupgrade = _alembic("upgrade", "head", database_url=fresh_alembic_target)
+    assert reupgrade.returncode == 0, _output(reupgrade)
+
+
+async def test_downgrade_restores_the_prompt_02_grants(fresh_alembic_target: str) -> None:
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    assert _run_alembic_downgrade(fresh_alembic_target, "0004_schema_integrity").returncode == 0
+    engine = _engine(fresh_alembic_target)
+    try:
+        for table in ("trades", "settings"):
+            assert await _scalar(
+                engine,
+                "SELECT has_table_privilege('mokama_app', :t, 'INSERT')",
+                {"t": f"public.{table}"},
+            ), f"0004 grants must be restored on {table}"
+    finally:
+        await engine.dispose()
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+
+
+# --------------------------------------------------------- Prompt 03 migration evidence
+_GRANT_PRIVILEGES: tuple[str, ...] = (
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "TRUNCATE",
+    "REFERENCES",
+    "TRIGGER",
+)
+_RUNTIME_READ_ONLY: tuple[str, ...] = (*REF_TABLES, "settings")
+
+
+async def _grant_matrix(database_url: str) -> set[tuple[str, str]]:
+    """Every (table, privilege) the restricted runtime role effectively holds in ``public``."""
+    engine = _engine(database_url)
+    try:
+        async with engine.connect() as connection:
+            rows = (
+                await connection.execute(
+                    text(
+                        "SELECT c.relname, p.priv FROM pg_catalog.pg_class AS c "
+                        "JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace, "
+                        "unnest(CAST(:privs AS text[])) AS p(priv) "
+                        "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') "
+                        "AND has_table_privilege('mokama_app', c.oid, p.priv)"
+                    ),
+                    {"privs": list(_GRANT_PRIVILEGES)},
+                )
+            ).all()
+    finally:
+        await engine.dispose()
+    return {(str(row[0]), str(row[1])) for row in rows}
+
+
+async def test_grants_change_only_on_reference_and_settings_and_downgrade_restores_them(
+    fresh_alembic_target: str,
+) -> None:
+    """Measured, not read: the runtime grant matrix before 0005, at head, and after downgrade.
+
+    Only the six read-only tables may change. Reads must not change. TRUNCATE is absent
+    at 0004 too (0003 grants none), so 0005 denies it as defence in depth.
+    """
+    assert (
+        _alembic("upgrade", "0004_schema_integrity", database_url=fresh_alembic_target).returncode
+        == 0
+    )
+    before = await _grant_matrix(fresh_alembic_target)
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    at_head = await _grant_matrix(fresh_alembic_target)
+    assert _run_alembic_downgrade(fresh_alembic_target, "0004_schema_integrity").returncode == 0
+    after_downgrade = await _grant_matrix(fresh_alembic_target)
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+
+    removed = before - at_head
+    added = at_head - before
+    expected_removed = {
+        (table, privilege)
+        for table in _RUNTIME_READ_ONLY
+        for privilege in ("INSERT", "UPDATE", "DELETE")
+    }
+    assert removed == expected_removed, sorted(removed ^ expected_removed)
+    assert added == set(), "head must not grant anything the 0004 schema did not"
+    assert after_downgrade == before, "downgrade must restore the 0004 grants exactly"
+    assert not {priv for _, priv in at_head if priv == "TRUNCATE"}
+    assert {t for t, p in before if p == "SELECT"} == {t for t, p in at_head if p == "SELECT"}, (
+        "reads must be unchanged by 0005"
+    )
+
+
+_REPRESENTABLE_ROWS: tuple[str, ...] = (
+    "INSERT INTO states (id, code, name_en, name_hi, name_hi_review, name_or, name_or_review, "
+    "is_active, sort_order, created_at, updated_at) VALUES (:id, 'DS', 'Downgrade State', "
+    "'डाउनग्रेड', 'unreviewed', 'ଡାଉନଗ୍ରେଡ', 'unreviewed', true, 0, now(), now())",
+    "INSERT INTO districts (id, state_id, name_en, name_hi, name_hi_review, name_or, "
+    "name_or_review, is_active, sort_order, created_at, updated_at) VALUES (:id, :state, "
+    "'Downgrade District', 'जिला', 'unreviewed', 'ଜିଲ୍ଲା', 'unreviewed', true, 0, now(), now())",
+    "INSERT INTO trades (id, slug, name_en, name_hi, name_hi_review, name_or, name_or_review, "
+    "is_active, sort_order, created_at, updated_at) VALUES (:id, 'downgrade_trade', 'Trade', "
+    "'व्यापार', 'unreviewed', 'ବାଣିଜ୍ୟ', 'unreviewed', true, 0, now(), now())",
+)
+
+
+async def test_data_bearing_downgrade_keeps_every_representable_record(
+    fresh_alembic_target: str,
+) -> None:
+    """Records the 0004 schema can hold survive a downgrade and an upgrade, unchanged."""
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    state_id, district_id = uuid.uuid4(), uuid.uuid4()
+    engine = _engine(fresh_alembic_target)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(text(_REPRESENTABLE_ROWS[0]), {"id": state_id})
+            await connection.execute(
+                text(_REPRESENTABLE_ROWS[1]), {"id": district_id, "state": state_id}
+            )
+            await connection.execute(text(_REPRESENTABLE_ROWS[2]), {"id": uuid.uuid4()})
+    finally:
+        await engine.dispose()
+
+    result = _run_alembic_downgrade(fresh_alembic_target, "0004_schema_integrity")
+    assert result.returncode == 0, _output(result)
+
+    engine = _engine(fresh_alembic_target)
+    try:
+        names = await _names_of(engine, state_id, district_id)
+    finally:
+        await engine.dispose()
+    assert names == {
+        "state": ("Downgrade State", "डाउनग्रेड", "ଡାଉନଗ୍ରେଡ"),
+        "district": ("Downgrade District", "जिला", "ଜିଲ୍ଲା"),
+    }
+
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    engine = _engine(fresh_alembic_target)
+    try:
+        reviews = await _scalar(
+            engine, "SELECT name_hi_review FROM states WHERE id = :id", {"id": state_id}
+        )
+    finally:
+        await engine.dispose()
+    assert reviews == "unreviewed", "the round trip must not invent a 'reviewed' status"
+
+
+async def _names_of(engine: Any, state_id: uuid.UUID, district_id: uuid.UUID) -> dict[str, Any]:
+    async with engine.connect() as connection:
+        state = (
+            await connection.execute(
+                text("SELECT name_en, name_hi, name_or FROM states WHERE id = :id"),
+                {"id": state_id},
+            )
+        ).one()
+        district = (
+            await connection.execute(
+                text("SELECT name_en, name_hi, name_or FROM districts WHERE id = :id"),
+                {"id": district_id},
+            )
+        ).one()
+    return {
+        "state": (state[0], state[1], state[2]),
+        "district": (district[0], district[1], district[2]),
+    }
+
+
+async def test_downgrade_refuses_incompatible_records_and_loses_nothing(
+    fresh_alembic_target: str,
+) -> None:
+    """A row the 0004 schema cannot hold refuses the whole downgrade. No row is lost."""
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    state_id, district_id = uuid.uuid4(), uuid.uuid4()
+    engine = _engine(fresh_alembic_target)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(text(_REPRESENTABLE_ROWS[0]), {"id": state_id})
+            await connection.execute(
+                text(_REPRESENTABLE_ROWS[1]), {"id": district_id, "state": state_id}
+            )
+            # A block with a missing Odia name: 0004 requires text, so it is not representable.
+            await connection.execute(
+                text(
+                    "INSERT INTO blocks (id, district_id, name_en, name_hi, name_hi_review, "
+                    "name_or, name_or_review, is_active, sort_order, created_at, updated_at) "
+                    "VALUES (:id, :district, 'Gap Block', NULL, 'missing', NULL, 'missing', "
+                    "true, 0, now(), now())"
+                ),
+                {"id": uuid.uuid4(), "district": district_id},
+            )
+    finally:
+        await engine.dispose()
+
+    result = _run_alembic_downgrade(fresh_alembic_target, "0004_schema_integrity")
+    assert result.returncode != 0, _output(result)
+    assert "downgrade 0005 refused" in _output(result)
+    assert HEAD_REVISION in _output(_alembic("current", database_url=fresh_alembic_target))
+
+    engine = _engine(fresh_alembic_target)
+    try:
+        assert await _scalar(engine, "SELECT count(*) FROM states") == 1
+        assert await _scalar(engine, "SELECT count(*) FROM districts") == 1
+        assert await _scalar(engine, "SELECT count(*) FROM blocks") == 1
+        async with engine.begin() as connection:
+            await connection.execute(text("DELETE FROM blocks WHERE name_en = 'Gap Block'"))
+            await connection.execute(
+                text("UPDATE states SET is_active = false WHERE id = :id"), {"id": state_id}
+            )
+    finally:
+        await engine.dispose()
+
+    # Second incompatibility: an inactive state, which 0004 has no column to represent.
+    result = _run_alembic_downgrade(fresh_alembic_target, "0004_schema_integrity")
+    assert result.returncode != 0, _output(result)
+    assert "downgrade 0005 refused" in _output(result)
+    engine = _engine(fresh_alembic_target)
+    try:
+        assert await _scalar(engine, "SELECT count(*) FROM states WHERE NOT is_active") == 1
     finally:
         await engine.dispose()

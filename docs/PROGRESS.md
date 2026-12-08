@@ -1,9 +1,165 @@
 # Implementation progress
 
-## Prompt 02 — schema, migrations and CI failure correction (2026-12-08, active)
+## Prompt 03 — reference data (2026-12-08, active)
 
-Implementation is on `arena/64ab8f70-mokama-v1`, PR #4 remains open. Do not merge
-or start Prompt 03. Prompt 01 remains the immutable migration ancestor.
+Implementation is on `arena/8d593eb4-mokama-v1`, based on `main` at `5cbc8ce`.
+Owner approval: "PROMPT 03 APPROVED IMPLEMENTATION", with D1–D8. Prompt 02 is
+**MERGED** (PR #4); the earlier "PR #4 open" wording is superseded and corrected
+above. Prompt 04 has not begun.
+
+- Migration: `0005_reference_data_contract` extends `0004_schema_integrity`. The
+  Alembic chain is linear. `alembic check` reports no drift. Tables: 65 ORM tables
+  (no new table); columns and constraints change as described in
+  `docs/SCHEMA_INVENTORY.md`.
+- Settings: 59 registry entries, 58 seeded, 12 public. Derived and env-only keys
+  are not stored. Operator values survive reseeding.
+- Geography: the importer validates a manifest, checksums and a CSV contract
+  before writing. It is proven only against the **synthetic** fixture
+  (`tests/fixtures/locations_synthetic/`). **Production Odisha geography is not
+  imported, and is incomplete** until a verified LGD export is supplied. See
+  `docs/DATA_IMPORT.md`.
+- Pincodes are deferred (D3).
+- Known inconsistency recorded, not refactored: two `PaymentMode` enums (D-03-15).
+
+Gates are recorded in the Prompt 03 evidence below.
+
+## Prompt 03 — evidence (2026-12-08)
+
+Code is verified at head `cbea8ea` plus the fix commit `6c33125` (both listed under
+"Commits" below). The docs commit that carries this text changes no code.
+
+### CI investigation record
+
+- **Historical failure (recorded).** Run 48103296077, on `1f19bce`, failed 10
+  migration tests on py3.11 and py3.12: `test_0005_adds_nullable_translations_with_review_status`,
+  `test_downgrade_refuses_when_translations_would_be_lost`,
+  `test_downgrade_to_base_removes_everything`,
+  `test_existing_prompt01_records_survive_prompt02_upgrade`,
+  `test_external_codes_are_namespaced_and_digits_only`,
+  `test_review_status_check_rejects_a_reviewed_missing_translation`,
+  `test_round_trip_is_idempotent`, `test_runtime_role_is_read_only_for_reference_and_settings`,
+  `test_settings_key_format_is_enforced`, `test_upgrade_head_on_an_empty_database`.
+  CI logs are not retrievable from the sandbox, so the exception text is not on record.
+- **Portability defect (confirmed).** The fresh-database fixtures ran `CREATE DATABASE`,
+  which needs CREATEDB. ci.yml does not grant that, so the fixtures are now in-place
+  resets of one owned DB (`a8450ff`).
+- **Reproduction (recorded earlier this session, log not retained).** Under role
+  `mokama_ci` (not superuser, no CREATEDB), the same fixtures fail with
+  `permission denied to create database`. This shows the defect is real. It does not
+  prove the historical CI cause, because the CI service role was a superuser.
+- **Current tree under the restricted role (measured this session).** Role
+  `mokama_ci`, owned DB `mokama_ci_repro_test`, HEAD `cbea8ea`: `35 passed, 1 failed`.
+  The failure is `test_runtime_database_role_is_real_restricted_and_non_owner`:
+  `permission denied to alter role`. It needs CREATEROLE with ADMIN on `mokama_app`,
+  or SUPERUSER. This is a known limitation of Prompt 02, not a Prompt 03 defect.
+- **Current tree as superuser (measured this session).** `36 passed` in the migration
+  module against the owned `mokama_migrations_test`.
+
+### Review points
+
+1. **CI record.** Corrected: the cause of the historical failure is **not confirmed**.
+   The defect and the reproduction are confirmed, and the correction is confirmed (the
+   fixtures no longer need CREATEDB). **PASS (record), cause unconfirmed.**
+2. **Settings database failure.** Real PostgreSQL and a real closed-port engine.
+   `test_settings_failure_paths.py`, 11 tests pass. A snapshot inside its TTL survives
+   an outage. An expired snapshot with the database down raises ServiceUnavailable. A
+   gating key never uses the cache. A missing mandatory value fails with
+   `reason=missing`. A nullable NULL is not missing. An invalid or out-of-bounds value
+   is rejected and never replaced by the default. A Redis outage does not stop
+   PostgreSQL reads. Mutants: a silent default on invalid data fails 3 tests; a stale
+   snapshot served past its TTL fails 1. **PASS.**
+3. **Seed and import concurrency.** **Defect found and fixed.** Both writers read the
+   existing rows without a row lock. A reviewed operator translation committed
+   mid-run was overwritten with the file text, marked `unreviewed`. The reviewed
+   value in the race tests is `OPERATOR-REVIEWED`. Two race tests failed before the
+   fix (`test_operator_reviewed_translation_committed_during_seed_is_not_overwritten`,
+   `test_operator_reviewed_translation_committed_during_import_is_not_overwritten`).
+   The fix (`6c33125`) reads under `FOR UPDATE` after the advisory lock. All 7
+   concurrency tests now pass. **PASS after fix.**
+4. **Production synthetic refusal.** `--allow-synthetic` with `APP_ENV=prod` prints
+   `--allow-synthetic is refused in prod` and returns `EXIT_USAGE` (2). The test asserts
+   the reason and that no engine, session, Redis client or unit of work is opened. The
+   loader refuses an unflagged synthetic dataset before any unit of work opens. Each
+   guard was removed in turn, and its test failed (1 failure each). **PASS.**
+5. **Reference API.** Inactive trades and categories are excluded. Order is
+   `sort_order`, then `name_en`, then `id`, checked against an SQL-computed order. The
+   Hindi and Odia fallback is exact, with `is_fallback` set only when a translation is
+   missing. Dropping `sort_order` from the trades query fails 2 tests. **PASS.**
+6. **Migration 0005 and grants.** Measured with the runtime grant matrix over every
+   public table and seven privileges. Between 0004 and head exactly the six read-only
+   tables (five reference tables and `settings`) lose INSERT, UPDATE and DELETE, 18
+   entries. Nothing is added and SELECT is unchanged. TRUNCATE is absent at head. The
+   downgrade restores the 0004 matrix exactly. A data-bearing downgrade keeps every
+   representable record, and the round trip does not invent `reviewed`. A row the
+   0004 schema cannot hold (a NULL translation, or an inactive state) refuses the
+   downgrade, the schema stays at head, and no row is lost. Mutants: leaving `settings`
+   writable fails the matrix test; removing the inactive-row guard fails the refusal
+   test. Both sources were restored and match HEAD. Only `0005` was added. No historical
+   migration changed. **PASS.**
+7. **Consistency.** Production geography is marked incomplete (DATA_IMPORT, HANDOVER,
+   this file). The synthetic fixture uses codes `9001`, `90011`, `900111` and `XA`, and
+   names prefixed `Synthetic`. Its manifest has `"synthetic": true` and source name
+   `SYNTHETIC TEST FIXTURE - not an official source`. The seed and importer store
+   `unreviewed` for any present translation and `missing` for NULL. Only the
+   preservation path reads `reviewed`. No application code writes it. The registry has
+   59 entries, of which 58 are seeded and 12 are public. None of the 59 keys collides
+   with a `Settings` field. `WORKER_IMPLEMENTED = False` in `app/workers/arq_app.py`.
+   D-03-15 records the two `PaymentMode` enums, left unrefactored. **PASS, with the
+   residual limitations below.**
+8. **Provider limit and escrow.** `PROVIDER_MAX_HOLD_DAYS` is nullable, gating, owned by
+   Prompt 13, default NULL. No code outside the registry reads it. The rule that ESCROW
+   must reject a NULL provider limit is **not enforced yet**. This is a launch
+   dependency for Prompts 13 and 14, not a Prompt 03 defect, because no ESCROW
+   enablement path exists in this repository. **NOT ENFORCED YET (launch dependency).**
+
+### Local gates (measured on `cbea8ea`, PostgreSQL 16.16, Redis 6.2.14, Python 3.11.2)
+
+- Full suite: **609 passed, 0 skipped**. Of these, 234 carry the `integration` marker and
+  375 do not. Coverage **93.04%** against the 85% floor (`--cov-fail-under=85`).
+- `ruff check` and `ruff format --check` on `app tests scripts`: pass.
+- `mypy` (`python -m mypy`, CI's declared scope): no issues in 114 source files.
+- `check_docs`: 9 of 9 pass. `validate_docker_config`: pass (no Docker here).
+  `build_lock --check`: pass. `check_test_environment --require-services`: pass.
+- `assert_service_versions --expect-redis-major 6`: pass.
+  `assert_service_versions --expect-redis-major 7`: **fails here** (Redis 6.2.14). CI
+  sets major 7. The Redis 7 gate is verified by CI only.
+- `alembic check`: no new upgrade operations. `alembic current`: `0005_reference_data_contract (head)`.
+- **Python 3.12 is not installed here.** It is verified by CI only.
+
+### Seed and import (back-to-back reruns, `mokama_test`, earlier this session)
+
+- Seed, runs 1 and 2: 0 inserted and 0 updated on trades, categories and settings.
+- Import of the synthetic fixture with `--allow-synthetic`, runs 1 and 2: 0 inserted and
+  0 updated. Exit 0 on each.
+- The MD5 of every ID in the five reference tables and of the settings keys is identical
+  before and after the reruns (SQL `md5`, not Python `hash`).
+- Refusals: an import without `--allow-synthetic` exits 1. A missing dataset exits 1.
+
+### Commits
+
+- `6c33125` fix(reference): `FOR UPDATE` on the existing-row read (seed and importer).
+- `cbea8ea` test(prompt03): failure paths, API ordering, migration grants, production refusal.
+- Docs commit: this section, and the HANDOVER update.
+
+### Residual limitations and launch dependencies
+
+- **Production Odisha geography is incomplete.** No verified LGD export is in the
+  repository, so none was imported, and no code was invented.
+- **Odia names are NULL** on all 15 seeded trades and all 10 seeded employer categories.
+  **Hindi names are NULL** on all 10 employer categories. Per the 0005 downgrade guard
+  (code-read, not run against seeded data here), any NULL translation refuses a downgrade
+  to 0004 until these are supplied.
+- `PROVIDER_MAX_HOLD_DAYS` NULL rejection for ESCROW: Prompts 13 and 14.
+- Two `PaymentMode` enums remain (D-03-15).
+- Pincodes are deferred (D3).
+- `test_runtime_database_role_is_real_restricted_and_non_owner` needs SUPERUSER, or
+  CREATEROLE with ADMIN on `mokama_app`.
+- Redis 7 and Python 3.12 are verified by CI only, not locally.
+
+## Prompt 02 — schema, migrations and CI failure correction (2026-12-08, merged)
+
+Historical record. Implementation was on `arena/64ab8f70-mokama-v1`; PR #4 is now
+MERGED. Prompt 01 remains the immutable migration ancestor.
 
 - Confirmed original CI root cause was a test URL rendering bug: `str(SQLAlchemy
   URL)` masks the password by default (`***`). The sandbox's trust-auth PostgreSQL
@@ -47,8 +203,8 @@ Status options: PLANNED / IN_PROGRESS / IMPLEMENTED / SANDBOX_VERIFIED / CI_VERI
 |---|---|---|---|
 | 00 | Project bootstrap | CI_VERIFIED | PR #2 (open, awaiting owner review); branch `arena/73cd857f-mokama-v1`; base `fe05e299`. CI run 48018653166 (**pull_request**): all 4 jobs success — py3.11, py3.12, dependency audit, workflow syntax. Local: 116 pytest passed, ruff/ruff-format/mypy clean, `/healthz` 200 / `/readyz` 200 (live) / 503 (dependency down), PostgreSQL 16.16, Redis 6.2.14, 4/4 extensions, pip-audit clean. Docker build NOT RUN. No migration. |
 | 01 | Core platform | CI_VERIFIED | PR #3 left open and unmerged by the agent; see Prompt 01 evidence below. |
-| 02 | Database schema and migrations | CI_VERIFIED | PR #4 open; exact SHA `dd01f184feb64b9eb6d4d0875b2863f768f3f93d`: PR run 48082136103 passed all 4 required jobs. Local `make ci-tests`: 447 passed, 0 skipped, 94.16%; isolated migration module 25 passed. One earlier push run failed the deferred-ledger test and remains unexplained/non-reproducible. See this section and `docs/HANDOVER.md`. |
-| 03 | Reference data | PLANNED | — |
+| 02 | Database schema and migrations | MERGED | PR #4 **MERGED** into `main` at merge commit `5cbc8ce`; P02 head `8ee30f4a69a17a3db5d885b3f71147dd15118f5e` per PR metadata. Verified in its own run: PR run 48082136103 passed all 4 required jobs; local `make ci-tests` 447 passed, 0 skipped, 94.16%. The local clone is shallow, so ancestry was not re-checked locally. Reconciling the list and view timestamps is not required for this status. |
+| 03 | Reference data | CI_VERIFIED | Branch `arena/8d593eb4-mokama-v1`, base `5cbc8ce`. Migration `0005_reference_data_contract` (head). Settings registry, cache and invalidation, seed, LGD importer (synthetic-validated only), six `/api/v1/ref` endpoints. Production geography **incomplete**: no verified LGD data is in the repository. See the Prompt 03 section and `docs/DECISIONS.md` D-03-01 to D-03-15. |
 | 04 | Authentication (workers and employers) | PLANNED | — |
 | 05 | Profiles, files, consents, review submission | PLANNED | — |
 | 06 | Admin authentication, roles, approvals, audit log, settings | PLANNED | — |

@@ -585,3 +585,160 @@ where it conflicts with legacy Parts D, E or F.
   (worker/employer/job address and block hint); no optional `pincodes` reference
   table is introduced. Payment-service orchestration and nightly ledger
   verification remain deferred.
+
+## Prompt 03 — reference data decisions (2026-12-08)
+
+Owner approval: "PROMPT 03 APPROVED IMPLEMENTATION", with D1–D8 as recorded
+below. These decisions are binding for Prompt 03 and later prompts.
+
+### D-03-01 — Translations are nullable and carry an honest review status (D1)
+
+Hindi and Odia names are nullable on `states`, `districts`, `blocks`, `trades`
+and `employer_categories`. English (`name_en`) stays required. Each language has
+`name_hi_review` / `name_or_review` with the values `missing`, `unreviewed` and
+`reviewed`. A CHECK forbids a missing translation being marked reviewed. Text
+that already existed before 0005 is marked `unreviewed`, because nothing in the
+repository verified it. Machine translations are therefore never reviewed.
+
+### D-03-02 — External codes are namespaced and never mixed (D1, D2)
+
+`lgd_code` (states, districts, blocks) and `census_2011_code` (states, districts)
+are separate columns, each digits-only and unique. Census sub-districts are never
+stored as blocks. Pincodes are deferred (D-03-09), so no pincode column is
+accepted by the importer.
+
+### D-03-03 — The runtime role is read-only for reference data and settings (D1, D4)
+
+`mokama_app` keeps SELECT and loses INSERT, UPDATE, DELETE and TRUNCATE on the
+five localised tables and `settings`. Writes happen only through the operator
+commands, which run on the migration or seed connection. The downgrade restores
+the 0004 grants.
+
+### D-03-04 — Downgrade refuses rather than discarding information (D1)
+
+Migration 0005 downgrade raises SQLSTATE 55000 if any row holds a NULL
+translation, a review record, an inactive row, a non-zero sort order or an
+external code. Restoring the 0004 shape would require a decision the migration
+cannot make for the operator, so it never invents a translation and never drops
+data silently. Downgrade tests run on fresh, guarded databases.
+
+### D-03-05 — LGD is canonical geography (D2)
+
+The importer matches by LGD code first. A natural-key fallback (state, parent,
+name) is used only when it is unambiguous and no external identity conflicts.
+Parents are never moved. Absent rows are counted, never deleted. Reviewed
+translations are never overwritten (counted as `preserved`). An English name
+correction is applied to an identity-matched row, and the UUID is kept.
+
+### D-03-06 — Geography is validated in full before the first write (D2)
+
+`load_dataset` checks the manifest (version, identifier system, checksums, record
+counts, bare file names), exact headers, NFC-normalised names without control
+characters, digit-only codes, state-code shape, name length, duplicate codes and
+names, unknown parents and parent–state mismatches. Any problem rejects the run
+with exit status 1, and nothing is written. Problems are reported together.
+
+### D-03-07 — Production geography is incomplete until verified data is imported (D2)
+
+No authoritative Odisha dataset is in this repository. The LGD download portal
+is CAPTCHA-gated and the sandbox allows only GitHub, npm and PyPI. No district,
+block or official code has been invented. Production geography stays marked
+incomplete until a verified LGD export is imported. The synthetic fixture in
+`tests/fixtures/locations_synthetic/` is test-only and is refused unless
+`--allow-synthetic` is given, which is itself refused when `APP_ENV=prod`.
+
+### D-03-08 — One typed settings registry; env stays env (D4)
+
+`app/modules/reference/settings_registry.py` is the single list of business
+settings. Each entry has a key, type, bounds or choices, default, unit,
+description, public flag, nullable flag and owning prompt. Deployment settings and
+secrets remain in env `Settings`. The registry rejects an env-only key stored in
+the database, and seeding fails closed. Invalid values are rejected with no
+coercion. A missing mandatory setting raises an explicit error, and nullable is
+distinct from missing.
+
+Specific rules:
+
+- `REQUIRE_PAYOUT_BEFORE_ACCEPT` is **derived, not stored**. RECORD_ONLY does not
+  require provider KYC. ESCROW requires provider payout readiness. An unknown mode
+  fails closed.
+- `HOLD_BUFFER_DAYS` = 5 is seeded but flagged unverified. `PROVIDER_MAX_HOLD_DAYS`
+  is NULL.
+- `WORKER_BROWSE_ENABLED` defaults to false.
+- Honour values come from Part M, not Appendix E8. Unanswered and rejected requests
+  carry no honour penalty (`HONOUR_NO_RESPONSE_DELTA` and
+  `HONOUR_REJECTED_REQUEST_DELTA` are 0).
+- Reminders are 18:00 and 19:30 Asia/Kolkata, and `FUND_NEXT_DAY_BY` is 20:00.
+- Env-only keys: `AI_ENABLED`, `GATEWAY_FEE_PAYER`, `PAYMENT_MODE`, `FUNDING_MODE`,
+  access and refresh TTLs. OTP HMAC secrets and provider credentials are env-only.
+- Three Appendix A keys are superseded and are not seeded:
+  `FUNDING_REMINDER_SECONDS`, `FUNDING_START_BUFFER_SECONDS` and
+  `PROVIDER_MAX_HOLD_DAYS` (now NULL).
+
+### D-03-09 — Pincodes are deferred (D3)
+
+No pincodes table and no pincode API behaviour exist. `blocks.pincode_hint` is a
+stored column only, from Part D; no endpoint reads or validates it.
+
+### D-03-10 — Seeding preserves operator values (D4, D5, D8)
+
+`scripts/seed_reference.py` is idempotent. A rerun reports zero inserts and zero
+updates, and UUIDs do not change. Operator-changed settings and reviewed
+translations are never overwritten, and are counted as `preserved`. Rows absent
+from the code are counted as `absent`, never deleted. Trades and employer
+categories use stable, unique slugs that are never regenerated. Appendix B
+supplies 15 trades and 10 employer categories. Missing Odia names are NULL, not
+invented.
+
+### D-03-11 — Public API: six endpoints, active items only (D6)
+
+Six endpoints under `/api/v1/ref/` (states, districts, blocks, trades,
+employer-categories, config) use the existing `public_read` policy (120 requests
+per 60 seconds). Items are active only, ordered `(sort_order, name_en, id)`, and
+not paginated. An inactive or unknown parent returns 404. A malformed UUID returns
+422 in the app's error envelope. Responses carry `display_name` and `is_fallback`,
+with English as the fallback. `Vary: Accept-Language` is set, and CORS adds
+`Origin` as usual. The ETag is the SHA-256 of the canonical body. `If-None-Match`
+returns a bodyless 304. `Cache-Control` is `max-age=300` for lists and
+`max-age=60` for config. There is no Redis response cache.
+
+### D-03-12 — `/ref/config` is a strict allowlist (D6)
+
+`/ref/config` returns only the 12 keys flagged public in the registry. A test
+asserts that secrets, gating values and internal settings never appear.
+
+### D-03-13 — Settings cache: one 60 s monotonic TTL, invalidated over Redis (D7)
+
+A single named TTL of 60 seconds is measured on monotonic time. Redis pub/sub on
+`mokama:settings:invalidate` drops the snapshot in every process. The publish
+happens only after the commit, so a rolled-back write never publishes. The TTL
+recovers any missed message. The listener reconnects with capped backoff and is
+cancelled and awaited on lifespan shutdown. Concurrent refreshes are coalesced
+into one query. A load that overlaps an invalidation is not stored. A Redis
+outage does not affect reads. A database failure raises `ServiceUnavailable` (503)
+unless a fresh snapshot is still within its TTL.
+
+**Freshness for gating and financial keys.** Settings flagged `gating` (for
+example `HOLD_BUFFER_DAYS`) always read the database and never use the snapshot.
+Other keys may be up to 60 seconds stale on a process that has not yet received
+the invalidation.
+
+**Flagged against MASTER_CONTEXT Hard Rule 5.** The in-process cache is an approved
+exception. The owner accepted it explicitly.
+
+`WORKER_IMPLEMENTED` stays false. Admin mutation endpoints are out of scope.
+
+### D-03-14 — Operator commands are explicit, atomic and reported (D8)
+
+`scripts/seed_reference.py`, `scripts/import_locations.py`, `make seed` and
+`make import-locations` run through the operator connection. Each run is one
+transaction under an advisory lock. The report gives inserted, updated, unchanged,
+preserved, rejected and absent counts per entity. Any rejection leaves the
+database unchanged and exits 1. No destructive reset exists.
+
+### D-03-15 — Known inconsistency: two `PaymentMode` enums (not refactored)
+
+`app/core/config.py` and `app/db/models/enums.py` both define `PaymentMode`. The
+config enum adds `MOCK`, which is refused in production. The model enum has only
+`ESCROW` and `RECORD_ONLY`. Prompt 03 does not create a third enum and does not
+refactor either one. A test pins both member sets so any change is deliberate.

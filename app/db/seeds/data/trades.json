@@ -1,0 +1,110 @@
+{
+  "_source": "Appendix B (docs/guide/APPENDICES.md), suggested trade list. Hindi names are suggestions marked 'needs review' and are stored as unreviewed. Odia names were not supplied and are NULL. Slugs are permanent and are never regenerated.",
+  "records": [
+    {
+      "slug": "mason",
+      "name_en": "Mason",
+      "name_hi": "राजमिस्त्री",
+      "name_or": null,
+      "sort_order": 10
+    },
+    {
+      "slug": "carpenter",
+      "name_en": "Carpenter",
+      "name_hi": "बढ़ई",
+      "name_or": null,
+      "sort_order": 20
+    },
+    {
+      "slug": "electrician",
+      "name_en": "Electrician",
+      "name_hi": "इलेक्ट्रीशियन",
+      "name_or": null,
+      "sort_order": 30
+    },
+    {
+      "slug": "plumber",
+      "name_en": "Plumber",
+      "name_hi": "प्लंबर",
+      "name_or": null,
+      "sort_order": 40
+    },
+    {
+      "slug": "painter",
+      "name_en": "Painter",
+      "name_hi": "पेंटर",
+      "name_or": null,
+      "sort_order": 50
+    },
+    {
+      "slug": "welder",
+      "name_en": "Welder",
+      "name_hi": "वेल्डर",
+      "name_or": null,
+      "sort_order": 60
+    },
+    {
+      "slug": "helper",
+      "name_en": "Helper / Labourer",
+      "name_hi": "मज़दूर / हेल्पर",
+      "name_or": null,
+      "sort_order": 70
+    },
+    {
+      "slug": "driver",
+      "name_en": "Driver",
+      "name_hi": "ड्राइवर",
+      "name_or": null,
+      "sort_order": 80
+    },
+    {
+      "slug": "farm_worker",
+      "name_en": "Farm worker",
+      "name_hi": "खेत मज़दूर",
+      "name_or": null,
+      "sort_order": 90
+    },
+    {
+      "slug": "tile_fitter",
+      "name_en": "Tile fitter",
+      "name_hi": "टाइल मिस्त्री",
+      "name_or": null,
+      "sort_order": 100
+    },
+    {
+      "slug": "bar_bender",
+      "name_en": "Steel fixer / Bar bender",
+      "name_hi": "सरिया मिस्त्री",
+      "name_or": null,
+      "sort_order": 110
+    },
+    {
+      "slug": "machine_operator",
+      "name_en": "Machine operator (JCB etc.)",
+      "name_hi": "मशीन ऑपरेटर",
+      "name_or": null,
+      "sort_order": 120
+    },
+    {
+      "slug": "security_guard",
+      "name_en": "Security guard",
+      "name_hi": "सुरक्षा गार्ड",
+      "name_or": null,
+      "sort_order": 130
+    },
+    {
+      "slug": "cleaner",
+      "name_en": "Cleaner / Housekeeping",
+      "name_hi": "सफाई कर्मचारी",
+      "name_or": null,
+      "sort_order": 140
+    },
+    {
+      "slug": "loader",
+      "name_en": "Loader / Porter",
+      "name_hi": "लोडर / कुली",
+      "name_or": null,
+      "sort_order": 150
+    }
+  ]
+}

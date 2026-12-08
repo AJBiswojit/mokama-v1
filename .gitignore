@@ -25,6 +25,9 @@ coverage-*.json
 # Local storage for the filesystem storage adapter
 local_uploads/
 data/uploads/
+# Operator-supplied geography exports (verified LGD data). Never commit; the synthetic
+# test fixture lives under tests/fixtures/ and is tracked.
+data/locations/
 data/local/
 *.sqlite3
 
