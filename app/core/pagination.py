@@ -17,6 +17,9 @@ Design decisions (recorded in ``docs/DECISIONS.md`` D-01-07):
   normalised filters, the sort key and the cursor version, so a cursor minted
   for ``?status=open`` cannot be replayed against ``?status=closed`` (which
   would return rows from an unrelated keyset position).
+* **Caller binding is optional but signature-covered.** A listing whose rows
+  depend on who is asking passes ``caller`` so the cursor cannot be handed to a
+  different principal.
 * **Expiry is signature-covered.** Extending the lifetime requires the key, so
   a stale cursor cannot be revived by editing the payload.
 * **No secrets in the cursor.** Only a timestamp, a UUID, a filter digest and an
@@ -106,8 +109,21 @@ class CursorCodec:
         self._key = secret
         self._ttl_seconds = ttl_seconds
 
-    def _sign(self, payload_b64: str, filters: str, sort: str, version: int) -> str:
-        message = f"v{version}|{sort}|{filters}|{payload_b64}"
+    def _sign(
+        self,
+        payload_b64: str,
+        filters: str,
+        sort: str,
+        version: int,
+        caller: str | None = None,
+    ) -> str:
+        # ``caller`` binds the cursor to the principal that received it. Without
+        # it a cursor is portable: user A's ``next`` link works verbatim for user
+        # B, walking B's listing from A's keyset position. The parameter is
+        # optional so callers with no caller concept (pre-auth, tests) are
+        # unaffected, and it is part of the signed material so it cannot be
+        # stripped by editing the token.
+        message = f"v{version}|{sort}|{filters}|{caller or ''}|{payload_b64}"
         return hmac_sha256_b64(self._key, message)
 
     def encode(
@@ -118,8 +134,14 @@ class CursorCodec:
         sort: str = SORT_CREATED_DESC,
         filters: dict[str, Any] | None = None,
         now: dt.datetime,
+        caller: str | None = None,
     ) -> str:
-        """Mint a cursor positioned after ``(created_at, row_id)``."""
+        """Mint a cursor positioned after ``(created_at, row_id)``.
+
+        Pass ``caller`` (the authenticated principal, or the anonymous scope) for
+        any listing whose rows are caller-dependent, so the cursor cannot be
+        reused by a different caller.
+        """
         if sort not in SUPPORTED_SORTS:
             raise ValueError(f"unsupported sort for cursor pagination: {sort!r}")
         if created_at.tzinfo is None:
@@ -133,7 +155,9 @@ class CursorCodec:
         payload_b64 = _b64encode(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         )
-        signature = self._sign(payload_b64, _canonical_filters(filters), sort, CURSOR_VERSION)
+        signature = self._sign(
+            payload_b64, _canonical_filters(filters), sort, CURSOR_VERSION, caller
+        )
         return f"{CURSOR_VERSION}.{payload_b64}.{signature}"
 
     def decode(
@@ -143,6 +167,7 @@ class CursorCodec:
         sort: str = SORT_CREATED_DESC,
         filters: dict[str, Any] | None = None,
         now: dt.datetime,
+        caller: str | None = None,
     ) -> Cursor:
         """Validate and decode ``token``.
 
@@ -166,7 +191,7 @@ class CursorCodec:
             raise InvalidCursor("cursor version is not numeric") from exc
         if version != CURSOR_VERSION:
             raise InvalidCursor("cursor version is no longer supported")
-        expected = self._sign(payload_b64, _canonical_filters(filters), sort, version)
+        expected = self._sign(payload_b64, _canonical_filters(filters), sort, version, caller)
         if not constant_time_compare(signature, expected):
             raise InvalidCursor("cursor signature is not valid")
         try:

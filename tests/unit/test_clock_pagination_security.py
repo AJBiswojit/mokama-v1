@@ -414,3 +414,31 @@ def test_mask_phone_keeps_country_code_and_last_two() -> None:
     assert mask_phone("+919876543210") == "+91********10"
     assert "9876543210" not in mask_phone("+919876543210")
     assert mask_phone("123") == "***"
+
+
+def test_cursor_can_be_bound_to_the_caller(codec: CursorCodec, now: dt.datetime) -> None:
+    """A cursor minted for one principal must not work for another.
+
+    Owner criterion: the signature binds "caller scope where applicable". Without
+    it, the ``next`` link in user A's response walks user B's listing from A's
+    keyset position - no forgery needed, just a copy-pasted cursor.
+    """
+    token = codec.encode(
+        created_at=now,
+        row_id=uuid.uuid4(),
+        sort=SORT_CREATED_DESC,
+        now=now,
+        caller="user-a",
+    )
+    assert codec.decode(token, now=now, caller="user-a") is not None
+    with pytest.raises(InvalidCursor):
+        codec.decode(token, now=now, caller="user-b")
+    with pytest.raises(InvalidCursor):
+        # Stripping the binding is not possible either: it is signed material.
+        codec.decode(token, now=now)
+
+
+def test_cursor_without_a_caller_is_still_valid(codec: CursorCodec, now: dt.datetime) -> None:
+    """Public, caller-independent listings keep working unchanged."""
+    token = codec.encode(created_at=now, row_id=uuid.uuid4(), now=now)
+    assert codec.decode(token, now=now) is not None
