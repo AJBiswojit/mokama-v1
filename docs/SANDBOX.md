@@ -11,13 +11,13 @@ Based on the capability test of 7 Dec 2026 (raw evidence: docs/CAPABILITY_REPORT
 ## What does not exist
 - Docker and docker compose.
 - Redis 7 (Redis 6.2 is available through redislite).
-- Real SMS, payment and AI providers (network blocked).
+- Real SMS, payment and AI providers are not approved for sandbox testing; their connectivity was not verified.
 
 ## Services without Docker
 - bash scripts/sandbox_services.sh start   : PostgreSQL 16.16 (embedded, via npm) and Redis 6.2 (via pip). Creates databases mokama_dev and mokama_test.
 - eval "$(bash scripts/sandbox_services.sh env)"   : sets DATABASE_URL, DEV_DATABASE_URL, REDIS_URL.
-- bash scripts/sandbox_services.sh status | stop
-- First start downloads about 25 MB and takes under a minute. Services live in /tmp and may need to be started again in a new session.
+- bash scripts/sandbox_services.sh status | stop | verify
+- First start downloads dependencies; actual duration varies. Services live in /tmp and may need to be started again in a new session.
 
 ## Rules
 1. Tests never need Docker. They read DATABASE_URL and REDIS_URL.
