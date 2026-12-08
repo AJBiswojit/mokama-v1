@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from app.core.config import AppEnv
 from app.modules.reference.geography_import import load_dataset
 from app.modules.reference.operator import OperatorRejectedError
 
@@ -233,15 +234,10 @@ def test_problems_are_reported_together_not_one_at_a_time(dataset: Path) -> None
     assert len(_rejected(dataset)) >= 2
 
 
-def test_the_import_script_refuses_synthetic_data_in_production(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """``--allow-synthetic`` must never load test data into a production environment."""
+def _load_import_script() -> Any:
     import importlib.util
     import sys as _sys
     from pathlib import Path as _Path
-
-    from app.core.config import AppEnv
 
     script = _Path(__file__).resolve().parents[2] / "scripts" / "import_locations.py"
     spec = importlib.util.spec_from_file_location("import_locations_script", script)
@@ -249,13 +245,72 @@ def test_the_import_script_refuses_synthetic_data_in_production(
     module = importlib.util.module_from_spec(spec)
     _sys.modules["import_locations_script"] = module
     spec.loader.exec_module(module)
+    return module
 
-    # Only ``app_env`` is read before the guard. A full prod Settings would fail its own
-    # secret validation first, which is a different (and also correct) refusal.
-    class _ProdView:
-        app_env = AppEnv.PROD
+
+class _ProdView:
+    """Only ``app_env`` is read before the guard. A full prod Settings would fail its own
+    secret validation first, which is a different (and also correct) refusal."""
+
+    app_env = AppEnv.PROD
+
+
+def test_the_import_script_refuses_synthetic_data_in_production(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--allow-synthetic`` in production is refused before any database path is opened.
+
+    Asserts the reason, not just the exit code, and that no engine, session, Redis
+    client or unit of work is created.
+    """
+    import json as _json
+
+    module = _load_import_script()
+
+    def _forbidden(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("a database or Redis path was opened in the prod refusal")
 
     monkeypatch.setattr(module, "get_settings", lambda: _ProdView())
+    monkeypatch.setattr(module, "create_operator_engine", _forbidden)
+    monkeypatch.setattr(module, "operator_sessionmaker", _forbidden)
+    monkeypatch.setattr(module, "create_redis", _forbidden)
     code = module.main(["--dataset-dir", str(FIXTURE), "--allow-synthetic"])
     assert code == module.EXIT_USAGE
-    assert "refused in prod" in capsys.readouterr().out
+    body = _json.loads(capsys.readouterr().out)
+    assert body == {"ok": False, "rejected": ["--allow-synthetic is refused in prod"]}
+
+
+def test_an_unflagged_synthetic_dataset_is_refused_in_production_before_any_write(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without the flag, the loader refuses synthetic data before the unit of work opens.
+
+    The engine is created lazily and never connects. The unit of work, which is the
+    first point that can write, must never be constructed.
+    """
+    import json as _json
+
+    import app.modules.reference.geography_import as importer
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    module = _load_import_script()
+
+    class _NoWrites:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            raise AssertionError("the unit of work opened in a refused production run")
+
+    # Lazy engine: constructing it opens no connection. Nothing is attempted against it.
+    unreachable = create_async_engine("postgresql+asyncpg://nobody:x@127.0.0.1:1/none")
+    monkeypatch.setattr(module, "get_settings", lambda: _ProdView())
+    monkeypatch.setattr(module, "create_operator_engine", lambda _settings: unreachable)
+    monkeypatch.setattr(importer, "UnitOfWork", _NoWrites)
+    try:
+        code = module.main(["--dataset-dir", str(FIXTURE)])
+    finally:
+        import asyncio
+
+        asyncio.run(unreachable.dispose())
+    assert code == module.EXIT_REFUSED
+    body = _json.loads(capsys.readouterr().out)
+    assert body["ok"] is False
+    assert any("synthetic dataset refused" in reason for reason in body["rejected"])
