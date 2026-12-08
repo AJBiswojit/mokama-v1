@@ -212,3 +212,12 @@ events rather than only by observing end state.
 
 Test totals: 393 -> **408 passed, 2 skipped**. Coverage 91.04% -> **91% (1828
 statements)**. mypy: 81 files, declared scope.
+
+### Test isolation fixes (audit follow-up)
+
+- The migration suite runs in its own database when the role may create one, and
+  otherwise serially against the shared test database. It never skips: an earlier
+  `pytest.skip` fallback removed eleven tests from the integration gate, which CI
+  correctly rejected.
+- The rate-limit integration modules no longer call `FLUSHDB` on the shared Redis
+  database; per-test unique namespaces replace the wipe.

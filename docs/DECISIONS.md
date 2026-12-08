@@ -420,3 +420,21 @@ service containers). Deliberately sharing one database between two full suites
 does fail; that is a fixture-hygiene property, not a product defect, and it is
 out of scope to rewrite every test's key strategy for a configuration the pipeline
 never exercises.
+
+### D-01-17 — Redis test isolation: unique namespaces, never `FLUSHDB`
+
+Both rate-limit integration modules wiped logical db 1 on setup and teardown.
+`FLUSHDB` operates on the whole database, so any other process using the test
+namespace - a second pytest run on the same machine, a leftover client - loses its
+counters mid-test, which surfaces as a random failure in whichever test happened to
+be running. Arena CI evidence: identical code passed twice and failed once, on a
+documentation-only commit, with every matrix leg on a separate runner, and no
+reproduction in 15 local gate runs.
+
+Isolation is now a unique namespace per key (`t-<hex>`) and a unique policy name
+and caller scope where the limiter builds the key itself. Nothing is flushed, so
+the tests are also order-independent and safe to run concurrently against one
+Redis. Two tests that relied on the flush for a clean slate now generate unique
+names instead; one of them (`test_enforce_raises_rated_limited_with_headers`) had
+a fixed 60-second policy name and would otherwise start a rerun with the budget
+already spent.

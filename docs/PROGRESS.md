@@ -173,21 +173,33 @@ logs for the failing leg were only partly readable because the log blob host is
 outside this sandbox's network allowlist; the failing step was identified from
 the job's step list and job annotations instead.
 
-### CI result — PY3.11 + PY3.12 GREEN
+### CI result — final SHA `b7346ac` — GREEN
 
 ```text
-$ gh api repos/AJBiswojit/mokama-v1/actions/runs/48018653166
-run status: completed | conclusion: success | event: pull_request
+$ gh api .../actions/runs/48045344284   (pull_request)
+  success  dependency audit
+  success  py3.11 / lint+types+tests
+  success  py3.12 / lint+types+tests
+  success  workflow syntax
 
-$ gh api .../runs/48018653166/jobs
-success  dependency audit
-success  workflow syntax
-success  py3.11 / lint+types+tests
-success  py3.12 / lint+types+tests
+$ gh api .../actions/runs/48045333560   (push, same SHA)
+  success  py3.11 / lint+types+tests
+  success  py3.12 / lint+types+tests
+  success  workflow syntax
+  success  dependency audit
 ```
 
-Two defects were found by CI and fixed in follow-up commits (see below). This is
-the first green pull_request run; `CI_VERIFIED` means the gates executed on
+A third red run (`5931c13`, py3.11 only, integration gate) was **intermittent**:
+the commit touched documentation only. The jobs API shows every leg on its own
+runner (`runner_id` differs), so cross-job contention was not the cause; the
+failure reproduced zero times in 15 consecutive local gate runs. The remaining
+in-job hazard was found and removed: both rate-limit modules called `FLUSHDB` on
+the shared Redis db 1, which deletes counters belonging to any other process using
+that namespace. Isolation is now per-test unique key namespaces with no flush.
+Gate sequence run twice back to back after the change: 279 unit, 418 passed / 2
+skipped, coverage 91.24% both times, and again as a non-superuser.
+
+`CI_VERIFIED` means the gates executed on
 GitHub, not that staging or production behaviour was exercised.
 
 ### Pre-merge review (2026-12-08) — 5 defects found and fixed
