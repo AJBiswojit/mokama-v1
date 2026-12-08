@@ -29,6 +29,13 @@ HEAD_REVISION = "0001_idempotency_keys"
 #: Tables Prompt 01 is allowed to create. Anything else is a scope violation.
 PROMPT_01_TABLES = {"idempotency_keys", "alembic_version"}
 
+#: Prefixes used by test-only scratch tables. Those are created and dropped by the
+#: tests that need them, but an interrupted test can leak one. A leaked scratch
+#: table must be reported as a leak, not as "Prompt 01 created a business table" -
+#: during the pre-merge audit exactly that conflation made these tests look like a
+#: schema violation when the real cause was an orphaned probe table.
+SCRATCH_TABLE_PREFIXES = ("probe_", "audit_", "test_", "tmp_")
+
 
 def _alembic(*args: str, database_url: str) -> subprocess.CompletedProcess[str]:
     """Run an Alembic command and capture output.
@@ -56,6 +63,12 @@ def _output(result: subprocess.CompletedProcess[str]) -> str:
 @pytest.fixture
 def alembic_target(test_database_url: str) -> str:
     return test_database_url
+
+
+def _split_scratch(tables: set[str]) -> tuple[set[str], set[str]]:
+    """Separate leaked test scratch tables from real schema objects."""
+    scratch = {name for name in tables if name.startswith(SCRATCH_TABLE_PREFIXES)}
+    return tables - scratch, scratch
 
 
 async def _tables(engine: object) -> set[str]:
@@ -100,7 +113,11 @@ async def test_upgrade_creates_only_the_infrastructure_table(
     alembic_target: str, db_engine: object
 ) -> None:
     _alembic("upgrade", "head", database_url=alembic_target)
-    tables = await _tables(db_engine)
+    tables, scratch = _split_scratch(await _tables(db_engine))
+    assert not scratch, (
+        "a test leaked scratch table(s) into the schema; the owning fixture must "
+        f"drop them: {sorted(scratch)}"
+    )
     assert tables <= PROMPT_01_TABLES, (
         f"Prompt 01 created tables it does not own: {sorted(tables - PROMPT_01_TABLES)}"
     )
@@ -111,7 +128,9 @@ async def test_downgrade_to_base_removes_everything(alembic_target: str, db_engi
     """``alembic downgrade base`` must be complete, or a rollback is a lie."""
     result = _alembic("downgrade", "base", database_url=alembic_target)
     assert result.returncode == 0, result.stderr
-    assert await _tables(db_engine) == set()
+    tables, scratch = _split_scratch(await _tables(db_engine))
+    assert tables == set(), f"downgrade left tables behind: {sorted(tables)}"
+    assert not scratch, f"a test leaked scratch table(s): {sorted(scratch)}"
 
     # Restore for the rest of the suite.
     restore = _alembic("upgrade", "head", database_url=alembic_target)
@@ -235,3 +254,28 @@ async def test_constraints_are_enforced_by_the_database(
                 ),
                 {**base, "state": "in_progress"},
             )
+
+
+def test_scratch_table_detection_separates_leaks_from_schema() -> None:
+    """A leaked scratch table must be reported as a leak, not as a schema change.
+
+    During the pre-merge audit a leaked ``probe_operation_key`` table was
+    attributed to "Prompt 01 created a business table", which is the wrong
+    diagnosis and sends the reader looking for a runaway migration. The split
+    keeps the two failures distinguishable.
+    """
+    schema, scratch = _split_scratch(
+        {"idempotency_keys", "alembic_version", "probe_operation_key", "audit_probe"}
+    )
+    assert schema == {"idempotency_keys", "alembic_version"}
+    assert scratch == {"probe_operation_key", "audit_probe"}
+
+
+def test_prompt_01_owns_exactly_one_revision_and_one_table() -> None:
+    """Guard rails Prompt 02 inherits: this is a contract, not a snapshot.
+
+    Prompt 02 must *extend* revision ``0001_idempotency_keys`` rather than
+    recreate ``idempotency_keys``; if that rule is ever broken, this fails.
+    """
+    assert HEAD_REVISION == "0001_idempotency_keys"
+    assert {"idempotency_keys", "alembic_version"} == PROMPT_01_TABLES

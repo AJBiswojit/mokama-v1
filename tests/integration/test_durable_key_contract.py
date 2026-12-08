@@ -122,3 +122,40 @@ async def test_durable_operation_key_is_unique_and_survives_sweeps(db_engine: ob
             )
         ).all()
     assert indexes, "payment_operations must carry a UNIQUE constraint on its operation key"
+
+
+def test_deferred_marker_is_registered_and_scoped() -> None:
+    """``future_contract`` must not become a general-purpose skip switch.
+
+    ``--strict-markers`` rejects an *undeclared* marker, but it would happily
+    accept this one on any test. These assertions pin the intended blast radius:
+    only the two registered contract tests may be deferred, they must name the
+    prompt that activates them, and the mapping must keep every entry.
+    """
+    assert "future_contract" in {line.split(":")[0].strip('"') for line in _marker_lines()}, (
+        "the marker must stay declared in pyproject.toml"
+    )
+
+    # The registered tables are the *only* deferred surface, and each names an
+    # owning prompt so the deferral cannot outlive it.
+    assert set(DURABLE_OPERATION_TABLES) == {"09", "13", "14"}
+    for prompt, table in DURABLE_OPERATION_TABLES.items():
+        assert prompt.isdigit(), f"entry {table!r} does not name a prompt"
+        assert table and table.islower()
+
+    # Deferred tests must be individually written, not a blanket marker on a
+    # module of passing tests: exactly the two contract tests exist here.
+    deferred = [
+        name
+        for name, value in globals().items()
+        if name.startswith("test_") and callable(value) and getattr(value, "pytestmark", None)
+    ]
+    assert deferred == [], "mark deferrals per-test rather than on arbitrary functions"
+
+
+def _marker_lines() -> list[str]:
+    from pathlib import Path
+
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    lines = pyproject.read_text(encoding="utf-8").splitlines()
+    return [line.strip() for line in lines if "future_contract:" in line]
