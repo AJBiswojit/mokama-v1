@@ -388,3 +388,70 @@ def test_lock_order_violation_is_rejected() -> None:
         assert_lock_order(["work_days", "jobs"])
     with pytest.raises(TransactionOwnershipError, match="unknown table"):
         assert_lock_order(["not_a_table"])
+
+
+async def test_commit_happens_exactly_once(probe_table: Any, sessionmaker: Any) -> None:
+    """Count the actual COMMITs on the wire, not just the end state.
+
+    A session that commits twice (for example ``__aexit__`` committing again after
+    an explicit ``commit()``) leaves the same rows behind, so a state-only test
+    cannot see it - but the second commit starts and ends a second transaction,
+    which breaks "exactly one transaction per use case".
+    """
+    commits: list[str] = []
+
+    from sqlalchemy import event
+
+    def record(conn: Any) -> None:
+        commits.append("commit")
+
+    event.listen(probe_table.sync_engine, "commit", record)
+    try:
+        async with UnitOfWork(sessionmaker) as uow:
+            await uow.session.execute(text("INSERT INTO uow_probe VALUES (11, 'once')"))
+    finally:
+        event.remove(probe_table.sync_engine, "commit", record)
+
+    assert len(commits) == 1, f"expected exactly one COMMIT, saw {len(commits)}"
+    assert await _count_rows(probe_table) == 1
+
+
+async def test_explicit_commit_inside_the_block_is_not_repeated_on_exit(
+    probe_table: Any, sessionmaker: Any
+) -> None:
+    """``__aexit__`` must not open a second transaction after an explicit commit."""
+    commits: list[str] = []
+
+    from sqlalchemy import event
+
+    def record(conn: Any) -> None:
+        commits.append("commit")
+
+    event.listen(probe_table.sync_engine, "commit", record)
+    try:
+        async with UnitOfWork(sessionmaker) as uow:
+            await uow.session.execute(text("INSERT INTO uow_probe VALUES (12, 'explicit')"))
+            await uow.commit()
+    finally:
+        event.remove(probe_table.sync_engine, "commit", record)
+
+    assert len(commits) == 1, f"explicit commit was repeated: {len(commits)} COMMITs"
+    assert await _count_rows(probe_table) == 1
+
+
+async def test_transaction_guard_is_reset_when_the_use_case_raises(
+    probe_table: Any, sessionmaker: Any
+) -> None:
+    """A failed use case must not leave the ContextVar claiming a transaction."""
+    with pytest.raises(RuntimeError):
+        async with UnitOfWork(sessionmaker):
+            assert in_transaction() is True
+            raise RuntimeError("boom")
+
+    assert in_transaction() is False, "the guard leaked into the caller's context"
+    assert active_transaction_depth() == 0
+
+    # And the next use case in the same task works normally.
+    async with UnitOfWork(sessionmaker) as uow:
+        await uow.session.execute(text("INSERT INTO uow_probe VALUES (13, 'after')"))
+    assert await _count_rows(probe_table) == 1
