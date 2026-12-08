@@ -193,3 +193,104 @@ the floor is applied to the whole package until service modules exist.
 `tests/conftest.py::app_client_app` was declared `async` but yielded, so it was an
 async generator fixture nothing consumed. It is now a plain fixture returning the
 app, and `create_app` has no side effects outside lifespan.
+
+## Prompt 01 — Core platform
+
+### D-01-01 — `idempotency_keys` is infrastructure, not business schema
+Prompt 02 owns the business schema; Prompt 01 owns the *machinery* every later
+prompt depends on. `app/db/migrations/versions/0001_idempotency_keys.py` is
+therefore the only migration this prompt ships, and it creates exactly one table.
+`tests/integration/test_migrations.py::test_upgrade_creates_only_the_infrastructure_table`
+asserts that the set of tables in a fresh database is a subset of
+`{idempotency_keys, alembic_version}`, so a business table cannot be smuggled into
+01 unnoticed.
+
+**Ownership contract for Prompt 02 (and later):** `idempotency_keys` already
+exists at revision `0001_idempotency_keys` and must **not** be recreated,
+re-declared or given a second migration. Prompt 02's first migration sets
+`down_revision = "0001_idempotency_keys"`. If Prompt 02 needs new columns on it,
+it adds a new revision that alters the table — never a fresh `CREATE TABLE`.
+
+### D-01-02 — Two kinds of idempotency key, with different lifetimes
+The HTTP `Idempotency-Key` header protects a *request* and expires (default 24 h,
+`IDEMPOTENCY_TTL_SECONDS`). A financial operation key protects *money* and never
+expires. They are deliberately independent: expiring the HTTP record must never
+allow a second payment. `app/core/idempotency.py::describe_durable_key_contract`
+records the contract; `DURABLE_OPERATION_TABLES` names the three tables later
+prompts own (`payment_operations`, `escrow_release_operations`, `outbox_events`).
+`tests/integration/test_durable_key_contract.py` holds the production contract
+tests, registered under the `future_contract` marker: they **skip** now (the
+tables do not exist) and must be un-skipped when those prompts land.
+`tests/integration/test_idempotency_postgres.py::test_expired_http_key_frees_replay_but_not_the_operation`
+demonstrates the guarantee today using an explicitly test-only scratch table,
+which is created and dropped inside the test.
+
+### D-01-03 — Reservations are fenced, not just locked
+`IdempotencyStore.reserve` inserts (or reclaims) in a single statement so two
+concurrent identical requests cannot both win. A reservation carries an
+`owner_token` (fencing generation) and a lease. `complete`/`release` validate the
+token under `SELECT ... FOR UPDATE`; a stale owner that was reclaimed reports
+`False` and cannot write a response or delete the reclaiming owner's row. An
+active reservation produces `IDEMPOTENCY_IN_PROGRESS` with `Retry-After`; the
+business mutation and the stored replay response commit in the same transaction.
+Replay records never carry `Set-Cookie`, `Authorization`, passwords, OTPs or
+tokens: the response classes eligible for replay are documented on
+`EndpointResult` and enforced by the store's header filter.
+The reclaim path uses `synchronize_session=False` + `.returning(attempt)`; reading
+an ORM attribute after a mutating `update()` yields the *post*-update value and
+silently produced an off-by-one generation.
+
+### D-01-04 — Rate limiting slides a window and fails closed
+`app/core/redis.py` implements a sliding window in Lua (ZSET + expiry on the
+members and on the key), so it is accurate across instances, keeps bounded
+memory, reports a correct `Retry-After`, and behaves identically on Redis 6.2 and
+7. A fixed-window counter was rejected: it admits up to 2× the limit across a
+window boundary. Default policy 60 req/min; `otp_request` (5/300 s) and `login`
+(10/300 s) are fail-closed; only `public_read` may degrade, and only when both the
+policy *and* `RATELIMIT_FAIL_CLOSED` opt out. Outages return HTTP 503
+`RATE_LIMIT_UNAVAILABLE` rather than silently allowing traffic. Payment webhooks
+and durable financial recovery must never rely on Redis alone (recorded for
+Prompts 13–14). Keys are `{ns}:rl:{policy}:{sha256[:32]}` — never a raw phone
+number or token.
+A regression found while building the dependency: `RateLimiter.check` passed a
+deterministic ZSET member, so every request updated one entry and the limit never
+fired. The member must be unique per call; `test_counter_grows_with_each_request`
+pins this.
+
+### D-01-05 — Errors carry a correlation id from every layer
+`ServerErrorMiddleware` sits outside every `BaseHTTPMiddleware`, so an unhandled
+exception lost the `request_id` ContextVar and the response headers. Error
+responses now stamp `X-Request-ID` themselves (`app/core/errors.py::_error_headers`)
+and read the id from the raw ASGI scope when the ContextVar is gone
+(`request_id_for_error`). The id is *pinned on the ASGI scope* on first
+resolution: without the pin, the body and the header were computed in separate
+calls and disagreed, breaking 500 correlation.
+
+### D-01-06 — Log redaction is key-based *and* label-based
+Redaction now covers nested structures, URLs/query strings, exception payloads,
+authorisation headers, passwords, OTPs, tokens and phone numbers. Two leaks were
+found by tests rather than by review: `dict_tracebacks` emitted frame *locals*
+(plaintext secrets), and stdlib-formatted messages such as
+`"login failed for %s with password hunter2"` bypassed key-based masking because
+the secret was in the *value*, not under a sensitive key. Fixes: strip
+`locals`/`pre_context`/`post_context` from tracebacks and scrub `exc_value`/
+`exc_message`/`message` recursively; run an inline `label=value` scrub over
+strings. Ordering matters — phone masking and `redact_diagnostic` run *before*
+the inline scrub, because the inline scrub consumed the IP that the topology
+scrubber needs.
+
+### D-01-07 — `mypy` scope is the configured scope
+`pyproject.toml` declared `files = ["app", "scripts", "tests"]` with
+`strict = true`, but CI ran `mypy app` only, so 25 errors accumulated in tests
+and scripts. All are fixed and the gate is unchanged (`mypy app`); the full scope
+is now clean too (81 files). PyYAML ships no stub package, so a narrow override
+disables `import-untyped` for `yaml` and for the two un-packaged scripts rather
+than adding `types-PyYAML` — keeping the locked dependency set unchanged.
+
+### D-01-08 — Documentation and analysis are not test fixtures
+`app/db/migrations/env.py` is executed by the Alembic CLI in a subprocess and can
+never be imported by pytest, so it is omitted from coverage rather than reported
+as a permanent 0%. The migrations themselves *are* exercised:
+`tests/integration/test_migrations.py` runs `upgrade`/`downgrade`/`check` through
+the real CLI against `mokama_test`, and the suite's `conftest.py` applies
+`upgrade head` before integration tests run.

@@ -1,19 +1,36 @@
 # Session handover
 
-Status: **Prompt 00 IMPLEMENTED, SANDBOX_VERIFIED and CI_VERIFIED**, plus the
-pre-merge review corrections (5 defects fixed, tests added). Prompt 01 has NOT
-started and PR #2 has NOT been merged.
+Status: **Prompt 01 IMPLEMENTED and SANDBOX_VERIFIED** (full gate matrix run in
+this sandbox, GitHub CI result recorded in the session report). Prompt 02 has NOT
+started and the Prompt 01 pull request has NOT been merged.
 
 ## Last task
-Prompt 00 — project bootstrap, per owner-approved plan and the corrections in the
-Prompt 00 brief (liveness/readiness separation, honest background reporting,
-production safeguards, test isolation guards, automated sandbox targets).
+Prompt 01 — core platform (`app/core/*` + shared test foundation), per the
+owner-approved plan and its eight mandatory correction blocks.
 
 - Branch: `arena/73cd857f-mokama-v1`
-- Base commit: `fe05e2991377d7769c2587d69415c38841f40911` (= `origin/main` at session start)
-- Pull request: opened against `main`, not merged by the agent (see PR link in the session report)
-- Migration revision: **none** — the schema and the first Alembic revision are Prompt 02
-- Migrations applied: `alembic upgrade head` exits 0 as a no-op on `mokama_test`
+- Base commit: `288b1d9` (= `origin/main`, the merged Prompt 00 work)
+- Pull request: opened against `main`, **not merged by the agent**
+- Migration revision: **`0001_idempotency_keys`** (`down_revision = None`)
+- Tables created: `idempotency_keys` **only** — infrastructure, not business schema
+
+## What Prompt 02 inherits (read this before writing a migration)
+
+1. `idempotency_keys` already exists at revision `0001_idempotency_keys`.
+   **Do not recreate it.** Prompt 02's first migration sets
+   `down_revision = "0001_idempotency_keys"`.
+2. `app/db/models/idempotency.py` is the model; `app/db/base.py` holds the shared
+   metadata/declarative base. Import new models from `app/db/models/__init__.py`.
+3. `tests/integration/test_migrations.py` asserts that the schema Prompt 01 owns
+   is exactly `{idempotency_keys, alembic_version}` and runs `alembic check` for
+   model/migration drift. Extend that test rather than weakening it.
+4. Two registered `future_contract` tests in
+   `tests/integration/test_durable_key_contract.py` **skip today**. Un-skip them
+   when `payment_operations`, `escrow_release_operations` and `outbox_events`
+   exist. This is a required gate for Prompts 13 and 14.
+5. `DURABLE_OPERATION_TABLES` in `app/core/idempotency.py` names those tables.
+   Keep the durable (never-expiring) operation key independent of the HTTP
+   idempotency record.
 
 ## Environment actually used
 Arena sandbox, Python 3.11.2, PostgreSQL 16.16 (npm embedded, `scripts/sandbox_services.sh`),
@@ -37,6 +54,26 @@ or simply `make sandbox-up` then `make test-sandbox`.
 ## Commands run and results (raw, this session)
 
 ```text
+$ make ci-tests            # the three gates CI runs, against real PG 16 + Redis 6.2
+--- gate 1: integration suite must execute ---   PASS
+--- gate 2: unit tests ---                       PASS
+--- gate 3: full suite with coverage floor ---   PASS
+TOTAL 1810 137 368 53 91%
+Required test coverage of 85% reached. Total coverage: 91.09%
+385 passed, 2 skipped in 25.73s
+
+$ .venv/bin/mypy            # declared scope: app, scripts, tests
+Success: no issues found in 81 source files
+
+$ .venv/bin/ruff check app tests scripts      -> All checks passed!
+$ .venv/bin/ruff format --check app tests scripts -> 80 files already formatted
+$ .venv/bin/pip-audit -r requirements.lock    -> No known vulnerabilities found
+$ .venv/bin/python scripts/check_docs.py      -> All 9 documentation checks passed
+$ .venv/bin/python -m alembic upgrade head    -> 0001_idempotency_keys (head)
+$ .venv/bin/python -m alembic downgrade base  -> schema removed completely
+$ .venv/bin/python -m alembic check           -> No new upgrade operations detected
+
+--- Prompt 00 figures, kept for history ---
 $ .venv/bin/python -m pytest -q --cov=app --cov-fail-under=85
 TOTAL 600 62 102 11 89%
 Required test coverage of 85% reached. Total coverage: 88.75%
@@ -148,7 +185,9 @@ Unchanged on purpose: `docs/CAPABILITY_REPORT.md` (historical evidence),
 
 ## Open issues and limitations
 
-1. **CI is green** (run 48018653166: py3.11, py3.12, audit, workflow syntax).
+1. **Prompt 01 CI result** is recorded in the session report for the exact final
+   SHA. Prompt 00's run 48018653166 (py3.11, py3.12, audit, workflow syntax) was
+   green and is kept for history.
    Two defects were caught by CI and fixed: an environment-dependent
    configuration test, and a lockfile check that required the running interpreter
    to match the lock header. Log *blob* download is blocked by this sandbox's
@@ -158,9 +197,10 @@ Unchanged on purpose: `docs/CAPABILITY_REPORT.md` (historical evidence),
 2. **Docker unverified.** Dockerfile and compose are consistency-checked, never
    built. `docker build` and `docker compose up` are outstanding on the owner's
    machine or CI.
-3. **No coverage gate in CI yet.** Local coverage is 88%; Part K3 requires 85%
-   for services and 100% of state-transition tables. Enforcing thresholds belongs
-   with the modules that create them.
+3. **Coverage floor enforced**: `--cov-fail-under=85` in CI and in `make
+   coverage`; measured 91.09%. `app/db/migrations/env.py` is omitted because
+   Alembic executes it in a subprocess — the migrations are covered instead by
+   `tests/integration/test_migrations.py`.
 4. **Scheduler/worker/outbox are placeholders** and report `not_implemented`.
    They must not be described as working background processing.
 5. **Redis-py is 5.3.1** because ARQ 0.28 requires `redis<6` (D-00-02). Server
@@ -169,14 +209,23 @@ Unchanged on purpose: `docs/CAPABILITY_REPORT.md` (historical evidence),
    and by avoiding 3.12-only syntax; the sandbox only has 3.11.2.
 7. **Provider, legal and language gates unchanged** (Part M9). No real SMS,
    payment or AI provider is reachable or approved.
+8. **Hindi and Odia catalogues are machine-generated and NOT human-reviewed.**
+   This is stated in `docs/DECISIONS.md`, in the catalogue files and in the i18n
+   tests. They must be reviewed by a native speaker before any launch.
+9. **Redis 7 was not executed here** — only Redis 6.2.14 is available in this
+   sandbox. The Lua uses only commands present in both, and the scripts avoid
+   7-only flags; CI does not cover a Redis 7 service either.
+10. **`docker build` / `compose up` NOT RUN** (no Docker in Arena) and **production
+    deployment NOT VERIFIED** at any point in this session.
 
 ## Blockers
-None for Prompt 00. Prompt 01 is unblocked once this PR is reviewed:
-it owns the rest of `app/core/*` (clock, unit of work, idempotency, rate limit,
-masking, i18n, pagination) and the complete Part C5 variable matrix.
+None for Prompt 01. The pull request awaits owner review; the agent must not
+merge it.
 
 ## Next task
-Await owner review of this PR. Do not start Prompt 01 in this session.
+Await owner review of the Prompt 01 pull request. **Do not start Prompt 02 in this
+session.** Prompt 02 owns the business schema and sets its first migration's
+`down_revision` to `0001_idempotency_keys`.
 
 ## Pre-merge review (2026-12-08)
 

@@ -214,3 +214,105 @@ review added the coverage that would have caught them.
 - Migration on empty + previous-version upgrade: **Prompt 02**.
 - Real MinIO contract test: **Prompt 23** (CI/staging, not Arena).
 - `docker build` + `compose up`: **owner machine or CI**; must not be marked verified in Arena.
+
+## Prompt 01 — Core platform (2026-12-08, Arena sandbox)
+
+Branch `arena/73cd857f-mokama-v1`, base `288b1d9`. Scope: `app/core/*` plus the
+shared test foundation. **No** business logic, business table or business
+endpoint.
+
+### Preflight — PASS
+`origin/main` = `288b1d9` (Prompt 00 merge) is an ancestor of the branch;
+reviewed head `14cb54f`; tree clean at start. PostgreSQL 16.16 and Redis 6.2.14
+up via `scripts/sandbox_services.sh`.
+
+### Gate matrix
+
+| Gate | Command | Result |
+|---|---|---|
+| Fixtures/types | `ruff check app tests scripts` | **PASS** |
+| Formatting | `ruff format --check app tests scripts` | **PASS** (80 files) |
+| Strict typing | `mypy` (declared scope: `app`, `scripts`, `tests`) | **PASS** (81 files) |
+| Typing (CI form) | `mypy app` | **PASS** (50 files) |
+| Integration gate | `pytest -m integration` | **PASS** |
+| Unit gate | `pytest -m unit` | **PASS** |
+| Full + coverage | `pytest --cov=app --cov-fail-under=85` | **PASS — 91.09%** |
+| Migration upgrade | `alembic upgrade head` on empty DB | **PASS** |
+| Migration downgrade | `alembic downgrade base` | **PASS** (schema fully removed) |
+| Migration drift | `alembic check` | **PASS** (no pending changes) |
+| Dependency audit | `pip-audit -r requirements.lock` | **PASS** (no known vulns) |
+| Docs consistency | `scripts/check_docs.py` | **PASS** (9 checks) |
+| CI workflow shape | `scripts/validate_ci_workflow.py` | **PASS** |
+| Docker config shape | `scripts/validate_docker_config.py` | **PASS** (syntax only) |
+| GitHub CI | push, then `gh run watch` | see PR / final SHA |
+| `docker build` / `compose up` | — | **NOT RUN** (no Docker in Arena) |
+| Production deployment | — | **NOT VERIFIED** |
+
+### Test inventory — 385 passed, 2 skipped
+
+| Suite | Tests | Covers |
+|---|---|---|
+| `tests/unit/test_config_c5.py` | 45 | all 37 C5 variables, production guards |
+| `tests/unit/test_config_safeguards.py` | 22 | Prompt 00 safeguards (preserved) |
+| `tests/unit/test_errors_envelope.py` | 31 | envelope shape, no secret leakage |
+| `tests/unit/test_i18n.py` | 25 | en/hi/or key parity, no human-review claim |
+| `tests/unit/test_clock_pagination_security.py` | 51 | clock, cursors, Argon2id, randomness |
+| `tests/unit/test_log_masking.py` | 21 | nested redaction incl. exception payloads |
+| `tests/unit/test_redaction.py` | 19 | DSN/URL/PII masking (Prompt 00) |
+| `tests/integration/test_uow_postgres.py` | 19 | transaction semantics on real PostgreSQL |
+| `tests/integration/test_idempotency_postgres.py` | 30 | reservation, fencing, replay, crashes |
+| `tests/integration/test_ratelimit_redis.py` | 18 | sliding window, concurrency, outage |
+| `tests/integration/test_ratelimit_dependency.py` | 6 | FastAPI dependency path, headers, 503 |
+| `tests/integration/test_error_handlers.py` | 15 | every handler stamps `X-Request-ID` |
+| `tests/integration/test_migrations.py` | 9 | upgrade/downgrade/drift/constraints |
+| `tests/integration/test_durable_key_contract.py` | 2 skipped | `future_contract` (Prompt 02/13 tables) |
+| remaining Prompt 00 suites | 64 | unchanged |
+
+The 2 skips are deliberate and registered: they can only run once Prompt 02 and
+Prompt 13 create the operation tables.
+
+### Concurrency and crash evidence
+
+- **Idempotency:** two simultaneous `reserve` calls on the same key produce one
+  `ACQUIRED` and one `IN_PROGRESS`; the loser cannot complete; a reclaimed
+  reservation rejects the stale owner's `complete`/`release`; a crash after
+  reservation is recoverable by lease expiry; replay returns the stored body with
+  `Set-Cookie` stripped.
+- **Rate limiting:** 20 parallel requests against a limit of 5 admit exactly 5;
+  boundary test yields T,T,T,F with `Remaining` 2,1,0,0 and `Retry-After` 60; a
+  dead Redis (port 6399) yields 503 `RATE_LIMIT_UNAVAILABLE` on a fail-closed
+  policy and degrades only on `public_read` when both settings opt out.
+- **Uniqueness:** `test_counter_grows_with_each_request` pins the regression where
+  a fixed ZSET member made the limit never fire.
+
+### Order independence
+
+The full suite was run three times in different file orders (default; migrations
+last; migrations first) → **385 passed, 2 skipped** every time. This caught a
+real leak: a test-only scratch table was created but never dropped, which broke
+the migration tests whenever they ran afterwards. It is now fixture-scoped.
+
+### Security findings
+
+| # | Finding | Severity | Status |
+|---|---|---|---|
+| 1 | `dict_tracebacks` logged frame **locals** (plaintext secrets, tokens) | High | **Fixed** — scrubbed from the event |
+| 2 | stdlib-formatted messages (`... password hunter2`) bypassed key masking | High | **Fixed** — inline label scrub |
+| 3 | Rate limiter never fired (fixed ZSET member) | High | **Fixed** + regression test |
+| 4 | Unhandled 500 had an empty `request_id`; body/header could disagree | Medium | **Fixed** — scope-pinned id |
+| 5 | A test leaked a scratch table into the schema | Low | **Fixed** — fixture-scoped |
+
+Not fixed here (out of scope, recorded for later prompts): Hindi/Odia catalogue
+strings are machine-generated and **not** human-reviewed; payment webhooks and
+durable financial recovery must not rely on Redis rate limiting alone (Prompts
+13–14); `docker build`/`compose up` and a real MinIO contract test remain
+unverified in Arena.
+
+### Remaining limitations
+
+- `app/db/migrations/env.py` is excluded from coverage: Alembic runs it in a
+  subprocess and pytest can never import it. The migrations themselves are
+  covered by `tests/integration/test_migrations.py`.
+- Redis 7 compatibility is by code inspection and Lua API choice; only Redis
+  6.2.14 is available in this sandbox.
+- Python 3.12 is exercised by CI, not in this sandbox (3.11.2).
