@@ -1,0 +1,22 @@
+{
+  "language": "en",
+  "messages": {
+    "error.bad_request": "The request could not be processed.",
+    "error.conflict": "The request conflicts with the current state.",
+    "error.external_call_in_transaction": "The request could not be completed safely.",
+    "error.forbidden": "You do not have permission to perform this action.",
+    "error.idempotency_conflict": "This Idempotency-Key was already used with a different request. Use a new key for a new operation.",
+    "error.idempotency_in_progress": "An identical request is still being processed.",
+    "error.internal": "An unexpected error occurred.",
+    "error.invalid_cursor": "This page link is no longer valid. Start again from the first page.",
+    "error.invalid_state_transition": "That state change is not allowed.",
+    "error.not_found": "The requested resource was not found.",
+    "error.provider_error": "A dependent service could not complete the request.",
+    "error.rate_limit_unavailable": "Request protection is temporarily unavailable.",
+    "error.rate_limited": "Too many requests. Please try again shortly.",
+    "error.service_unavailable": "The service is temporarily unavailable.",
+    "error.transaction_conflict": "The request could not be completed atomically.",
+    "error.unauthorized": "Authentication is required.",
+    "error.validation_failed": "Request validation failed."
+  }
+}
