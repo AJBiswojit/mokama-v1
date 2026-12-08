@@ -138,7 +138,7 @@ health: ## Curl liveness and readiness from a running API
 
 # ----------------------------------------------------------- migrations ------
 .PHONY: migrate
-migrate: ## Apply Alembic migrations (DATABASE_URL)
+migrate: ## Apply Alembic migrations (MIGRATION_DATABASE_URL, falling back to DATABASE_URL)
 	$(RUN) -m alembic upgrade head
 
 .PHONY: makemigrations

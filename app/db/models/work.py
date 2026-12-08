@@ -1,0 +1,279 @@
+"""Daily and hourly work, attendance, consented wage proposals and events."""
+
+from __future__ import annotations
+
+import datetime as dt
+import uuid
+from typing import Any
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    Date,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.db.base import Base
+from app.db.models.common import CreatedAt, Timestamped, UUIDPrimaryKey
+from app.db.models.enums import (
+    SessionStatus,
+    WageProposalKind,
+    WageProposalStatus,
+    WorkActor,
+    WorkPaymentState,
+    WorkStatus,
+    enum_check,
+)
+
+
+class WorkDay(UUIDPrimaryKey, Timestamped, Base):
+    __tablename__ = "work_days"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["assignment_id", "job_id"],
+            ["booking_assignments.id", "booking_assignments.job_id"],
+            name="assignment_job",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint("assignment_id", "work_date"),
+        UniqueConstraint("id", "assignment_id"),
+        CheckConstraint("agreed_wage_paise > 0", name="agreed_wage_positive"),
+        CheckConstraint("scheduled_end_at > scheduled_start_at", name="schedule_positive"),
+        enum_check(WorkStatus, column="status", name="status_valid"),
+        enum_check(WorkPaymentState, column="payment_state", name="payment_state_valid"),
+        enum_check(WorkActor, column="arrival_confirmed_by", name="arrival_confirmed_by_valid"),
+        enum_check(WorkActor, column="approved_by", name="approved_by_valid"),
+        Index("ix_work_days_assignment_status", "assignment_id", "status"),
+        Index("ix_work_days_date_status", "work_date", "status"),
+        Index("ix_work_days_payment_state", "payment_state"),
+    )
+
+    assignment_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    job_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    work_date: Mapped[dt.date] = mapped_column(Date, nullable=False)
+    scheduled_start_at: Mapped[dt.datetime] = mapped_column(nullable=False)
+    scheduled_end_at: Mapped[dt.datetime] = mapped_column(nullable=False)
+    agreed_wage_paise: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, server_default="SCHEDULED")
+    payment_state: Mapped[str] = mapped_column(String(32), nullable=False, server_default="NOT_DUE")
+    worker_arrived_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    arrival_confirmed_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    arrival_confirmed_by: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    worker_notified_absence: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    work_finished_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    approved_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    approved_by: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    wage_adjustment_paise: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default="0"
+    )
+    completion_outcome: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    response_overdue: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+
+
+class HourlySession(UUIDPrimaryKey, Timestamped, Base):
+    __tablename__ = "hourly_sessions"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["assignment_id", "job_id"],
+            ["booking_assignments.id", "booking_assignments.job_id"],
+            name="assignment_job",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint("assignment_id"),
+        UniqueConstraint("id", "assignment_id"),
+        CheckConstraint("scheduled_end_at > scheduled_start_at", name="schedule_positive"),
+        CheckConstraint("max_minutes > 0", name="max_minutes_positive"),
+        CheckConstraint("rate_per_hour_paise > 0", name="rate_per_hour_positive"),
+        CheckConstraint(
+            "worked_minutes IS NULL OR worked_minutes >= 0", name="worked_minutes_nonnegative"
+        ),
+        CheckConstraint(
+            "approved_minutes IS NULL OR approved_minutes >= 0", name="approved_minutes_nonnegative"
+        ),
+        CheckConstraint("computed_amount_paise >= 0", name="computed_amount_nonnegative"),
+        CheckConstraint(
+            "final_amount_paise IS NULL OR final_amount_paise >= 0", name="final_amount_nonnegative"
+        ),
+        enum_check(SessionStatus, column="status", name="status_valid"),
+        enum_check(WorkPaymentState, column="payment_state", name="payment_state_valid"),
+        enum_check(WorkActor, column="approved_by", name="approved_by_valid"),
+        Index("ix_hourly_sessions_assignment_status", "assignment_id", "status"),
+        Index("ix_hourly_sessions_schedule", "scheduled_start_at", "status"),
+        Index("ix_hourly_sessions_payment_state", "payment_state"),
+    )
+
+    assignment_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    job_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    work_date: Mapped[dt.date] = mapped_column(Date, nullable=False)
+    scheduled_start_at: Mapped[dt.datetime] = mapped_column(nullable=False)
+    scheduled_end_at: Mapped[dt.datetime] = mapped_column(nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, server_default="SCHEDULED")
+    payment_state: Mapped[str] = mapped_column(String(32), nullable=False, server_default="NOT_DUE")
+    on_the_way_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    clock_in_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    clock_in_confirmed_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    clock_out_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    max_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
+    worked_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    rate_per_hour_paise: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    computed_amount_paise: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default="0"
+    )
+    approved_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    final_amount_paise: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    wage_adjustment_paise: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default="0"
+    )
+    approved_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    approved_by: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    completion_outcome: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    response_overdue: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+
+
+class WorkDayEvent(UUIDPrimaryKey, CreatedAt, Base):
+    __tablename__ = "work_day_events"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["work_day_id", "assignment_id"],
+            ["work_days.id", "work_days.assignment_id"],
+            name="work_day_assignment",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint("event_key"),
+        enum_check(WorkStatus, column="before_status", name="before_status_valid"),
+        enum_check(WorkStatus, column="after_status", name="after_status_valid"),
+        enum_check(WorkActor, column="actor_type", name="actor_type_valid"),
+        Index("ix_work_day_events_work_day_created", "work_day_id", "created_at"),
+        Index("ix_work_day_events_assignment", "assignment_id"),
+    )
+
+    work_day_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    assignment_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    event_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    before_status: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    after_status: Mapped[str] = mapped_column(String(24), nullable=False)
+    actor_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    actor_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class HourlySessionEvent(UUIDPrimaryKey, CreatedAt, Base):
+    __tablename__ = "hourly_session_events"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["session_id", "assignment_id"],
+            ["hourly_sessions.id", "hourly_sessions.assignment_id"],
+            name="session_assignment",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint("event_key"),
+        enum_check(SessionStatus, column="before_status", name="before_status_valid"),
+        enum_check(SessionStatus, column="after_status", name="after_status_valid"),
+        enum_check(WorkActor, column="actor_type", name="actor_type_valid"),
+        Index("ix_hourly_session_events_session_created", "session_id", "created_at"),
+        Index("ix_hourly_session_events_assignment", "assignment_id"),
+    )
+
+    session_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    assignment_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    event_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    before_status: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    after_status: Mapped[str] = mapped_column(String(24), nullable=False)
+    actor_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    actor_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class WageProposal(UUIDPrimaryKey, Timestamped, Base):
+    __tablename__ = "wage_proposals"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["work_day_id", "assignment_id"],
+            ["work_days.id", "work_days.assignment_id"],
+            name="work_day_assignment",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["session_id", "assignment_id"],
+            ["hourly_sessions.id", "hourly_sessions.assignment_id"],
+            name="session_assignment",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint("num_nonnulls(work_day_id, session_id) = 1", name="exactly_one_work_unit"),
+        CheckConstraint("amount_paise > 0", name="amount_positive"),
+        enum_check(WageProposalKind, column="kind", name="kind_valid"),
+        enum_check(WageProposalStatus, column="status", name="status_valid"),
+        Index("ix_wage_proposals_status_expiry", "status", "expires_at"),
+        Index("ix_wage_proposals_assignment", "assignment_id"),
+    )
+
+    assignment_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    work_day_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
+    session_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
+    proposed_by: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    amount_paise: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="PENDING")
+    expires_at: Mapped[dt.datetime] = mapped_column(nullable=False)
+    responded_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    responded_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+    )
+
+
+class ArrivalCheck(UUIDPrimaryKey, CreatedAt, Base):
+    __tablename__ = "arrival_checks"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["work_day_id", "assignment_id"],
+            ["work_days.id", "work_days.assignment_id"],
+            name="work_day_assignment",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["session_id", "assignment_id"],
+            ["hourly_sessions.id", "hourly_sessions.assignment_id"],
+            name="session_assignment",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint("num_nonnulls(work_day_id, session_id) = 1", name="exactly_one_work_unit"),
+        CheckConstraint("distance_m >= 0", name="distance_nonnegative"),
+        Index("ix_arrival_checks_assignment", "assignment_id"),
+    )
+
+    assignment_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    work_day_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
+    session_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
+    distance_m: Mapped[int] = mapped_column(Integer, nullable=False)
+    within_radius: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    captured_at: Mapped[dt.datetime] = mapped_column(nullable=False)
+    result_evidence: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+
+
+__all__ = [
+    "ArrivalCheck",
+    "HourlySession",
+    "HourlySessionEvent",
+    "WageProposal",
+    "WorkDay",
+    "WorkDayEvent",
+]
