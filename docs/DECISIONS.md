@@ -452,3 +452,16 @@ record** (a dict carrying ``loc``, ``msg`` and ``type``). Scoping the rule to th
 shape matters: keying on the name alone would redact ordinary payloads that happen
 to use an ``input`` field. `loc`, `type` and `msg` are preserved, so support can
 still see which field failed and why.
+
+### D-01-19 — Translation placeholders are part of the i18n contract
+
+The key sets of `en`/`hi`/`or` were already enforced as identical, but nothing
+checked the *placeholders inside* each message. A translation that drops `{count}`
+ships a sentence with a hole in it, and one that invents `{n}` raises at format
+time, in that language only - the hardest place to notice.
+
+The catalogue check now compares the placeholder set per key. No shipped message
+uses a placeholder yet, so a second test pins the comparison itself against a
+synthetic catalogue pair; without it the first test would pass even if the
+comparison were broken. The `hi`/`or` strings remain machine-generated and are
+still marked **not human-reviewed**.

@@ -11,6 +11,7 @@ string.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,28 @@ from app.core.i18n import (
 
 MESSAGES_DIR = Path(__file__).resolve().parents[2] / "app" / "core" / "messages"
 
+#: ``{name}`` style substitution slots used by ``t()``.
+_PLACEHOLDER = re.compile(r"\{(\w+)\}")
+
+
+def _placeholder_mismatches(loaded: dict[str, dict[str, str]]) -> list[str]:
+    """Return one message per key whose placeholder set differs from English."""
+    extracted = {
+        language: {key: set(_PLACEHOLDER.findall(value)) for key, value in messages.items()}
+        for language, messages in loaded.items()
+    }
+    reference = extracted[DEFAULT_LANGUAGE]
+    problems: list[str] = []
+    for language in SUPPORTED_LANGUAGES[1:]:
+        for key, expected in reference.items():
+            actual = extracted[language].get(key, set())
+            if actual != expected:
+                problems.append(
+                    f"{language}:{key} uses placeholders {sorted(actual)}, "
+                    f"English uses {sorted(expected)}"
+                )
+    return problems
+
 
 def test_three_languages_are_shipped() -> None:
     assert SUPPORTED_LANGUAGES == ("en", "hi", "or")
@@ -44,6 +67,36 @@ def test_every_catalogue_has_the_identical_key_set() -> None:
         extra = set(loaded[language]) - reference
         assert not missing, f"{language} is missing: {sorted(missing)}"
         assert not extra, f"{language} has unknown keys: {sorted(extra)}"
+
+
+def test_every_translation_uses_the_same_placeholders() -> None:
+    """Identical keys are not enough: the *placeholders* must match too.
+
+    A translation that drops ``{count}`` renders "3 attempts" as a sentence with a
+    hole in it, and one that invents ``{n}`` raises at format time - in the user's
+    language only, which is the hardest place to notice.
+    """
+    mismatches = _placeholder_mismatches(catalogues())
+    assert not mismatches, "\n".join(mismatches)
+
+
+def test_placeholder_comparison_actually_detects_a_drift() -> None:
+    """Guards the guard: the catalogue check must not pass vacuously.
+
+    No shipped message uses a placeholder *today*, so the test above would pass
+    even if the comparison were broken. This pins the comparison itself against a
+    synthetic pair of catalogues: one key with a dropped slot, one with an invented
+    slot, and one that legitimately differs.
+    """
+    synthetic = {
+        "en": {"a.ok": "fine", "b.count": "{count} attempts", "c.phone": "OTP to {phone}"},
+        "hi": {"a.ok": "ठीक", "b.count": "प्रयास", "c.phone": "OTP {phone} {extra}"},
+        "or": {"a.ok": "ଠିକ୍", "b.count": "{count} ପ୍ରୟାସ", "c.phone": "OTP {phone}"},
+    }
+    mismatches = _placeholder_mismatches(synthetic)
+    assert len(mismatches) == 2, mismatches
+    assert any("hi:b.count" in line for line in mismatches)
+    assert any("hi:c.phone" in line for line in mismatches)
 
 
 def test_no_catalogue_value_is_empty_or_identical_to_its_key() -> None:

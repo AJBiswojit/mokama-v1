@@ -393,8 +393,8 @@ SQLAlchemy `commit` events (state-only assertions cannot see a double commit).
 | ruff check + format | **PASS** (82 files) |
 | mypy, declared scope | **PASS** (81 files) |
 | `pytest -m integration` | **PASS** — 139 passed, 2 skipped |
-| `pytest -m unit` | **PASS** — 279 passed |
-| full suite + coverage floor | **PASS** — 418 passed, 2 skipped, **91.24%** |
+| `pytest -m unit` | **PASS** — 284 passed |
+| full suite + coverage floor | **PASS** — 423 passed, 2 skipped, **91.03%** |
 | migration upgrade/downgrade/check | **PASS** |
 | pip-audit | **PASS** (no known vulnerabilities) |
 | docs / CI-shape / Docker-shape | **PASS** |
