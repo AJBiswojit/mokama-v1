@@ -29,22 +29,28 @@ is kept as a record, but its "open" wording is superseded.
 
 ### CI status
 
-- First run on `1f19bce` failed 10 migration tests on py3.11 and py3.12. Cause: the
-  fresh-database fixtures ran `CREATE DATABASE`, which needs CREATEDB. The fix
-  (`a8450ff`) resets the owned `mokama_migrations_test` in place. See
-  `docs/PROGRESS.md`, "Prompt 03 — evidence".
-- Final head: see the PR. CI on the exact head is green for py3.11, py3.12,
-  dependency audit and workflow syntax. Job logs were not retrievable from the
-  sandbox.
-- Redis 7 (the CI version) has not been run locally. Local runs use Redis 6.2.
+- First run on `1f19bce` (run 48103296077) failed 10 migration tests on py3.11 and
+  py3.12. Confirmed defect: the fresh-database fixtures ran `CREATE DATABASE`, which
+  needs CREATEDB. Reproduced locally under a non-CREATEDB role. The fix (`a8450ff`)
+  resets the owned `mokama_migrations_test` in place. The historical CI cause is not
+  confirmed: the CI service role was a superuser, and CI logs are not retrievable from
+  the sandbox. See `docs/PROGRESS.md`, "Prompt 03 — evidence".
+- Under the restricted role on the current tree: 35 passed, 1 failed. The failure is
+  `test_runtime_database_role_is_real_restricted_and_non_owner`, which needs CREATEROLE
+  (a Prompt 02 test). Known limitation.
+- Final head: see the PR. CI on the exact head is the required gate.
+- Redis 7 (the CI version) and Python 3.12 have not been run locally. Local runs use
+  Redis 6.2.14 and Python 3.11.2.
 
-### Known gaps (not verified)
+### Known gaps
 
-- Not yet covered: `is_active`/`sort_order` on trades and categories; the settings
-  DB-failure path; importer advisory-lock serialisation under concurrency; a
-  data-bearing 0005 downgrade success path (the refusal path is tested); a grant
-  comparison with 0003; the prod-refusal test asserts the exit code only.
+- Odia names are NULL on all 15 seeded trades and all 10 seeded employer categories.
+  Hindi names are NULL on all 10 employer categories. Until these are supplied, a
+  downgrade to 0004 is refused by design.
+- `PROVIDER_MAX_HOLD_DAYS` must reject NULL before ESCROW is enabled. Not enforced
+  yet. Prompts 13 and 14.
 - `HOLD_BUFFER_DAYS` = 5 is flagged unverified.
+- Two `PaymentMode` enums remain (D-03-15).
 
 ### Production geography is INCOMPLETE
 
