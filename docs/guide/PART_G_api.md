@@ -1,3 +1,5 @@
+> V3: read [Part M](PART_M_v3_contracts.md) alongside this part. It supersedes conflicting legacy wording.
+
 # PART G: API SURFACE
 
 All paths are under `/api/v1`. "Auth" column: **P** public, **U** logged-in user, **W** worker role, **E** employer role, **A** admin (with admin role noted).
@@ -129,3 +131,11 @@ All paths are under `/api/v1`. "Auth" column: **P** public, **U** logged-in user
 | Data requests | GET queue; POST complete | super_admin |
 | AI | GET /admin/ai/usage; POST /admin/disputes/{id}/ai-summary | moderator+ |
 | Ops | GET /healthz, /readyz, /metrics | internal |
+
+## G9. V3 APIs (normative contracts in Part M)
+- External payment declarations and confirm/contest for day/session; see M4.
+- GET /payments/tranches/{id} exposes order readiness and independent operations (authorized parties only).
+- POST /me/honour/events/{id}/appeals; admin list/review.
+- POST /me/reports; GET /me/reports; POST/DELETE /me/blocks/{user_id}; admin report queue/decision.
+- GET /me/jobs includes assignment, work and settlement dimensions.
+- All state mutations require idempotency and ownership.

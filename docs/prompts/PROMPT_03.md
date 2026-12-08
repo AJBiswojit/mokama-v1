@@ -1,5 +1,6 @@
 <!-- Session wrapper: see docs/SESSION_TEMPLATE.md -->
 **Files to read first (only these, not the whole guide):**
+- `docs/guide/PART_M_v3_contracts.md`
 - `docs/MASTER_CONTEXT.md`
 - `docs/SANDBOX.md`
 - `docs/guide/PART_D_database.md`
@@ -24,3 +25,7 @@ BUILD
 
 TESTS: importer idempotency, endpoint filtering, ETag 304, settings cache refresh, ref/config shape.
 ```
+
+
+## V3 mandatory acceptance criteria
+Validate location hierarchy; no invented official reference data; seed M defaults. Treat Part M as binding and superseding any conflicting legacy instruction above. Add specific tests for this prompt; record evidence and future dependencies in docs/PROGRESS.md.

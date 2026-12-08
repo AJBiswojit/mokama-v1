@@ -54,7 +54,9 @@ start_redis() {
       --dir /tmp --pidfile "$REDIS_PID" --logfile "$REDIS_LOG" --save "" --appendonly no >/dev/null
     sleep 0.5
   fi
-  echo "redis: $("$SVC_VENV/bin/redis-cli" -p "$REDIS_PORT" ping) on 127.0.0.1:$REDIS_PORT"
+  local reply; reply="$("$SVC_VENV/bin/redis-cli" -h 127.0.0.1 -p "$REDIS_PORT" ping)"
+  [[ "$reply" == PONG ]] || { echo "Redis not ready" >&2; return 1; }
+  echo "redis: $reply on 127.0.0.1:$REDIS_PORT"
 }
 
 case "${1:-start}" in
@@ -65,6 +67,7 @@ case "${1:-start}" in
           "$SVC_VENV/bin/redis-cli" -p "$REDIS_PORT" ping || true ;;
   env)    echo "export DATABASE_URL=postgresql+asyncpg://postgres@127.0.0.1:$PG_PORT/mokama_test"
           echo "export DEV_DATABASE_URL=postgresql+asyncpg://postgres@127.0.0.1:$PG_PORT/mokama_dev"
-          echo "export REDIS_URL=redis://127.0.0.1:$REDIS_PORT/0" ;;
+          echo "export REDIS_URL=redis://127.0.0.1:$REDIS_PORT/1"
+          echo "export DEV_REDIS_URL=redis://127.0.0.1:$REDIS_PORT/0" ;;
   *) echo "usage: $0 start|stop|status|env"; exit 1 ;;
 esac

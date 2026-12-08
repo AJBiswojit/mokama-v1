@@ -4,7 +4,7 @@ Read this fully at the start of EVERY session. These rules apply to all work in 
 
 The full requirements are in docs/guide/ (split by part letter). Each prompt file in docs/prompts/ names the guide files it needs.
 
-If an instruction is missing or unclear, write your assumption in docs/DECISIONS.md and continue. Never silently invent product rules.
+Minor implementation assumptions may be documented and implemented. Money, wages, penalties, safety, privacy, eligibility and permissions require an explicit owner decision; block only the affected task. V3 contracts in docs/guide/PART_M_v3_contracts.md govern all modules.
 
 ---
 
@@ -21,19 +21,19 @@ TECH STACK (do not change without asking)
 - Docker and docker-compose for local run
 
 HARD RULES
-1. The source of truth for requirements is docs/BUILD_GUIDE.md. Read the sections named in the task. If something is missing or unclear, write your assumption in docs/DECISIONS.md and continue. Do not invent product rules silently.
+1. The source of truth for requirements is docs/guide/ (canonical modular requirements). Read the sections named in the task. Apply the decision policy above; never silently invent product rules.
 2. Layering: routers (HTTP only) -> services (business rules, transactions) -> repositories (SQL). No business logic in routers. No SQL in services except through repositories.
 3. Money is stored as integer paise (BIGINT). Never use floats for money. Currency is INR only.
 4. All timestamps are timestamptz in UTC. Time must come from an injectable Clock so tests can move time.
 5. No state in process memory. Anything shared (OTP, rate limits, sessions, realtime) lives in Redis or PostgreSQL. The app must run correctly with 2+ instances.
 6. Every state change goes through a state-machine function that checks the allowed transition, locks the row (SELECT ... FOR UPDATE), writes an event row, and is idempotent.
 7. Every endpoint that moves money or changes a job state accepts an Idempotency-Key header and is safe to retry.
-8. Every external call (SMS, payment provider, AI) goes through an interface with a real adapter and a fake adapter. Tests use fakes only. External calls never happen inside an open database transaction; use the transactional outbox pattern.
+8. Every external call (SMS, payment provider, AI) goes through an interface with a real adapter and a fake adapter. Default tests use fakes for external providers; explicitly gated staging contract tests use sandbox credentials. External calls never happen inside an open database transaction; use the transactional outbox pattern.
 9. No promise without an engine: if a message or API says "will happen automatically", there must be a scheduled action, a handler and a test.
 10. Never log secrets, OTPs, tokens, full phone numbers, or bank details. Mask phone numbers as +91XXXXXX1234 in logs.
 11. All input is validated by Pydantic. All errors use the standard error envelope: {"error": {"code": "...", "message": "...", "details": {...}, "request_id": "..."}}.
 12. Every admin action writes to the audit log with who, what, why (reason is mandatory for sensitive actions), before and after.
-13. Write tests with the code. A task is not done until tests pass, ruff and mypy are clean, and migrations apply cleanly on an empty database.
+13. Write tests with the code. A task is not done until the applicable module gate passes, ruff and mypy are clean, and migrations apply cleanly on an empty database.
 
 DEFINITION OF DONE FOR EVERY TASK
 - Code, migrations, tests, and OpenAPI docs are complete.

@@ -1,5 +1,6 @@
 <!-- Session wrapper: see docs/SESSION_TEMPLATE.md -->
 **Files to read first (only these, not the whole guide):**
+- `docs/guide/PART_M_v3_contracts.md`
 - `docs/MASTER_CONTEXT.md`
 - `docs/SANDBOX.md`
 - `docs/guide/PART_A_read_first.md`
@@ -40,3 +41,7 @@ TESTS: expiry, single use, attempt cap, cooldown, hourly caps, fallback order (f
 ```
 
 **Done when:** a worker can register by OTP in the test client, refresh, log out, and the old refresh token no longer works.
+
+
+## V3 mandatory acceptance criteria
+Atomic OTP, access-session checks, phone recovery and role-aware account status per M7. Treat Part M as binding and superseding any conflicting legacy instruction above. Add specific tests for this prompt; record evidence and future dependencies in docs/PROGRESS.md.

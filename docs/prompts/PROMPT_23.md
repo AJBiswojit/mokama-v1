@@ -1,5 +1,6 @@
 <!-- Session wrapper: see docs/SESSION_TEMPLATE.md -->
 **Files to read first (only these, not the whole guide):**
+- `docs/guide/PART_M_v3_contracts.md`
 - `docs/MASTER_CONTEXT.md`
 - `docs/SANDBOX.md`
 - `docs/guide/PART_L_deployment.md`
@@ -22,3 +23,7 @@ BUILD
 7. Capacity notes: connection pool sizes, worker concurrency, expected load for the first 10,000 users, and when to scale what.
 8. A pre-launch checklist in docs/LAUNCH_CHECKLIST.md covering legal (privacy notice text reviewed by a lawyer, terms of service, payment structure reviewed by a CA), SMS sender/template registration, provider KYC for the company, support contact, and admin staffing for approvals and disputes.
 ```
+
+
+## V3 mandatory acceptance criteria
+M9 release gates, pilot cost cap and support runbooks; prove staging before launch. Treat Part M as binding and superseding any conflicting legacy instruction above. Add specific tests for this prompt; record evidence and future dependencies in docs/PROGRESS.md.

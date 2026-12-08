@@ -1,5 +1,6 @@
 <!-- Session wrapper: see docs/SESSION_TEMPLATE.md -->
 **Files to read first (only these, not the whole guide):**
+- `docs/guide/PART_M_v3_contracts.md`
 - `docs/MASTER_CONTEXT.md`
 - `docs/SANDBOX.md`
 - `docs/guide/PART_D_database.md`
@@ -28,3 +29,7 @@ BUILD
 
 TESTS: permission matrix, force-close money outcomes, delete blocked with pending money, maker-checker rules (same admin cannot approve their own request), settings validation and audit, stats correctness on a seeded dataset.
 ```
+
+
+## V3 mandatory acceptance criteria
+Maker-checker, appeals, safety reports/blocks and support queues per M6/M7. Treat Part M as binding and superseding any conflicting legacy instruction above. Add specific tests for this prompt; record evidence and future dependencies in docs/PROGRESS.md.

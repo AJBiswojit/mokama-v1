@@ -1,3 +1,5 @@
+> V3: read [Part M](PART_M_v3_contracts.md) alongside this part. It supersedes conflicting legacy wording.
+
 # PART F: ESCROW PAYMENT DESIGN
 
 ## F1. Principles
@@ -22,7 +24,7 @@
 - Day 1 is funded to book the job.
 - Day N+1 must be funded by `FUND_NEXT_DAY_BY` (default 20:00 IST on the evening before). Reminders at 18:00 and 19:30.
 - If Day N+1 is still unfunded at `start − 1 hour`, the day becomes `UNFUNDED`. The worker is free to skip it without penalty. The employer gets honour −2. If unfunded for 24 hours, the job is cancelled for the remaining days and finished days stay paid.
-- `hold_until` for a tranche = shift end + `HOLD_BUFFER_DAYS` (default 5: 1 day auto-approve + 3 days dispute window + 1 day buffer). **Check it against `PROVIDER_MAX_HOLD_DAYS`.** If the provider's limit is shorter, reduce the buffer and shorten the dispute window accordingly. Never promise users a window longer than the provider allows.
+- `hold_until` for a tranche = shift end + `HOLD_BUFFER_DAYS` (default 5: 1 day auto-approve + 3 days dispute window + 1 day buffer). **Check it against `PROVIDER_MAX_HOLD_DAYS`.** If the provider's limit is shorter, reject funding configurations that cannot meet the minimum approved review and resolution policy. Never promise users a window longer than the provider allows.
 - Refund and release must happen before `hold_until`. A warning timer fires 24 hours before.
 
 ## F3. Provider interface (Python)
@@ -60,14 +62,14 @@ class PaymentProvider(Protocol):
 2. `POST /jobs/{id}/funding/orders` (idempotent) creates `escrow_tranches` in `PENDING_FUNDING` with `funding_deadline`, plus an outbox event.
 3. Worker process calls `create_order`. Store `provider_order_id`. Return checkout parameters to the client.
 4. Employer pays on the provider's page or SDK (UPI and others).
-5. Webhook `payment.captured` arrives: verify signature, store in `payment_events`, then in one transaction: tranche → `FUNDED`, set `funded_at`, ledger posting P1, job → `BOOKED` if this is the first tranche, create `work_days` or session, schedule timers, notify both parties.
+5. Webhook `payment.captured` arrives: verify signature, store in `payment_events`, then in one transaction: tranche → `FUNDED`, set `funded_at`, ledger posting P1, job → `BOOKED` when the booking funding predicate is satisfied, create `work_days` or session, schedule timers, notify both parties.
 6. If the employer does nothing, `TRANCHE_FUNDING_EXPIRE` (30 minutes) expires the order. The employer may create a new order while the job funding window is still open.
 
 ### Release (worker gets paid)
 1. Trigger: employer approves, auto-approval timer, dispute decision, or compensation rule.
-2. In one transaction: lock tranche (must be `FUNDED`), tranche → `RELEASING`, set `released_to_worker_paise` target, outbox event `escrow.release_requested`.
+2. In one transaction: lock tranche and check available unreserved funds and dispute permissions, tranche → `RELEASING`, reserve the amount in an independent payment operation; confirmed totals remain unchanged, outbox event `escrow.release_requested`.
 3. Worker process calls `release`. On provider acknowledgement keep `RELEASING`.
-4. Webhook `release.settled` → tranche → `RELEASED` (or `PARTIALLY_RELEASED` with a refund of the rest), ledger postings P2/P3, notify worker "payment sent".
+4. Webhook `release.settled` → tranche → `RELEASED` (or `PARTIALLY_RELEASED` with a refund of the rest), ledger postings P2/P3 once per confirmed operation, notify worker "payment sent".
 5. If `release.failed`: keep `RELEASING`, retry, and after 3 failures put the tranche in the admin "stuck payments" queue.
 
 ### Refund (employer gets money back)
@@ -85,7 +87,7 @@ Employer funds a new `topup` tranche linked to the same work day or session. It 
 
 ## F5. Ledger postings
 
-Accounts: `EMPLOYER_PAID_IN`, `ESCROW_HELD`, `WORKER_PAYABLE`, `WORKER_PAID_OUT`, `EMPLOYER_REFUNDED`, `PLATFORM_FEE`, `GATEWAY_FEE`.
+Accounts: `EMPLOYER_PAID_IN`, `ESCROW_HELD`, `WORKER_PAYABLE`, `WORKER_PAID_OUT`, `EMPLOYER_REFUNDED`, `PLATFORM_FEE`, `GATEWAY_FEE`, `PLATFORM_FEE_CLEARING`.
 
 | Event | Debit | Credit |
 |---|---|---|
@@ -93,7 +95,7 @@ Accounts: `EMPLOYER_PAID_IN`, `ESCROW_HELD`, `WORKER_PAYABLE`, `WORKER_PAID_OUT`
 | P2 Release (A, platform fee F) | `ESCROW_HELD` A | `WORKER_PAYABLE` A−F, `PLATFORM_FEE` F |
 | P3 Payout confirmed | `WORKER_PAYABLE` A−F | `WORKER_PAID_OUT` A−F |
 | P4 Refund (R) | `ESCROW_HELD` R | `EMPLOYER_REFUNDED` R |
-| P5 Gateway fee (when provider reports it) | `GATEWAY_FEE` G | counter-account in your accounting export (not escrow) |
+| P5 Gateway fee (when provider reports it) | `GATEWAY_FEE` G | `PLATFORM_FEE_CLEARING` G (separate from wage escrow) |
 
 **Invariants (tested nightly and in property tests):**
 - Each `entry_group_id` balances (debits = credits).
@@ -103,10 +105,10 @@ Accounts: `EMPLOYER_PAID_IN`, `ESCROW_HELD`, `WORKER_PAYABLE`, `WORKER_PAID_OUT`
 
 ## F6. Webhook handling rules
 - Endpoint: `POST /api/v1/webhooks/payments/{provider}`. Public, no login, **signature required**. Read the raw body before parsing.
-- Store the event in `payment_events` first (unique on provider event id). If it already exists, return 200 and do nothing.
+- Store the event in `payment_events` first (unique on provider event id). If it already exists, return 200 and ensure pending processing remains recoverable.
 - Respond quickly (under 3 seconds). Process in the worker if heavy.
 - Process by **provider reference**, not by order of arrival. If an event arrives before your own API call returned, it must still work.
-- Unknown order or tranche: store as `ignored`, alert.
+- Unknown order or tranche: store as unresolved, retry matching and alert.
 - A payment that arrives after the tranche expired or the job moved on: auto-refund and notify, never silently keep it.
 - A paid amount different from the tranche amount: mark mismatch, refund, alert.
 
@@ -145,7 +147,7 @@ Accounts: `EMPLOYER_PAID_IN`, `ESCROW_HELD`, `WORKER_PAYABLE`, `WORKER_PAID_OUT`
 - GST and tax treatment of any fee: confirm with a chartered accountant before charging.
 
 ## F11. Mock provider (build this first)
-- In-memory plus database-backed behaviour that mimics the provider: creates orders, produces a fake checkout URL, and exposes `/dev/mock-provider/pay/{order_id}` (dev only) which fires a signed webhook to your own endpoint.
+- Database-backed behaviour that mimics the provider: creates orders, produces a fake checkout URL, and exposes `/dev/mock-provider/pay/{order_id}` (dev only) which fires a signed webhook to your own endpoint.
 - Supports configurable failures: slow, timeout, duplicate webhook, late webhook, payment failed, vendor KYC failed.
 - Enforces a **maximum hold** setting so you can test hold-expiry behaviour.
 - The full automated test suite uses the mock provider only.

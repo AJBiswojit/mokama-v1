@@ -1,3 +1,5 @@
+> V3: read [Part M](PART_M_v3_contracts.md) alongside this part. It supersedes conflicting legacy wording.
+
 # PART D: DATABASE DESIGN
 
 Notation: `col type [rules]`. All tables have `id uuid PK default gen_random_uuid()`, `created_at timestamptz default now()` and `updated_at timestamptz` unless stated otherwise. `FK` means foreign key. Add indexes on every FK and on the filters named below.
@@ -21,7 +23,7 @@ Notation: `col type [rules]`. All tables have `id uuid PK default gen_random_uui
 
 **worker_profiles** (one per user who has the worker role)
 - `user_id UNIQUE FK`
-- `full_name text NOT NULL`, `date_of_birth date NULL` (needed before hireable), `gender text NULL` (optional)
+- `full_name text NULL until submission`, `date_of_birth date NULL` (needed before hireable), `gender text NULL` (optional)
 - `photo_file_id FK files NULL`
 - `primary_trade_id FK trades`, `experience_years smallint`
 - `state_id, district_id, block_id FK`, `locality_text text NULL`, `pincode char(6) NULL`
@@ -39,7 +41,7 @@ Notation: `col type [rules]`. All tables have `id uuid PK default gen_random_uui
 
 **employer_profiles**
 - `user_id UNIQUE FK`, `employer_type text` CHECK in (individual, organisation)
-- `display_name text NOT NULL` (person name or org name)
+- `display_name text NULL until submission` (person name or org name)
 - `contact_person_name text NULL`, `contact_person_role text NULL` (organisations)
 - `category_id FK employer_categories NULL`
 - `state_id, district_id, block_id FK`, `pincode char(6) NULL`, `address_text text NULL`
@@ -107,7 +109,7 @@ Notation: `col type [rules]`. All tables have `id uuid PK default gen_random_uui
 - `is_hidden boolean default false` (moderation), `visibility_expires_at`
 - `version int` (optimistic check in addition to row locks)
 - **Constraint** (no double-booking of a worker, using `btree_gist`):
-  `EXCLUDE USING gist (assigned_worker_id WITH =, daterange(start_date, end_date, '[]') WITH &&) WHERE (status IN ('ACCEPTED_AWAITING_FUNDING','BOOKED','IN_PROGRESS','DISPUTED'))`
+  Use booking_reservations exclusion constraint in Part M; do not use the former date-only constraint on jobs.
 - **Check:** `employer_id <> assigned_worker_id`
 - Indexes: `(status, district_id, trade_id)`, `(employer_id, status)`, `(assigned_worker_id, status)`, `(start_date)`
 
@@ -180,8 +182,8 @@ Notation: `col type [rules]`. All tables have `id uuid PK default gen_random_uui
 **ledger_entries** (append-only, double entry)
 - `entry_group_id uuid`, `tranche_id FK`, `account text` CHECK in (EMPLOYER_PAID_IN, ESCROW_HELD, WORKER_PAYABLE, WORKER_PAID_OUT, EMPLOYER_REFUNDED, PLATFORM_FEE, GATEWAY_FEE)
 - `direction text` (debit, credit), `amount_paise bigint > 0`
-- `reason text`, `idempotency_key text UNIQUE`, `created_at`
-- Rule: for every `entry_group_id`, sum of debits = sum of credits. Enforce with a deferred constraint trigger or a service-level check plus a nightly verification job.
+- `reason text`, `line_no int`, UNIQUE `(entry_group_id, line_no)`, `created_at`
+- Rule: for every `entry_group_id`, sum of debits = sum of credits. Enforce with a deferred constraint trigger and nightly verification.
 - **No UPDATE or DELETE ever.** Revoke these privileges from the app role on this table.
 
 **payment_events** (webhook inbox)
@@ -206,7 +208,7 @@ Notation: `col type [rules]`. All tables have `id uuid PK default gen_random_uui
 - `decision text NULL` CHECK in (FAVOUR_WORKER, FAVOUR_EMPLOYER, SPLIT, NEUTRAL)
 - `split_worker_pct smallint NULL` 0..100, `decision_note text`, `decided_by FK`, `decided_at`
 - `frivolous_flag boolean default false`
-- **Unique partial index:** one open dispute per work day/session: `UNIQUE (COALESCE(work_day_id, session_id)) WHERE status NOT IN ('RESOLVED','CLOSED')`
+- **Unique partial index:** one open dispute per work day/session: Use normalized scope_type/scope_id unique partial index in Part M.
 
 **dispute_messages**: `dispute_id`, `author_type` (worker, employer, admin, system), `author_id`, `body text`, `created_at`
 **dispute_evidence**: `dispute_id`, `file_id FK`, `submitted_by`, `note`
@@ -215,7 +217,7 @@ Notation: `col type [rules]`. All tables have `id uuid PK default gen_random_uui
 
 **honour_events** (append-only)
 - `user_id`, `role`, `event_type text`, `delta smallint`, `score_before`, `score_after`, `job_id NULL`, `dispute_id NULL`, `reason text`, `actor_type`, `actor_id`, `idempotency_key UNIQUE`
-- `idempotency_key` pattern: `<event_type>:<job_id>:<user_id>` so retries never double-apply.
+- `idempotency_key` pattern: `<event_type>:<scope_type>:<scope_id>:<user_id>:<role>` so retries never double-apply.
 
 **notifications**
 - `user_id`, `type text`, `title_code text`, `body_code text`, `params jsonb`, `entity_type`, `entity_id`

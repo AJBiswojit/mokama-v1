@@ -1,6 +1,8 @@
 # Index
 
 ## Always
+- `docs/guide/PART_M_v3_contracts.md`, `docs/PROGRESS.md`, `docs/HANDOVER.md`
+- Before Prompt 00: `docs/PREFLIGHT.md`, `docs/V3_CHANGE_SUMMARY.md`
 - `docs/MASTER_CONTEXT.md`, `docs/SANDBOX.md`, `docs/SESSION_TEMPLATE.md`
 
 ## Guide parts

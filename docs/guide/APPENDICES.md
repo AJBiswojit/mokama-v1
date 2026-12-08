@@ -1,3 +1,5 @@
+> V3: read [Part M](PART_M_v3_contracts.md) alongside this part. It supersedes conflicting legacy wording.
+
 # APPENDIX A: DEFAULT SETTINGS (seed into `settings`)
 
 | Key | Default | Meaning |
@@ -14,7 +16,7 @@
 | `WAGE_PROPOSAL_TTL_SECONDS` | 86400 | Proposal expiry |
 | `DISPUTE_RESPONSE_SECONDS` | 86400 | Other side's reply time |
 | `DISPUTE_SLA_SECONDS` | 259200 | 72 h admin target |
-| `DISPUTE_RAISE_WINDOW_SECONDS` | 259200 | Time after payment event |
+| `DISPUTE_RAISE_WINDOW_SECONDS` | 259200 | Post-settlement complaint window |
 | `MIN_DISPUTE_WINDOW_SECONDS` | 172800 | Minimum dispute window for funding mode choice |
 | `HOLD_BUFFER_DAYS` | 5 | Added to shift end for `hold_until` |
 | `PROVIDER_MAX_HOLD_DAYS` | (set from provider) | Hard cap; **required before ESCROW mode** |
@@ -24,7 +26,7 @@
 | `CANCEL_LATE_COMP_PCT` | 25 | Of first day's wage |
 | `CANCEL_AFTER_ARRIVAL_PCT` | 50 | Of that day's wage |
 | `PLATFORM_FEE_BPS` | 0 | Basis points (100 = 1%) |
-| `PLATFORM_FEE_PAYER` | worker | worker / employer / split |
+| `PLATFORM_FEE_PAYER` | employer | worker / employer / split |
 | `GATEWAY_FEE_PAYER` | platform | Who absorbs gateway fees |
 | `MANUAL_RELEASE_APPROVAL_THRESHOLD_PAISE` | 500000 | Rs 5,000 needs second admin |
 | `BONUS_CAP_PCT_OF_WAGE` | 100 | Max bonus on one day |
@@ -91,7 +93,7 @@ Adjust both lists to match your real data from the old system if you have it.
 | 8 | Odia and Hindi text reviewed by native speakers (notifications, notices, seed data) | Prompt 07, 19 |
 | 9 | Worker job feed (browse) on or off at launch | Prompt 11 |
 | 10 | Arrival location check on or off | Prompt 15 |
-| 11 | Minimum wage warnings per state or trade | After launch |
+| 11 | Applicable minimum wage and labour compliance review | Before pilot |
 | 12 | More than one worker per job (not in version 1) | After launch |
 | 13 | Legal review: privacy notice, terms, escrow structure, tax | Before launch |
 
@@ -105,3 +107,10 @@ Adjust both lists to match your real data from the old system if you have it.
 - **Keep this guide current.** If you change a rule in code, change it here.
 
 *End of guide.*
+
+## Appendix E: V3 defaults (override earlier values)
+- NO_RESPONSE honour delta 0; PLATFORM_FEE_BPS 0; PLATFORM_FEE_PAYER employer; no worker fee at pilot.
+- AVAILABILITY_TTL_SECONDS 86400; EXTERNAL_DECLARATION_TTL_SECONDS 86400; EXTERNAL_PAYMENT_REMINDER_SECONDS 86400; EXTERNAL_PAYMENT_ESCALATION_SECONDS 259200.
+- WORK_COMPLETION_ESCALATION_SECONDS 86400; HONOUR_APPEAL_SLA_SECONDS 259200; FUNDING_START_BUFFER_SECONDS 900.
+- Monthly AI/SMS/payment subsidy budgets: owner sets explicit hard caps before pilot; unset disables billable optional features.
+- Production default RECORD_ONLY only after pilot gate; ESCROW opt-in after provider gate. MOCK dev/test/staging only.

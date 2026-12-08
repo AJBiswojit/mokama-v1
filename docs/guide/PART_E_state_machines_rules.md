@@ -1,3 +1,5 @@
+> V3: read [Part M](PART_M_v3_contracts.md) alongside this part. It supersedes conflicting legacy wording.
+
 # PART E: STATE MACHINES, TIMERS, RULES, RANKING
 
 Every transition below must be implemented as one function: lock row → check current state → check actor → apply change → write event → schedule or cancel timers → write outbox event → commit. Any other transition is rejected with `INVALID_STATE_TRANSITION`.
@@ -21,7 +23,7 @@ Every transition below must be implemented as one function: lock row → check c
 ```text
 OPEN ──send request──> REQUEST_PENDING ──worker accepts──> ACCEPTED_AWAITING_FUNDING
   ^                         |                                     |
-  |<── reject / expire ─────┘                                     | employer funds first tranche
+  |<── reject / expire ─────┘                                     | employer satisfies booking funding predicate
   |<── funding window missed (worker released) ───────────────────┤
                                                                   v
 CANCELLED <── cancel (rules in E9) ── BOOKED ──work begins──> IN_PROGRESS ──all paid──> COMPLETED
@@ -35,7 +37,7 @@ OPEN ── start date passed with no worker / 30 days idle ──> EXPIRED
 |---|---|---|
 | OPEN → REQUEST_PENDING | Employer | Creates `job_requests` row (PENDING, expires in 10 min). Locks job row. Fails if another PENDING exists or the worker is busy on those dates. Schedules `REQUEST_EXPIRE`. |
 | REQUEST_PENDING → ACCEPTED_AWAITING_FUNDING | Worker | Sets `assigned_worker_id`. Honour +2 if response under 5 minutes. Schedules `FUNDING_WINDOW_EXPIRE` (default 2 hours). Sends funding link to employer. |
-| REQUEST_PENDING → OPEN | Worker rejects, or timer | Reject: no penalty. Expire: worker honour −5. |
+| REQUEST_PENDING → OPEN | Worker rejects, or timer | Reject: no penalty. Expire: worker honour unchanged. |
 | ACCEPTED_AWAITING_FUNDING → BOOKED | System, on confirmed funding | Creates `work_days` or the hourly session. Schedules start-of-work timers. |
 | ACCEPTED_AWAITING_FUNDING → OPEN | Timer | Employer did not fund in time. Worker released. Employer honour −2. |
 | BOOKED → IN_PROGRESS | System | On first arrival or clock-in. |
@@ -79,22 +81,22 @@ SCHEDULED ─(optional) on the way─> ON_THE_WAY ─clock in─> CLOCKED_IN ─
                                                        clock out ─> CLOCKED_OUT ──24h review──> APPROVED / AUTO_APPROVED ──release──> PAID
 ```
 
-- Funded cap = `max_hours × rate_per_hour_paise`. Pay = `min(worked_minutes, funded cap) × rate / 60`.
-- Employer may adjust approved minutes by at most ±60 minutes with no worker consent. A larger reduction needs a `wage_proposal`. Increases above the funded cap need a top-up tranche (E9).
-- No-show: clock-in not recorded by `start + 2h` (reminder) and `start + 4h` (auto no-show, full refund).
+- Funded cap = `max_hours × rate_per_hour_paise`. Pay = `round_half_up(min(worked_minutes, funded_minutes) × rate_per_hour_paise / 60)`; outstanding overage tracked separately.
+- Any reduction of recorded minutes requires an accepted `wage_proposal` or dispute decision. Increases above the funded cap need a top-up tranche (E9).
+- No-show: clock-in not recorded by `start + 2h` (reminder) and `start + 4h` (auto no-show, refund unearned funds).
 
 ## E6. Escrow tranche states
 See Part F. Short form: `PENDING_FUNDING → FUNDED → RELEASING → RELEASED`, with side exits `REFUNDING → REFUNDED`, `PARTIALLY_RELEASED`, `ON_HOLD_DISPUTE`, `FAILED`, `EXPIRED`.
 
 ## E7. Dispute states
 `OPEN → AWAITING_RESPONSE → UNDER_REVIEW → RESOLVED → CLOSED`, plus `ESCALATED`.
-- Raising a dispute **freezes** the related tranche (`ON_HOLD_DISPUTE`) and cancels its auto-release timer.
+- A pre-settlement financial dispute freezes only uncommitted funds and cancels the corresponding auto-release timer; post-settlement complaints do not reverse paid money.
 - Other party has 24 hours to respond (`response_due_at`). Both can add messages and photo evidence.
 - **SLA:** 72 hours from raising. Real timers: reminder to admins at 24h and 48h, `overdue_flagged_at` at 72h, notification to super_admin, and a daily digest while overdue.
 - Admin decision: FAVOUR_WORKER, FAVOUR_EMPLOYER, SPLIT (percentage to worker), NEUTRAL (no one at fault; default 50/50 only if admin chooses it).
 - After a decision: payout instructions are created through the escrow module, honour changes are applied by outcome (E8), and both parties are notified.
 - **Provider hold risk:** if the provider limits how long money can be held, a dispute must be resolved before that date. The system warns admins when `hold_until − now < 24 hours` on any frozen tranche.
-- Disputes are allowed at any time from BOOKED up to 72 hours after the day's payment event.
+- Financial disputes are allowed from BOOKED until release/refund is committed; complaints may be raised for 72 hours after settlement or external payment confirmation, without limiting statutory rights.
 
 ## E8. Honour score rules
 
@@ -104,7 +106,7 @@ Start at 50. Range 0 to 100. Labels: 85+ Excellent, 70-84 Good, 50-69 Average, 3
 |---|---|---|
 | Job completed | Worker | +5 |
 | Accepted within 5 minutes | Worker | +2 |
-| No response to request (expired) | Worker | −5 |
+| No response to request (expired) | Worker | 0 |
 | Worker no-show | Worker | −8 |
 | Worker cancels after booking | Worker | −6 |
 | Funded and approved on time | Employer | +3 |
@@ -119,7 +121,7 @@ Start at 50. Range 0 to 100. Labels: 85+ Excellent, 70-84 Good, 50-69 Average, 3
 | Admin adjustment | Either | ± up to 10, reason required |
 
 - Every change writes an `honour_events` row with an idempotency key. Applying the same event twice does nothing.
-- Daily recalculation job checks that each score equals 50 + the sum of its events (clamped). Log and alert on mismatch.
+- Daily recalculation job checks that each score equals the chronological replay of effective deltas, clamped after each event. Log and alert on mismatch.
 - Scores never hide the reason: the user sees "why did my score change" in their history.
 
 ## E9. Money rules (cancellations, refunds, adjustments)
@@ -130,9 +132,9 @@ Start at 50. Range 0 to 100. Labels: 85+ Excellent, 70-84 Good, 50-69 Average, 3
 | Employer cancels after funding, more than 12 hours before start | Full refund |
 | Employer cancels after funding, within 12 hours of start | Worker gets `CANCEL_LATE_COMP_PCT` (default 25%) of the first day's wage, rest refunded |
 | Employer cancels after the worker has arrived | Worker gets `CANCEL_AFTER_ARRIVAL_PCT` (default 50%) of that day's wage |
-| Worker cancels after booking | Full refund, job reopens or employer cancels |
+| Worker cancels after booking | Pay earned wages; refund only unearned funds, reopen future unworked dates separately or cancel |
 | Worker no-show | Full refund of that day, job reopens or cancels (employer's choice) |
-| Employer no-show (worker arrived, employer unreachable) | Worker raises a dispute; auto-release of that day's wage after 24 hours if the employer never responds |
+| Employer no-show (worker arrived, employer unreachable) | Open dispute; expedite human review; never auto-release a disputed tranche solely because of silence |
 | Employer wants a bonus or more hours | Creates a `topup` tranche; worker's extra pay releases with the same approval |
 | Employer wants to pay less | Only through an accepted `wage_proposal` or a dispute decision |
 | Advance payment | Not in version 1. Escrow replaces the need for it. |
@@ -149,7 +151,7 @@ Start at 50. Range 0 to 100. Labels: 85+ Excellent, 70-84 Good, 50-69 Average, 3
 
 | Action type | Starts when | Runs at | What it does |
 |---|---|---|---|
-| `REQUEST_EXPIRE` | Request sent | +10 min | Expire request, honour −5 worker, reopen job |
+| `REQUEST_EXPIRE` | Request sent | +10 min | Expire request, honour unchanged, reopen job |
 | `FUNDING_WINDOW_EXPIRE` | Worker accepts | +2 h | Release worker, employer −2, reopen job |
 | `FUNDING_REMINDER` | Worker accepts | +1 h | Remind employer |
 | `ARRIVAL_AUTO_CONFIRM` | Worker marks arrival | +30 min | Auto-confirm |
@@ -195,6 +197,6 @@ score = 35 * honour/100
 ```
 
 - Return the ranking reason (admin only) so you can explain results.
-- Sort by score desc, then `updated_at` desc. Cursor-paginate.
+- Sort by score desc, then `updated_at` desc, then UUID. Clamp score to 100. Cursor-paginate using all sort keys.
 - Search endpoint filters: trade, district, block, pincode, min honour, available only.
 - **Match blast on job post:** pick the top 5 eligible workers by the score above (tiers in order), send notifications, and write `match_blasts`. Never message the same worker twice for one job. Respect a daily per-worker cap (default 5 blasts/day).

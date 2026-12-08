@@ -1,5 +1,6 @@
 <!-- Session wrapper: see docs/SESSION_TEMPLATE.md -->
 **Files to read first (only these, not the whole guide):**
+- `docs/guide/PART_M_v3_contracts.md`
 - `docs/MASTER_CONTEXT.md`
 - `docs/SANDBOX.md`
 - `docs/guide/PART_D_database.md`
@@ -27,3 +28,7 @@ BUILD
 
 TESTS: login flows, lockout, TOTP drift window, backup code single use, permission matrix, audit entries exist for every mutating admin action, settings validation (cannot set request TTL to 0, etc.), admin cannot approve their own account.
 ```
+
+
+## V3 mandatory acceptance criteria
+Separate admin audience, approval records and secure audit; implement maker/checker foundation. Treat Part M as binding and superseding any conflicting legacy instruction above. Add specific tests for this prompt; record evidence and future dependencies in docs/PROGRESS.md.

@@ -1,5 +1,6 @@
 <!-- Session wrapper: see docs/SESSION_TEMPLATE.md -->
 **Files to read first (only these, not the whole guide):**
+- `docs/guide/PART_M_v3_contracts.md`
 - `docs/MASTER_CONTEXT.md`
 - `docs/SANDBOX.md`
 - `docs/guide/PART_D_database.md`
@@ -24,3 +25,7 @@ BUILD
 
 TESTS: ranking order on a fixed dataset, newcomer boost, busy workers excluded (overlap), suspended excluded, no repeated blasts, tier fallback, interest caps, feed excludes irrelevant trades, response never leaks private fields.
 ```
+
+
+## V3 mandatory acceptance criteria
+M6 ranking, blocks and availability expiry; stable cursor and verified reliability. Treat Part M as binding and superseding any conflicting legacy instruction above. Add specific tests for this prompt; record evidence and future dependencies in docs/PROGRESS.md.

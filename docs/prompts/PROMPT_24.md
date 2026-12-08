@@ -1,5 +1,6 @@
 <!-- Session wrapper: see docs/SESSION_TEMPLATE.md -->
 **Files to read first (only these, not the whole guide):**
+- `docs/guide/PART_M_v3_contracts.md`
 - `docs/MASTER_CONTEXT.md`
 - `docs/SANDBOX.md`
 
@@ -9,7 +10,7 @@
 **Depends on:** 23. **Read:** the whole guide.
 
 ```text
-TASK: Audit the finished backend against docs/BUILD_GUIDE.md and produce docs/AUDIT_REPORT.md. Then fix every failure you can and list what remains.
+TASK: Audit the finished backend against docs/guide/ (canonical modular requirements) and produce docs/AUDIT_REPORT.md. Then fix every failure you can and list what remains.
 
 CHECK EACH OF THESE AND MARK PASS/FAIL WITH EVIDENCE (file, test name, or command):
 1. Part A4: every lesson from the old system has a fix and a test.
@@ -26,3 +27,7 @@ CHECK EACH OF THESE AND MARK PASS/FAIL WITH EVIDENCE (file, test name, or comman
 
 OUTPUT: a table of checks with PASS/FAIL, the fixes made, and a prioritised list of remaining risks.
 ```
+
+
+## V3 mandatory acceptance criteria
+Audit every M contract, timer, endpoint, schema and release gate; do not mark unrun tests PASS. Treat Part M as binding and superseding any conflicting legacy instruction above. Add specific tests for this prompt; record evidence and future dependencies in docs/PROGRESS.md.

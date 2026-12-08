@@ -1,5 +1,6 @@
 <!-- Session wrapper: see docs/SESSION_TEMPLATE.md -->
 **Files to read first (only these, not the whole guide):**
+- `docs/guide/PART_M_v3_contracts.md`
 - `docs/MASTER_CONTEXT.md`
 - `docs/SANDBOX.md`
 - `docs/guide/PART_C_architecture.md`
@@ -10,7 +11,7 @@
 **Depends on:** nothing. **Read:** Part C, Part B.
 
 ```text
-TASK: Create the MoKama backend repository skeleton exactly as described in Part C2 of docs/BUILD_GUIDE.md.
+TASK: Create the MoKama backend repository skeleton exactly as described in Part C2 of docs/guide/ (canonical modular requirements).
 
 BUILD
 1. Folder structure from C2 with empty package files and docs/DECISIONS.md, docs/CHANGELOG.md.
@@ -26,4 +27,8 @@ BUILD
 CONSTRAINTS: no business logic yet. Do not add packages outside the list without writing the reason in docs/DECISIONS.md.
 ```
 
-**Done when:** `make up` starts everything, `curl /healthz` returns 200, `make test` runs one passing smoke test, CI file is valid.
+**Done when:** `make sandbox-up` starts sandbox dependencies and API starts separately; Docker `make up` verified in CI/staging, `curl /healthz` returns 200, `make test` runs one passing smoke test, CI file is valid.
+
+
+## V3 mandatory acceptance criteria
+Create canonical-doc consistency check and sandbox Make targets; verify only actual commands run. Treat Part M as binding and superseding any conflicting legacy instruction above. Add specific tests for this prompt; record evidence and future dependencies in docs/PROGRESS.md.

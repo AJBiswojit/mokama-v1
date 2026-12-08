@@ -1,5 +1,6 @@
 <!-- Session wrapper: see docs/SESSION_TEMPLATE.md -->
 **Files to read first (only these, not the whole guide):**
+- `docs/guide/PART_M_v3_contracts.md`
 - `docs/MASTER_CONTEXT.md`
 - `docs/SANDBOX.md`
 - `docs/guide/PART_D_database.md`
@@ -26,3 +27,7 @@ BUILD
 
 TESTS: idempotency, clamping at 0 and 100, label boundaries, concurrent applications on the same user, verify job detects a tampered score, dispute-lost vs dispute-won vs neutral outcomes apply to the correct party only.
 ```
+
+
+## V3 mandatory acceptance criteria
+Implement M6 sequential score replay, effective deltas, per-scope keys; appeal hooks. Treat Part M as binding and superseding any conflicting legacy instruction above. Add specific tests for this prompt; record evidence and future dependencies in docs/PROGRESS.md.

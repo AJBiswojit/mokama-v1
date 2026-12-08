@@ -1,5 +1,6 @@
 <!-- Session wrapper: see docs/SESSION_TEMPLATE.md -->
 **Files to read first (only these, not the whole guide):**
+- `docs/guide/PART_M_v3_contracts.md`
 - `docs/MASTER_CONTEXT.md`
 - `docs/SANDBOX.md`
 - `docs/guide/PART_C_architecture.md`
@@ -30,3 +31,7 @@ TESTS: config validators, error envelope, idempotency replay and conflict, rate 
 ```
 
 **Done when:** all tests pass, `/readyz` reflects database and redis health, a deliberate error returns the standard envelope.
+
+
+## V3 mandatory acceptance criteria
+Atomic API idempotency, session boundaries, lock order and test DB guards per M7/M8. Treat Part M as binding and superseding any conflicting legacy instruction above. Add specific tests for this prompt; record evidence and future dependencies in docs/PROGRESS.md.

@@ -1,5 +1,6 @@
 <!-- Session wrapper: see docs/SESSION_TEMPLATE.md -->
 **Files to read first (only these, not the whole guide):**
+- `docs/guide/PART_M_v3_contracts.md`
 - `docs/MASTER_CONTEXT.md`
 - `docs/SANDBOX.md`
 - `docs/guide/PART_D_database.md`
@@ -28,3 +29,7 @@ BUILD
 
 TESTS: schema validation failures handled, prompt-injection attempts in job text do not change the output schema or leak the system prompt, fuzzy match thresholds, location/trade mapping, rate limits, kill switches, fallbacks, cost logging, privacy (phone masked before the LLM call).
 ```
+
+
+## V3 mandatory acceptance criteria
+M7 consent/redaction, hard budget, native Odia tests and manual fallbacks. Treat Part M as binding and superseding any conflicting legacy instruction above. Add specific tests for this prompt; record evidence and future dependencies in docs/PROGRESS.md.

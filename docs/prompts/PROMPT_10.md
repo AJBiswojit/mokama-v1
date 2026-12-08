@@ -1,5 +1,6 @@
 <!-- Session wrapper: see docs/SESSION_TEMPLATE.md -->
 **Files to read first (only these, not the whole guide):**
+- `docs/guide/PART_M_v3_contracts.md`
 - `docs/MASTER_CONTEXT.md`
 - `docs/SANDBOX.md`
 - `docs/guide/PART_D_database.md`
@@ -26,3 +27,7 @@ BUILD
 
 TESTS: validation matrix, state transition table test (every allowed and every forbidden transition), edit rules, masking per role and per state, expiry via scheduler, job cannot target the employer as the worker.
 ```
+
+
+## V3 mandatory acceptance criteria
+Assignment history, immutable terms, explicit shifts, cancellation of unworked dates, safety fields. Treat Part M as binding and superseding any conflicting legacy instruction above. Add specific tests for this prompt; record evidence and future dependencies in docs/PROGRESS.md.

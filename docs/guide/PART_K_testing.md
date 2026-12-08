@@ -1,3 +1,5 @@
+> V3: read [Part M](PART_M_v3_contracts.md) alongside this part. It supersedes conflicting legacy wording.
+
 # PART K: TESTING PLAN AND DEFINITION OF DONE
 
 ## K1. Test layers

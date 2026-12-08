@@ -1,8 +1,10 @@
+> V3: read [Part M](PART_M_v3_contracts.md) alongside this part. It supersedes conflicting legacy wording.
+
 # PART A: READ FIRST
 
 ## A1. How to use this guide
-1. Put this file in your repo as `docs/BUILD_GUIDE.md`. The prompts refer to its sections by letter.
-2. Start a fresh AI session for each prompt. Paste **Part B (Master Context)** first, then **one** prompt from Part H.
+1. Copy the working pack into the repository; docs/guide/ is canonical.
+2. Start a fresh AI session for each prompt. Read docs/MASTER_CONTEXT.md first, then **one** prompt from Part H.
 3. Run the tests and review the code before moving to the next prompt. Commit after each prompt.
 4. Do not skip prompts. Later prompts assume earlier ones are finished.
 5. If the AI invents a rule that is not in this guide, ask it to follow the guide or write the decision into `docs/DECISIONS.md`.

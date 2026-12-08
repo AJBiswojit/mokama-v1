@@ -1,5 +1,6 @@
 <!-- Session wrapper: see docs/SESSION_TEMPLATE.md -->
 **Files to read first (only these, not the whole guide):**
+- `docs/guide/PART_M_v3_contracts.md`
 - `docs/MASTER_CONTEXT.md`
 - `docs/SANDBOX.md`
 - `docs/guide/PART_J_security_privacy.md`
@@ -27,3 +28,7 @@ BUILD
 8. Backups: scripted daily PostgreSQL backup with point-in-time recovery notes, and a documented restore drill that you actually performed in a test environment.
 9. OpenAPI polish: tags, summaries, examples, error codes catalogue in docs/ERROR_CODES.md.
 ```
+
+
+## V3 mandatory acceptance criteria
+Run M8 adversarial tests, ledger property tests, isolation, CI matrix and restore drill. Treat Part M as binding and superseding any conflicting legacy instruction above. Add specific tests for this prompt; record evidence and future dependencies in docs/PROGRESS.md.

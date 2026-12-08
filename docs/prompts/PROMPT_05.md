@@ -1,5 +1,6 @@
 <!-- Session wrapper: see docs/SESSION_TEMPLATE.md -->
 **Files to read first (only these, not the whole guide):**
+- `docs/guide/PART_M_v3_contracts.md`
 - `docs/MASTER_CONTEXT.md`
 - `docs/SANDBOX.md`
 - `docs/guide/PART_D_database.md`
@@ -26,5 +27,9 @@ BUILD
 8. Risk flags: create a risk_flag when the same document hash is used by two users, or when an account is submitted with a duplicate name + DOB + block combination.
 9. Users can edit allowed profile fields after approval. Name and DOB changes after approval go through admin review (create a pending change record).
 
-TESTS: under-18 rejection stores nothing, location chain validation, upload rules, presign flow with MinIO, download authorisation, submit-for-review paths (auto-pass, queue), consent withdrawal, duplicate-document flag, public profile never leaks private fields.
+TESTS: under-18 rejection stores nothing, location chain validation, upload rules, storage contract suite with local adapter in sandbox, MinIO in CI/staging, download authorisation, submit-for-review paths (auto-pass, queue), consent withdrawal, duplicate-document flag, public profile never leaks private fields.
 ```
+
+
+## V3 mandatory acceptance criteria
+Adult verification both roles, quarantine, review records and role independence per M2/M7. Treat Part M as binding and superseding any conflicting legacy instruction above. Add specific tests for this prompt; record evidence and future dependencies in docs/PROGRESS.md.

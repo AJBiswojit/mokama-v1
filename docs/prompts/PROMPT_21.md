@@ -1,5 +1,6 @@
 <!-- Session wrapper: see docs/SESSION_TEMPLATE.md -->
 **Files to read first (only these, not the whole guide):**
+- `docs/guide/PART_M_v3_contracts.md`
 - `docs/MASTER_CONTEXT.md`
 - `docs/SANDBOX.md`
 - `docs/guide/PART_A_read_first.md`
@@ -29,3 +30,7 @@ BUILD
 
 DO NOT change any job, work, or dispute code. Only the adapter, the factory, config, and docs.
 ```
+
+
+## V3 mandatory acceptance criteria
+M9 written approval, actual capabilities and status lookup; STOP unsupported money operations. Treat Part M as binding and superseding any conflicting legacy instruction above. Add specific tests for this prompt; record evidence and future dependencies in docs/PROGRESS.md.

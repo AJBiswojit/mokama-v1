@@ -1,3 +1,5 @@
+> V3: read [Part M](PART_M_v3_contracts.md) alongside this part. It supersedes conflicting legacy wording.
+
 # PART L: DEPLOYMENT AND OPERATIONS
 
 ## L1. Environments

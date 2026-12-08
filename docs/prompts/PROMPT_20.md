@@ -1,5 +1,6 @@
 <!-- Session wrapper: see docs/SESSION_TEMPLATE.md -->
 **Files to read first (only these, not the whole guide):**
+- `docs/guide/PART_M_v3_contracts.md`
 - `docs/MASTER_CONTEXT.md`
 - `docs/SANDBOX.md`
 - `docs/guide/PART_D_database.md`
@@ -23,3 +24,7 @@ BUILD
 
 TESTS: consent gating, export completeness and isolation, deletion blockers, anonymisation correctness, retention counts, admin reveal is audited.
 ```
+
+
+## V3 mandatory acceptance criteria
+M7 data rights, retention and restricted existing-obligation access. Treat Part M as binding and superseding any conflicting legacy instruction above. Add specific tests for this prompt; record evidence and future dependencies in docs/PROGRESS.md.

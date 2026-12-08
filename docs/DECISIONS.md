@@ -8,3 +8,7 @@
 - 2026-12-07: Escrow design is kept; real payment provider is chosen after the build; mock provider first.
 
 (Add every new assumption below.)
+
+
+## V3 proposed baseline
+See V3_CHANGE_SUMMARY.md and Part M. Owner approval pending; no real payment or launch authorization implied. Record any owner-approved departure here and update canonical guide/tests together.
