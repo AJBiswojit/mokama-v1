@@ -1,15 +1,19 @@
 # Session handover
 
-## Current task — Prompt 06 admin security and review (2026-12-09)
+## Current task — Prompt 07 notifications, delivery and outbox (PR review)
 
-Prompt 05 PR #7 is **MERGED** into `main` at `4b7bc942bd5b0a0ee16814c40afa308e45f44e02`.
-Work is on `arena/1a59c153-mokama-v1`. Baseline: 657 tests, zero skips, 86.26%
-locally on PostgreSQL 16.16 and Redis 6.2.14. New migration head:
-`0008_admin_security`, 66 ORM tables. See `docs/ADMIN_SECURITY.md` for operator
-bootstrap, endpoints, configuration, and production restrictions; see
-`docs/PROGRESS.md` for gate evidence. Leave the PR open, do not merge or start
-Prompt 07. Recovery completion is internal and synthetic-test-only until
-trusted notice proof and approved production evidence policy are available.
+Work is on assigned branch `arena/2ad00729-mokama-v1`, based on merged Prompt
+06 commit `a716bc35b0acfc3c8dad8b8925300b8e1715c10e`. Prompt 06 is MERGED.
+Prompt 07 migration `1bd7c0ba45f3` is the single Alembic head and adds no new
+tables. Do not switch branches, push to `main`, or start Prompt 08/09. Read
+`docs/NOTIFICATIONS.md` for endpoint inventory, worker dispatch, receipts,
+retry semantics, privacy and production limitations; `docs/PROGRESS.md` records
+local and GitHub verification. The local full chained suite passed 706 tests
+(291 integration, 415 unit), zero skips, 86.69% overall and 71% notification
+package coverage; merge is gated on exact-PR-head GitHub checks for Python
+3.11/3.12, PostgreSQL 16 and Redis 7. No production external provider or
+recovery finalization is enabled; synthetic adapter/receipt tests do not
+represent provider integration. Do not merge the PR.
 
 ### What Prompt 03 delivers
 

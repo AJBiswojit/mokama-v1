@@ -53,8 +53,8 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile
-    # Prompt 00 placeholder: ARQ has no registered functions yet, so the worker
-    # idles and logs a warning. Not reported as healthy background processing.
+    # Prompt 07 registers durable notification/outbox polling. API readiness
+    # still reports worker execution as unverified because no heartbeat exists.
     command: ["arq", "app.workers.arq_app.WorkerSettings"]
     environment:
       <<: *app-env
@@ -64,7 +64,7 @@ services:
       redis:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "python -c \"import app.workers.arq_app as w; assert w.WORKER_IMPLEMENTED is False\""]
+      test: ["CMD-SHELL", "python -c \"import app.workers.arq_app as w; assert w.WORKER_IMPLEMENTED is True\""]
       interval: 30s
       timeout: 5s
       retries: 3

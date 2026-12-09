@@ -12,10 +12,11 @@ Two deliberately different signals, per Part M8:
     bounded timeouts, and returns 503 if either required dependency is
     unavailable.
 
-Neither endpoint fabricates background-processing health. No worker, scheduler
-loop or outbox publisher exists yet, so the response reports them as
-``NOT_IMPLEMENTED`` and keeps them out of the readiness decision. Prompt 09
-adds the scheduler heartbeat; until then ``/readyz`` never claims it.
+Neither endpoint fabricates background-processing health. The ARQ notification
+worker and outbox publisher are implemented in Prompt 07, but the API has no
+worker heartbeat and cannot claim their process is running. Those health signals
+remain ``NOT_IMPLEMENTED`` and out of the readiness decision. Prompt 09 owns
+the future scheduler and heartbeat contract.
 """
 
 from __future__ import annotations
@@ -77,9 +78,9 @@ class ReadinessResponse(BaseModel):
 #: Background components and what they actually are in Prompt 00. Kept in one
 #: place so tests can assert nothing claims to be healthy before it exists.
 BACKGROUND_COMPONENTS: Final[dict[str, str]] = {
-    "worker": "ARQ worker placeholder; no job queue consumer is started",
+    "worker": "Prompt 07 ARQ notification worker exists; API has no worker heartbeat",
     "scheduler": "scheduler loop placeholder; no deadline engine exists (Prompt 09)",
-    "outbox_publisher": "outbox publisher placeholder; no outbox table exists (Prompt 01+)",
+    "outbox_publisher": "Prompt 07 outbox publisher exists; API has no worker heartbeat",
 }
 
 

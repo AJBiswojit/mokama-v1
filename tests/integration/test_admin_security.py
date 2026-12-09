@@ -790,6 +790,7 @@ async def test_document_and_profile_change_decisions(
 async def test_recovery_requires_confirmed_notice_and_cooldown_then_revokes_sessions(
     admin_env: Environment,
     caplog: pytest.LogCaptureFixture,
+    test_redis_url: str,
 ) -> None:
     from app.core.errors import Conflict, Forbidden, ServiceUnavailable, Unauthorized
     from app.core.security import hmac_sha256
@@ -800,6 +801,10 @@ async def test_recovery_requires_confirmed_notice_and_cooldown_then_revokes_sess
 
     caplog.set_level("INFO", logger="httpx")
     env = admin_env
+    import redis.asyncio as redis_asyncio
+
+    redis_client = redis_asyncio.Redis.from_url(test_redis_url, decode_responses=True)
+    redis_before = {key async for key in redis_client.scan_iter(match="mokama:*")}
     from app.core.config import AppEnv
 
     maker, _, _ = await env.admin(enrolled=True)
@@ -912,8 +917,9 @@ async def test_recovery_requires_confirmed_notice_and_cooldown_then_revokes_sess
         request = await uow.session.raw.get(PhoneChangeRequest, target)
         assert request is not None
         request.notice_sent_at = now
-    with pytest.raises(ServiceUnavailable):
+    with pytest.raises(Conflict) as exc:
         await Recovery(env.service).finalize(a, target, approval)
+    assert exc.value.details["reason"] == "confirmed_old_phone_notice_required"
     with pytest.raises(Conflict) as exc:
         await svc.finalize(a, target, approval)
     assert exc.value.details["reason"] == "confirmed_old_phone_notice_required"
@@ -1001,6 +1007,38 @@ async def test_recovery_requires_confirmed_notice_and_cooldown_then_revokes_sess
     assert "HTTP Request" in logs and "/phone-recoveries/" in logs
     for secret in (phone, "Synthetic comparison", maker_auth["Authorization"].split()[1], PASSWORD):
         assert secret not in logs
+
+    # Inspect only keys newly produced during this synthetic workflow; do not
+    # clear or mutate the shared Redis test namespace.
+    redis_after = {key async for key in redis_client.scan_iter(match="mokama:*")}
+    sensitive_values = (
+        phone,
+        "Synthetic comparison",
+        str(target),
+        str(evidence_id),
+        maker_auth["Authorization"].split()[1],
+    )
+    try:
+        for key in redis_after - redis_before:
+            value_type = await redis_client.type(key)
+            if value_type == "string":
+                values: list[str] = [str(await redis_client.get(key))]
+            elif value_type == "hash":
+                values = [
+                    str(item) for pair in (await redis_client.hgetall(key)).items() for item in pair
+                ]
+            elif value_type == "list":
+                values = [str(item) for item in await redis_client.lrange(key, 0, -1)]
+            elif value_type == "set":
+                values = [str(item) for item in await redis_client.smembers(key)]
+            elif value_type == "zset":
+                values = [str(item) for item in await redis_client.zrange(key, 0, -1)]
+            else:
+                values = []
+            persisted = f"{key} {' '.join(values)}"
+            assert all(secret not in persisted for secret in sensitive_values)
+    finally:
+        await redis_client.aclose()
 
 
 async def test_every_protected_route_checks_current_permission(admin_env: Environment) -> None:
@@ -1402,3 +1440,171 @@ async def test_factor_attempt_limit_generation_and_session_bound_step_up(
         row = await db.get(AdminUser, actor)
         assert row and row.failed_login_count == 5 and not row.challenges
         assert row.locked_until == env.clock.now() + dt.timedelta(minutes=15)
+
+
+async def test_review_producer_commits_events_atomically_and_preserves_distinct_lifecycle_ids(
+    admin_env: Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    test_redis_url: str,
+) -> None:
+    import redis.asyncio as redis_asyncio
+    from app.core.errors import Conflict
+    from app.db.models.identity import (
+        ApprovalRequest,
+        EmployerProfile,
+        UserRoleAssignment,
+        WorkerProfile,
+    )
+    from app.db.models.trust_ops import Notification, NotificationDelivery, OutboxEvent
+    from app.modules.admin_console import repository as reviews_repository
+    from app.workers.outbox_publisher import OutboxPublisher
+
+    env = admin_env
+    reviewer, _, _ = await env.admin("moderator", enrolled=True)
+    auth = await env.direct_session(reviewer)
+    user_id = uuid.uuid4()
+    request_ids = (uuid.uuid4(), uuid.uuid4())
+    now = env.clock.now()
+    async with UnitOfWork(env.sessions) as uow:
+        user = User(
+            id=user_id,
+            phone_e164="+916000008101",
+            phone_verified_at=now,
+            status="under_review",
+        )
+        uow.session.raw.add(user)
+        await uow.session.flush()
+        worker_profile = WorkerProfile(user_id=user_id)
+        employer_profile = EmployerProfile(user_id=user_id)
+        uow.session.raw.add_all(
+            [
+                UserRoleAssignment(user_id=user_id, role="worker", role_status="under_review"),
+                UserRoleAssignment(user_id=user_id, role="employer", role_status="under_review"),
+                worker_profile,
+                employer_profile,
+            ]
+        )
+        await uow.session.flush()
+        uow.session.raw.add_all(
+            [
+                ApprovalRequest(
+                    id=request_ids[0],
+                    user_id=user_id,
+                    role="worker",
+                    state="submitted",
+                    proposed_fields={"profile_id": str(worker_profile.id)},
+                    due_at=now + dt.timedelta(days=1),
+                ),
+                ApprovalRequest(
+                    id=request_ids[1],
+                    user_id=user_id,
+                    role="employer",
+                    state="submitted",
+                    proposed_fields={"profile_id": str(employer_profile.id)},
+                    due_at=now + dt.timedelta(days=1),
+                ),
+            ]
+        )
+
+    original_outbox = reviews_repository.outbox
+
+    def fail_required_event(*args: Any, **kwargs: Any) -> None:
+        raise Conflict(details={"reason": "event_intent_unavailable"})
+
+    monkeypatch.setattr(reviews_repository, "outbox", fail_required_event)
+    failed = await env.clients[0].post(
+        f"/api/v1/admin/approvals/{request_ids[0]}/reject",
+        headers={**auth, "Idempotency-Key": str(uuid.uuid4())},
+        json={"reason_code": "incomplete_profile"},
+    )
+    assert failed.status_code == 409
+    async with UnitOfWork(env.sessions) as uow:
+        request = await uow.session.raw.get(ApprovalRequest, request_ids[0])
+        current_user = await uow.session.raw.get(User, user_id)
+        assert request is not None and request.state == "submitted"
+        assert current_user is not None and current_user.status == "under_review"
+        assert (
+            await uow.session.raw.scalar(
+                select(OutboxEvent.id).where(OutboxEvent.aggregate_id == request_ids[0])
+            )
+            is None
+        )
+
+    monkeypatch.setattr(reviews_repository, "outbox", original_outbox)
+    for request_id in request_ids:
+        response = await env.clients[0].post(
+            f"/api/v1/admin/approvals/{request_id}/reject",
+            headers={**auth, "Idempotency-Key": str(uuid.uuid4())},
+            json={"reason_code": "incomplete_profile"},
+        )
+        assert response.status_code == 200, response.text
+
+    expected_keys = {f"account_rejected:{request_id}" for request_id in request_ids}
+    async with UnitOfWork(env.sessions) as uow:
+        events = list(
+            (
+                await uow.session.raw.scalars(
+                    select(OutboxEvent).where(OutboxEvent.aggregate_type == "approvals")
+                )
+            ).all()
+        )
+    assert {event.event_key for event in events} == expected_keys
+
+    redis_client = redis_asyncio.Redis.from_url(test_redis_url, decode_responses=True)
+    try:
+        publisher = OutboxPublisher(env.sessions, env.settings, env.clock, redis_client)
+        assert await publisher.run_once(batch_size=10) == {
+            "claimed": 2,
+            "processed": 2,
+            "failed": 0,
+        }
+        async with UnitOfWork(env.sessions) as uow:
+            notifications = list(
+                (
+                    await uow.session.raw.scalars(
+                        select(Notification).where(Notification.user_id == user_id)
+                    )
+                ).all()
+            )
+            first_event = await uow.session.raw.scalar(
+                select(OutboxEvent).where(
+                    OutboxEvent.event_key == f"account_rejected:{request_ids[0]}"
+                )
+            )
+            assert first_event is not None
+            first_event.status = "pending"
+            first_event.published_at = None
+            first_event.next_attempt_at = env.clock.now()
+        assert len(notifications) == 2
+        assert await publisher.run_once(batch_size=1) == {
+            "claimed": 1,
+            "processed": 1,
+            "failed": 0,
+        }
+    finally:
+        await redis_client.aclose()
+
+    async with UnitOfWork(env.sessions) as uow:
+        notifications = list(
+            (
+                await uow.session.raw.scalars(
+                    select(Notification).where(Notification.user_id == user_id)
+                )
+            ).all()
+        )
+        deliveries = list(
+            (
+                await uow.session.raw.scalars(
+                    select(NotificationDelivery).where(
+                        NotificationDelivery.notification_id.in_(
+                            [item.id for item in notifications]
+                        )
+                    )
+                )
+            ).all()
+        )
+    assert len(notifications) == 2
+    assert {item.role_context for item in notifications} == {"worker", "employer"}
+    assert len(deliveries) == 2 and {item.operation_key for item in deliveries} == {
+        f"notification:{item.id}:in_app" for item in notifications
+    }

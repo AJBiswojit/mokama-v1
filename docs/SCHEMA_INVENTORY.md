@@ -15,8 +15,9 @@ approved overrides and exact policy wording are in `docs/DECISIONS.md`.
 | `0003_runtime_permissions` | `e1c2efb7c74c` | Non-owner `mokama_app` grants and deferred append-only/balanced ledger protections. |
 | `0004_schema_integrity` | `0003_runtime_permissions` | Immutable accepted-assignment and escrow-tranche terms; use persisted employment timezone rather than constraining every job to one timezone. |
 
-At the end of Prompt 02 the linear head was `0004_schema_integrity`; the current
-single head is `0008_admin_security` (see the Prompt 06 section below). Historical
+At the end of Prompt 02 the linear head was `0004_schema_integrity`; Prompt 06
+advanced it to `0008_admin_security`, and the current sole head is
+`1bd7c0ba45f3` (Prompt 07 below). Historical
 revisions contain literal DDL and do not import mutable application models or
 enums. Downgrading Prompt 02 drops only Prompt 02 tables and database-scoped
 objects; `0001` remains independently reversible. The extension downgrade is a
@@ -200,3 +201,24 @@ not inferred or backfilled. Downgrade refuses to discard populated protected
 security state. Audit and outbox reuse existing tables. `mokama_settings_writer`
 is non-login and owns only the narrow writer; `mokama_app` keeps no direct
 settings DML and cannot attest a reviewer link or rewrite audit rows.
+
+## Prompt 07 — notifications, delivery and transactional outbox (`1bd7c0ba45f3`)
+
+The sole head extends `0008_admin_security`; the 66-table inventory is
+unchanged. The migration adds `users.notification_stream_seq` and
+`notifications.stream_seq` with existing notification rows assigned a stable
+per-user ordering, plus notification language/template version/role and nullable
+frozen render fields. It backfills delivery operation keys (`legacy:<uuid>`)
+without treating legacy status as trusted receipt evidence. Delivery rows gain
+provider/outcome, recipient-binding hash, lease/fence, accepted/delivered time
+and retry scheduling fields. Outbox rows gain status/fence/claim metadata, with
+existing published rows marked processed. Unique stream position, delivery
+operation and notification/channel constraints plus readiness indexes support
+idempotent processing. The guarded downgrade refuses to remove notification,
+delivery or outbox evidence. No tables, grants or protected runtime permissions
+are broadened by this revision.
+
+`NotificationDelivery.status='delivered'` with `outcome='confirmed'`, a provider
+identity/message ID and a verified receipt time is the only provider-delivery
+state consumed by Prompt 06's database evidence reader. Provider acceptance,
+`sent_at`, outbox status and recovery `notice_sent_at` remain insufficient.

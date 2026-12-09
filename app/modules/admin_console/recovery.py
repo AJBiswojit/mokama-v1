@@ -7,12 +7,15 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from app.core.config import AppEnv
 from app.core.errors import Conflict, ServiceUnavailable
 from app.core.security import constant_time_compare, hmac_sha256
 from app.core.uow import TransactionSession, UnitOfWork
+from app.db.models.identity import PhoneChangeRequest
+from app.db.models.trust_ops import Notification, NotificationDelivery
 from app.modules.admin_auth import repository as admins
 from app.modules.admin_auth.audit import audit
 from app.modules.admin_auth.permissions import RECOVERY
@@ -42,10 +45,63 @@ class NoticeEvidenceReader(Protocol):
         ...
 
 
+class DatabaseNoticeEvidenceReader:
+    """Read only receipt-confirmed old-phone delivery evidence from PostgreSQL."""
+
+    async def confirmed(
+        self, session: TransactionSession, request_id: uuid.UUID
+    ) -> DeliveryEvidence | None:
+        operation_key = f"recovery.old_phone_notice_requested:{request_id}"
+        row = (
+            await session.raw.execute(
+                select(NotificationDelivery, Notification, PhoneChangeRequest)
+                .join(Notification, Notification.id == NotificationDelivery.notification_id)
+                .join(
+                    PhoneChangeRequest,
+                    PhoneChangeRequest.id == Notification.entity_id,
+                )
+                .where(
+                    Notification.entity_type == "phone-recoveries",
+                    Notification.user_id == PhoneChangeRequest.user_id,
+                    Notification.notification_type == "recovery_old_phone_notice",
+                    Notification.entity_id == request_id,
+                    PhoneChangeRequest.id == request_id,
+                    NotificationDelivery.channel == "sms",
+                    NotificationDelivery.operation_key == operation_key,
+                    NotificationDelivery.status == "delivered",
+                    NotificationDelivery.outcome == "confirmed",
+                    NotificationDelivery.provider_name.is_not(None),
+                    NotificationDelivery.provider_message_id.is_not(None),
+                    NotificationDelivery.delivered_at.is_not(None),
+                    NotificationDelivery.recipient_binding_hash
+                    == PhoneChangeRequest.old_identity_hash,
+                )
+                .with_for_update(of=NotificationDelivery)
+            )
+        ).one_or_none()
+        if row is None:
+            return None
+        delivery, _, recovery = row
+        if (
+            recovery.old_identity_hash is None
+            or delivery.delivered_at is None
+            or delivery.provider_name is None
+            or delivery.provider_message_id is None
+        ):
+            return None
+        return DeliveryEvidence(
+            request_id=request_id,
+            original_identity_hash=recovery.old_identity_hash,
+            operation_key=delivery.operation_key,
+            outcome="delivered",
+            occurred_at=delivery.delivered_at,
+        )
+
+
 class Recovery:
     def __init__(self, auth: AdminAuth, notices: NoticeEvidenceReader | None = None) -> None:
         self.auth = auth
-        self.notices = notices
+        self.notices = notices or DatabaseNoticeEvidenceReader()
 
     async def _scope(
         self, session: TransactionSession, principal: Principal, target: uuid.UUID

@@ -18,6 +18,7 @@ import pytest
 from app.modules.reference.geography_import import run_import
 from app.modules.reference.operator import OperatorRejectedError
 from app.modules.reference.seed import run_seed
+from app.modules.reference.settings_registry import SEEDED
 from sqlalchemy import text
 
 pytestmark = pytest.mark.integration
@@ -70,10 +71,10 @@ def _tot(entity_counts: Any, field: str) -> int:
 # --------------------------------------------------------------- seed
 async def test_first_seed_inserts_every_seeded_row(sessionmaker: Any) -> None:
     report = await run_seed(sessionmaker, apply=True)
-    assert _tot(report.entities, "inserted") == 15 + 10 + 62
+    assert _tot(report.entities, "inserted") == 15 + 10 + len(SEEDED)
     assert await _count(sessionmaker, "trades") == 15
     assert await _count(sessionmaker, "employer_categories") == 10
-    assert await _count(sessionmaker, "settings") == 62
+    assert await _count(sessionmaker, "settings") == len(SEEDED)
 
 
 async def test_rerun_seed_reports_zero_inserts_and_zero_updates(
@@ -85,14 +86,14 @@ async def test_rerun_seed_reports_zero_inserts_and_zero_updates(
     report = await run_seed(sessionmaker, apply=True)
     assert _tot(report.entities, "inserted") == 0
     assert _tot(report.entities, "updated") == 0
-    assert _tot(report.entities, "unchanged") == 15 + 10 + 62
+    assert _tot(report.entities, "unchanged") == 15 + 10 + len(SEEDED)
     assert await _ids(sessionmaker, "trades", "slug") == trade_ids
     assert await _ids(sessionmaker, "employer_categories", "slug") == category_ids
 
 
 async def test_dry_run_writes_nothing(sessionmaker: Any, truncate_tables: None) -> None:
     report = await run_seed(sessionmaker, apply=False)
-    assert _tot(report.entities, "inserted") == 15 + 10 + 62
+    assert _tot(report.entities, "inserted") == 15 + 10 + len(SEEDED)
     assert await _count(sessionmaker, "trades") == 0
     assert await _count(sessionmaker, "settings") == 0
 

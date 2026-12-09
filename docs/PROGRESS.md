@@ -1,6 +1,36 @@
 # Implementation progress
 
-## Prompt 06 — admin security and review (2026-12-09)
+## Prompt 07 — notifications, delivery and transactional outbox (PR review)
+
+Assigned branch: `arena/2ad00729-mokama-v1`, based on merged Prompt 06
+`a716bc35b0acfc3c8dad8b8925300b8e1715c10e`. Implementation adds migration
+`1bd7c0ba45f3` (single Alembic head; no new tables), 39 binding notification
+types in `en`, `hi`, and `or` (117 required localized entries), five existing
+workflow integrations, inbox/preferences, signed pagination and SSE replay,
+fenced outbox/delivery workers, fail-closed provider/receipt contracts, and a
+database-backed Prompt 06 recovery evidence reader. Hindi/Odia translations
+remain unreviewed machine translations. No future business-event producers or
+Prompt 08/09 work was added. See `docs/NOTIFICATIONS.md` for endpoint inventory,
+processing, retry, privacy and production limitations.
+
+Final local chained validation on Python 3.11.2, PostgreSQL 16.16 and Redis
+6.2.14: `make ci-tests` passed 291 integration + 415 unit tests and 706 total
+(0 skipped), with 86.69% overall coverage against the preserved 85% floor.
+Notification package coverage is 71% (measured separately with
+`coverage report --include='app/modules/notifications/*'`). Ruff lint/format,
+strict mypy (169 source files), docs, Docker config, lockfile, dependency audit,
+workflow syntax, `git diff --check`, Alembic head and drift checks passed.
+Prompt 07 regression tests are in `tests/integration/test_notifications.py`,
+`tests/integration/test_notifications_concurrency.py`,
+`tests/integration/test_notification_stream_ordering.py`,
+`tests/integration/test_migrations.py::test_prompt07_upgrade_preserves_legacy_records_without_confirming_delivery`,
+and `tests/unit/test_notification_stream_cursor.py`. GitHub Python 3.11/3.12 CI
+against PostgreSQL 16/Redis 7 is the merge gate; local Python 3.12, Redis 7,
+Docker build and production-provider behavior were not run. Production external
+providers and production recovery finalization remain blocked pending approved
+provider submission/receipt authentication and identity evidence policy.
+
+## Prompt 06 — admin security and review (2026-12-09; MERGED into main at `a716bc35b0acfc3c8dad8b8925300b8e1715c10e`)
 
 Assigned branch `arena/1a59c153-mokama-v1`; merged Prompt 05 baseline
 `4b7bc942bd5b0a0ee16814c40afa308e45f44e02`. Local baseline: 657 tests

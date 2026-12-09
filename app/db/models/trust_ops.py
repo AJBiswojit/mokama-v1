@@ -122,7 +122,16 @@ class Notification(UUIDPrimaryKey, CreatedAt, Base):
     __tablename__ = "notifications"
     __table_args__ = (
         UniqueConstraint("dedupe_key"),
+        UniqueConstraint("user_id", "stream_seq"),
+        CheckConstraint("stream_seq > 0", name="stream_seq_positive"),
+        CheckConstraint("template_version > 0", name="template_version_positive"),
+        CheckConstraint("language IN ('en', 'hi', 'or')", name="language_valid"),
+        CheckConstraint(
+            "role_context IS NULL OR role_context IN ('worker', 'employer')",
+            name="role_context_valid",
+        ),
         Index("ix_notifications_user_read_created", "user_id", "read_at", "created_at"),
+        Index("ix_notifications_user_stream_seq", "user_id", "stream_seq"),
         Index("ix_notifications_entity", "entity_type", "entity_id"),
     )
 
@@ -138,16 +147,32 @@ class Notification(UUIDPrimaryKey, CreatedAt, Base):
     entity_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
     entity_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
     dedupe_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    language: Mapped[str] = mapped_column(String(2), nullable=False, server_default="en")
+    template_version: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="1")
+    role_context: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    rendered_title: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    rendered_body: Mapped[str | None] = mapped_column(Text, nullable=True)
+    stream_seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
     read_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
 
 
 class NotificationDelivery(UUIDPrimaryKey, Timestamped, Base):
     __tablename__ = "notification_deliveries"
     __table_args__ = (
+        UniqueConstraint("notification_id", "channel"),
+        UniqueConstraint("operation_key"),
         CheckConstraint("attempts >= 0", name="attempts_nonnegative"),
+        CheckConstraint("fencing_token >= 0", name="fencing_token_nonnegative"),
+        CheckConstraint(
+            "outcome IS NULL OR outcome IN "
+            "('accepted', 'retryable_failure', 'definitive_failure', 'uncertain', "
+            "'confirmed', 'exhausted', 'deferred', 'blocked')",
+            name="outcome_valid",
+        ),
         enum_check(NotificationChannel, column="channel", name="channel_valid"),
         enum_check(DeliveryStatus, column="status", name="status_valid"),
         Index("ix_notification_deliveries_status_channel", "status", "channel"),
+        Index("ix_notification_deliveries_ready", "status", "next_attempt_at", "lease_expires_at"),
         Index("ix_notification_deliveries_notification", "notification_id"),
         Index(
             "uq_notification_deliveries_provider_message",
@@ -164,7 +189,18 @@ class NotificationDelivery(UUIDPrimaryKey, Timestamped, Base):
     channel: Mapped[str] = mapped_column(String(16), nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="queued")
     provider_message_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    operation_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    provider_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    outcome: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    lease_token: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
+    lease_expires_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    fencing_token: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    next_attempt_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    last_attempt_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    accepted_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    delivered_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    recipient_binding_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     sent_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
 
@@ -223,7 +259,9 @@ class OutboxEvent(UUIDPrimaryKey, CreatedAt, Base):
     __table_args__ = (
         UniqueConstraint("event_key"),
         CheckConstraint("attempts >= 0", name="attempts_nonnegative"),
-        Index("ix_outbox_events_unpublished", "published_at", "next_attempt_at"),
+        CheckConstraint("fencing_token >= 0", name="fencing_token_nonnegative"),
+        CheckConstraint("status IN ('pending', 'processed', 'failed')", name="status_valid"),
+        Index("ix_outbox_events_unpublished", "status", "next_attempt_at"),
         Index("ix_outbox_events_aggregate", "aggregate_type", "aggregate_id"),
         Index("ix_outbox_events_lease", "lease_expires_at"),
     )
@@ -233,11 +271,14 @@ class OutboxEvent(UUIDPrimaryKey, CreatedAt, Base):
     aggregate_type: Mapped[str] = mapped_column(String(64), nullable=False)
     aggregate_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="pending")
     published_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     next_attempt_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     lease_token: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
     lease_expires_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    fencing_token: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+    claimed_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     last_attempt_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 

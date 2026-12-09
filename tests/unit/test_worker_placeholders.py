@@ -17,11 +17,11 @@ from app.workers import arq_app, outbox_publisher, scheduler_loop
 pytestmark = pytest.mark.unit
 
 
-def test_worker_settings_register_no_functions() -> None:
+def test_worker_settings_register_notification_polling() -> None:
     settings = arq_app.WorkerSettings()
-    assert settings.functions == []
-    assert settings.cron_jobs == []
-    assert arq_app.WORKER_IMPLEMENTED is False
+    assert settings.functions == [arq_app.poll_notification_work]
+    assert len(settings.cron_jobs) == 1
+    assert arq_app.WORKER_IMPLEMENTED is True
 
 
 def test_worker_settings_expose_redis_from_configuration(
@@ -36,10 +36,10 @@ def test_worker_settings_expose_redis_from_configuration(
     assert Settings().redis_url.endswith("/1")
 
 
-def test_worker_startup_logs_a_warning_not_a_success() -> None:
+def test_worker_lifecycle_hooks_are_registered() -> None:
     settings = arq_app.WorkerSettings()
-    # The on_startup hook exists and is callable; it only emits a warning.
     assert callable(settings.on_startup)
+    assert callable(settings.on_shutdown)
 
 
 async def test_scheduler_refuses_to_pretend_to_run() -> None:
@@ -48,10 +48,10 @@ async def test_scheduler_refuses_to_pretend_to_run() -> None:
         await scheduler_loop.start_loop()
 
 
-async def test_outbox_publisher_refuses_to_pretend_to_run() -> None:
-    assert outbox_publisher.OUTBOX_PUBLISHER_IMPLEMENTED is False
-    with pytest.raises(outbox_publisher.OutboxPublisherNotImplementedError):
-        await outbox_publisher.start_publisher()
+def test_outbox_publisher_is_registered_as_implemented() -> None:
+    assert outbox_publisher.OUTBOX_PUBLISHER_IMPLEMENTED is True
+    assert callable(outbox_publisher.start_publisher)
+    assert outbox_publisher.describe()["durable_source"] == "outbox_events"
 
 
 def test_describe_matches_the_readiness_report() -> None:
@@ -62,9 +62,11 @@ def test_describe_matches_the_readiness_report() -> None:
         "outbox_publisher": outbox_publisher.describe(),
     }
     assert set(described) == set(BACKGROUND_COMPONENTS)
-    for name, description in described.items():
-        assert description["implemented"] is False, name
-        assert description["detail"] == BACKGROUND_COMPONENTS[name], name
+    assert described["worker"]["implemented"] is True
+    assert described["outbox_publisher"]["implemented"] is True
+    assert described["scheduler"]["implemented"] is False
+    for name in described:
+        assert BACKGROUND_COMPONENTS[name] == described[name]["detail"]
 
 
 def test_scheduler_heartbeat_key_contract() -> None:

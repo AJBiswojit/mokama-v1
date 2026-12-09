@@ -4,7 +4,7 @@ Owner brief STEP 4:
   1. ``/healthz`` is process liveness, independent of database availability.
   2. ``/readyz`` verifies real PostgreSQL and Redis connectivity with bounded
      timeouts and returns 503 when either required dependency is unavailable.
-  3. Scheduler and worker placeholders are reported as not implemented.
+  3. Background health is not claimed without an API-visible worker heartbeat.
 
 Owner brief STEP 5 requires *failure* cases, so the suite deliberately breaks
 each dependency: a wrong port for the engine, a closed socket for Redis, and a
@@ -70,10 +70,10 @@ async def test_readyz_is_200_when_both_dependencies_are_healthy(
         assert len(REQUIRED_EXTENSIONS) == 4
 
 
-async def test_readyz_reports_background_components_as_not_implemented(
+async def test_readyz_does_not_claim_unobserved_background_health(
     test_settings: Settings,
 ) -> None:
-    """No fabricated worker/scheduler health (owner brief STEP 4 item 3)."""
+    """Worker code exists, but readiness waits for an API-visible heartbeat."""
     app = create_app(test_settings)
     async with lifespan_client(app) as client:
         body = (await client.get("/readyz")).json()

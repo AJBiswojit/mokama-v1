@@ -6,6 +6,7 @@ import datetime as dt
 import uuid
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     Date,
@@ -76,6 +77,9 @@ class User(UUIDPrimaryKey, Timestamped, Base):
     pin_locked_until: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     pin_recovery_required: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false")
+    )
+    notification_stream_seq: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default="0"
     )
     last_login_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     date_of_birth: Mapped[dt.date | None] = mapped_column(Date, nullable=True)
