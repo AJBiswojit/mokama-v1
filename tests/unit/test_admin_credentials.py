@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import threading
-from base64 import urlsafe_b64encode
+from base64 import urlsafe_b64decode, urlsafe_b64encode
 from typing import Any
 
 import pyotp
@@ -27,12 +27,21 @@ def test_encryption_context_rotation_and_invalid_envelope() -> None:
     primary = key()
     secondary = urlsafe_b64encode(bytes(reversed(range(32)))).decode()
     original = IdentityCipher([primary]).encrypt("synthetic", "scope:a")
+    version, kid, encoded = original.split(".")
+    new = IdentityCipher([secondary, primary]).encrypt("synthetic", "scope:a")
+    assert version == "v1" and new.split(".")[1] != kid
+    with pytest.raises(ServiceUnavailable):
+        IdentityCipher([primary]).decrypt(new, "scope:a")
+    raw = bytearray(urlsafe_b64decode(encoded))
+    raw[-1] ^= 1
+    tampered = f"{version}.{kid}.{urlsafe_b64encode(raw).decode()}"
     assert IdentityCipher([secondary, primary]).decrypt(original, "scope:a") == "synthetic"
     for keys, scope, ciphertext in [
         ([primary], "scope:b", original),
         ([secondary], "scope:a", original),
         ([primary], "scope:a", original.replace("v1", "v2", 1)),
         ([primary], "scope:a", "invalid"),
+        ([primary], "scope:a", tampered),
     ]:
         with pytest.raises(ServiceUnavailable):
             IdentityCipher(keys).decrypt(ciphertext, scope)

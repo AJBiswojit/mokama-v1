@@ -31,5 +31,5 @@ class IdentityCipher:
                 raise ValueError
             data = urlsafe_b64decode(payload)
             return self._keys[kid].decrypt(data[:12], data[12:], context.encode()).decode()
-        except (ValueError, KeyError, InvalidTag) as exc:
-            raise ServiceUnavailable() from exc
+        except (ValueError, KeyError, InvalidTag):
+            raise ServiceUnavailable() from None

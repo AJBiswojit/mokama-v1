@@ -123,6 +123,7 @@ def downgrade() -> None:
     op.execute("""DO $$ BEGIN
        IF EXISTS (SELECT 1 FROM public.admin_users WHERE totp_enabled OR bootstrap_hash IS NOT NULL
                    OR linked_user_id IS NOT NULL OR review_identity_attested OR challenges <> '{}'::jsonb)
+          OR EXISTS (SELECT 1 FROM public.profile_change_requests WHERE baseline_hash IS NOT NULL)
           OR EXISTS (SELECT 1 FROM public.admin_action_approvals)
           OR EXISTS (SELECT 1 FROM public.phone_change_requests WHERE recovery_path IS NOT NULL)
        THEN RAISE EXCEPTION 'downgrade 0008 would lose security state' USING ERRCODE='55000'; END IF;

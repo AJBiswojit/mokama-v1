@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from base64 import b32decode, b64decode
 from typing import Any
 
-from app.core.errors import Conflict, Forbidden, NotFound
+from argon2 import Type, extract_parameters
+from argon2.exceptions import InvalidHashError
+
+from app.core.errors import Conflict, Forbidden, NotFound, ServiceUnavailable
 from app.core.security import generate_token, sha256_hex
 from app.core.uow import UnitOfWork
 from app.db.models.identity import AdminUser
@@ -14,7 +18,7 @@ from app.modules.admin_auth import repository as repo
 from app.modules.admin_auth.audit import audit
 from app.modules.admin_auth.credentials import DUMMY_HASH
 from app.modules.admin_auth.permissions import ACCOUNTS
-from app.modules.admin_auth.service import AdminAuth, Principal
+from app.modules.admin_auth.service import AdminAuth, Principal, enabled
 from app.modules.admin_console import approvals
 
 
@@ -32,6 +36,36 @@ def metadata(admin: AdminUser) -> dict[str, Any]:
 class Accounts:
     def __init__(self, auth: AdminAuth) -> None:
         self.auth = auth
+
+    def _usable_super_admin(self, admin: AdminUser, now: dt.datetime) -> bool:
+        """Check stored credential viability without performing Argon2 under the lock."""
+        if not (
+            self.auth.settings.admin_jwt_secrets
+            and admin.role == "super_admin"
+            and enabled(admin, now)
+            and admin.totp_enabled
+            and admin.totp_secret_encrypted
+            and admin.bootstrap_hash is None
+            and admin.password_hash != DUMMY_HASH
+        ):
+            return False
+        try:
+            params = extract_parameters(admin.password_hash)
+            if (
+                params.type is not Type.ID
+                or params.version != 19
+                or params.parallelism < 1
+                or params.time_cost < 1
+                or params.memory_cost < 8 * params.parallelism
+            ):
+                return False
+            for part, minimum in zip(admin.password_hash.split("$")[-2:], (8, 4), strict=True):
+                if len(b64decode(part + "=" * (-len(part) % 4), validate=True)) < minimum:
+                    return False
+            secret = self.auth.cipher.decrypt(admin.totp_secret_encrypted, f"admin-totp:{admin.id}")
+            return len(b32decode(secret + "=" * (-len(secret) % 8), casefold=True)) >= 20
+        except (InvalidHashError, ValueError, ServiceUnavailable):
+            return False
 
     async def read(self, principal: Principal, admin_id: uuid.UUID | None) -> list[dict[str, Any]]:
         async with UnitOfWork(self.auth.sessions) as uow:
@@ -121,12 +155,9 @@ class Accounts:
                 status == "disabled" or role not in (None, "super_admin")
             ) and row.role == "super_admin":
                 others = await repo.admins(uow.session)
+                now = self.auth.clock.now()
                 if not any(
-                    other.id != row.id
-                    and other.role == "super_admin"
-                    and other.status == "active"
-                    and other.totp_enabled
-                    for other in others
+                    other.id != row.id and self._usable_super_admin(other, now) for other in others
                 ):
                     raise Conflict(details={"reason": "last_usable_super_admin"})
             if name is not None:

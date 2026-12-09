@@ -14,7 +14,7 @@ import httpx
 import pyotp
 import pytest
 from app.core.clock import FrozenClock, SystemClock
-from app.core.config import Settings
+from app.core.config import PaymentMode, Settings
 from app.core.security import generate_token, hash_password
 from app.core.uow import UnitOfWork
 from app.db.models.identity import AdminSession, AdminUser, User
@@ -89,6 +89,7 @@ async def admin_env(
         update={
             "admin_jwt_secrets": [generate_token()],
             "jwt_secrets": [generate_token()],
+            "payment_mode": PaymentMode.RECORD_ONLY,
             "identity_encryption_keys": [
                 urlsafe_b64encode(uuid.uuid4().bytes + uuid.uuid4().bytes).decode()
             ],
@@ -257,14 +258,20 @@ async def test_domains_refresh_replay_and_expiry(admin_env: Environment) -> None
     ).status_code == 401
 
 
-async def test_one_use_provisioning_recent_boundary_and_disable(admin_env: Environment) -> None:
+async def test_one_use_provisioning_recent_boundary_and_disable(
+    admin_env: Environment,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from app.db.models.idempotency import IdempotencyKey
+
+    caplog.set_level("INFO", logger="httpx")
     env = admin_env
     client = env.clients[0]
     super_id, _, _ = await env.admin(enrolled=True)
     admin_headers = await env.direct_session(super_id)
     response = await client.post(
         "/api/v1/admin/admin-users",
-        headers=admin_headers,
+        headers={**admin_headers, "Idempotency-Key": str(uuid.uuid4())},
         json={
             "email": "operator@example.test",
             "full_name": "Support Operator",
@@ -272,6 +279,7 @@ async def test_one_use_provisioning_recent_boundary_and_disable(admin_env: Envir
         },
     )
     assert response.status_code == 201, response.text
+    assert response.headers["cache-control"] == "no-store"
     member = response.json()
     credential = member["bootstrap_credential"]
     challenge = await initiate(client, member["email"], credential)
@@ -280,7 +288,17 @@ async def test_one_use_provisioning_recent_boundary_and_disable(admin_env: Envir
             f"{PREFIX}/login", json={"email": member["email"], "password": credential}
         )
     ).status_code == 401
-    pair, _ = await enroll(env, challenge, PASSWORD)
+    pair, totp = await enroll(env, challenge, PASSWORD)
+    assert "HTTP Request" in caplog.text
+    for secret in (
+        credential,
+        PASSWORD,
+        totp.secret,
+        pair["access_token"],
+        pair["refresh_token"],
+        *pair["backup_codes"],
+    ):
+        assert secret not in caplog.text
     assert (await client.get("/api/v1/admin/settings", headers=headers(pair))).status_code == 403
     env.clock.advance(seconds=300)
     path = f"/api/v1/admin/admin-users/{member['id']}/disable"
@@ -295,9 +313,14 @@ async def test_one_use_provisioning_recent_boundary_and_disable(admin_env: Envir
     async with env.sessions() as db:
         assert not (await db.scalars(select(AuditLog).where(AuditLog.reason == credential))).all()
         assert await db.get(User, uuid.UUID(member["id"])) is None
+        assert not (await db.scalars(select(IdempotencyKey))).all()
 
 
 async def test_maker_checker_binding_and_concurrent_execution(admin_env: Environment) -> None:
+    from app.db.models.identity import AdminActionApproval
+    from sqlalchemy import text
+    from sqlalchemy.exc import DBAPIError
+
     env = admin_env
     first, second = env.clients
     maker, _, _ = await env.admin(enrolled=True)
@@ -314,12 +337,45 @@ async def test_maker_checker_binding_and_concurrent_execution(admin_env: Environ
     assert (
         await first.post(f"{path}/{approval}/approve", json=body, headers=maker_headers)
     ).status_code == 403
+    assert (
+        await second.post(f"{path}/{approval}/approve", json=body, headers=target_headers)
+    ).status_code == 403
+    rejected = await first.post(path, json=body, headers=maker_headers)
+    rejected_id = rejected.json()["id"]
+    assert (
+        await second.post(f"{path}/{rejected_id}/reject", json=body, headers=checker_headers)
+    ).status_code == 200
+    assert (
+        await first.post(f"{path}/{rejected_id}/execute", json=body, headers=maker_headers)
+    ).status_code == 409
     changed = {**body, "role": "super_admin"}
     assert (
         await second.post(f"{path}/{approval}/approve", json=changed, headers=checker_headers)
     ).status_code == 409
     accepted = await second.post(f"{path}/{approval}/approve", json=body, headers=checker_headers)
     assert accepted.status_code == 200, accepted.text
+    async with env.sessions.begin() as db:
+        await db.execute(
+            text("""CREATE FUNCTION public.test_reject_role_audit() RETURNS trigger
+            LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture audit failure'; END $$""")
+        )
+        await db.execute(
+            text("""CREATE TRIGGER test_reject_role_audit BEFORE INSERT ON public.audit_log
+            FOR EACH ROW WHEN (NEW.action = 'admin.role_grant.execute')
+            EXECUTE FUNCTION public.test_reject_role_audit()""")
+        )
+    try:
+        with pytest.raises(DBAPIError, match="fixture audit failure"):
+            await first.post(f"{path}/{approval}/execute", json=body, headers=maker_headers)
+        async with env.sessions() as db:
+            record = await db.get(AdminActionApproval, uuid.UUID(approval))
+            member = await db.get(AdminUser, target)
+            assert record and record.state == "approved" and record.executed_at is None
+            assert member and member.role == "support"
+        assert (await first.get(f"{PREFIX}/sessions", headers=target_headers)).status_code == 200
+    finally:
+        async with env.sessions.begin() as db:
+            await db.execute(text("DROP FUNCTION public.test_reject_role_audit() CASCADE"))
     results = await asyncio.gather(
         first.post(f"{path}/{approval}/execute", json=body, headers=maker_headers),
         second.post(f"{path}/{approval}/execute", json=body, headers=checker_headers),
@@ -327,8 +383,8 @@ async def test_maker_checker_binding_and_concurrent_execution(admin_env: Environ
     assert sorted(result.status_code for result in results) == [200, 409]
     assert (await first.get(f"{PREFIX}/sessions", headers=target_headers)).status_code == 401
     async with env.sessions() as db:
-        record = await db.get(AdminUser, target)
-        assert record is not None and record.role == "moderator"
+        updated_admin = await db.get(AdminUser, target)
+        assert updated_admin is not None and updated_admin.role == "moderator"
 
 
 async def test_concurrent_super_admin_disablement_preserves_one(admin_env: Environment) -> None:
@@ -527,7 +583,9 @@ def clean_file(
     )
 
 
-async def test_document_and_profile_change_decisions(admin_env: Environment) -> None:
+async def test_document_and_profile_change_decisions(
+    admin_env: Environment, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from app.db.models.identity import (
         ApprovalRequest,
         Consent,
@@ -538,8 +596,10 @@ async def test_document_and_profile_change_decisions(admin_env: Environment) -> 
     )
     from app.db.models.reference import Block, District, State
     from app.modules.users.service import notice_catalogue, profile_change_baseline
+    from app.modules.users.storage import LocalStorage
 
     env = admin_env
+    assert env.settings.payment_mode is PaymentMode.RECORD_ONLY
     client = env.clients[0]
     actor, _, _ = await env.admin("moderator", enrolled=True)
     auth = await env.direct_session(actor)
@@ -630,6 +690,28 @@ async def test_document_and_profile_change_decisions(admin_env: Environment) -> 
     root = "/api/v1/admin"
     doc = f"{root}/verification-documents/{doc_id}"
     assert (await client.get(f"{doc}/evidence/{uuid.uuid4()}/url", headers=auth)).status_code == 404
+    download_url = LocalStorage.download_url
+
+    async def audited_download(
+        storage: LocalStorage,
+        file_id: uuid.UUID,
+        key: str,
+        expires: int,
+        version: str | None = None,
+    ) -> str:
+        async with env.sessions() as db:
+            event = (
+                await db.scalars(
+                    select(AuditLog).where(
+                        AuditLog.action == "admin.review_evidence_access",
+                        AuditLog.entity_id == doc_id,
+                    )
+                )
+            ).one()
+            assert event.actor_id == actor
+        return await download_url(storage, file_id, key, expires, version)
+
+    monkeypatch.setattr(LocalStorage, "download_url", audited_download)
     result = await client.get(f"{doc}/evidence/{doc_id}/url", headers=auth)
     assert result.status_code == 200, result.text
     assert result.json()["expires_at"] == int(now.timestamp()) + 60
@@ -658,6 +740,19 @@ async def test_document_and_profile_change_decisions(admin_env: Environment) -> 
                 granted_at=now,
             )
         )
+    async with UnitOfWork(env.sessions) as uow:
+        subject = await uow.session.raw.get(User, uid)
+        assert subject is not None
+        subject.adult_eligibility_status = "unknown"
+    denied = await client.post(approve_role, headers=hdr, json={"reason_code": "verified_profile"})
+    assert (
+        denied.status_code == 422
+        and denied.json()["error"]["details"]["reason"] == "AGE_NOT_ESTABLISHED"
+    )
+    async with UnitOfWork(env.sessions) as uow:
+        subject = await uow.session.raw.get(User, uid)
+        assert subject is not None
+        subject.adult_eligibility_status = "self_declared"
     role_response = await client.post(
         approve_role, headers=hdr, json={"reason_code": "verified_profile"}
     )
@@ -696,15 +791,17 @@ async def test_recovery_requires_confirmed_notice_and_cooldown_then_revokes_sess
     admin_env: Environment,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    from app.core.errors import Conflict, ServiceUnavailable
+    from app.core.errors import Conflict, Forbidden, ServiceUnavailable, Unauthorized
     from app.core.security import hmac_sha256
     from app.core.uow import TransactionSession
     from app.db.models.identity import AuthSession, PhoneChangeRequest, RecoveryEvidence
     from app.modules.admin_console.recovery import DeliveryEvidence, Recovery
-    from app.modules.auth.recovery import recovery_old_identity
+    from app.modules.auth.recovery import PhoneChangeService, recovery_old_identity
 
     caplog.set_level("INFO", logger="httpx")
     env = admin_env
+    from app.core.config import AppEnv
+
     maker, _, _ = await env.admin(enrolled=True)
     checker, _, _ = await env.admin(enrolled=True)
     maker_auth = await env.direct_session(maker)
@@ -798,7 +895,23 @@ async def test_recovery_requires_confirmed_notice_and_cooldown_then_revokes_sess
     receipts = Receipts()
     svc = Recovery(env.service, receipts)
     approval = await svc.authorize_mutation(a, target, "synthetic_identity_review")
+    with pytest.raises(Conflict):
+        await svc.finalize(a, target, approval)
+    with pytest.raises(Forbidden):
+        await svc.authorize_mutation(a, target, "self_check", approval_id=approval)
     await svc.authorize_mutation(b, target, "independent_check", approval_id=approval)
+    prod = AdminAuth(
+        env.sessions,
+        env.settings.model_copy(update={"app_env": AppEnv.PROD}),
+        env.clock,
+        HashSlots(),
+    )
+    with pytest.raises(ServiceUnavailable):
+        await Recovery(prod, receipts).finalize(a, target, approval)
+    async with UnitOfWork(env.sessions) as uow:
+        request = await uow.session.raw.get(PhoneChangeRequest, target)
+        assert request is not None
+        request.notice_sent_at = now
     with pytest.raises(ServiceUnavailable):
         await Recovery(env.service).finalize(a, target, approval)
     with pytest.raises(Conflict) as exc:
@@ -808,7 +921,11 @@ async def test_recovery_requires_confirmed_notice_and_cooldown_then_revokes_sess
     with pytest.raises(Conflict) as exc:
         await svc.finalize(a, target, approval)
     assert exc.value.details["reason"] == "recovery_cooldown"
-    env.clock.advance(seconds=30)
+    env.clock.advance(seconds=29.999999)
+    with pytest.raises(Conflict) as exc:
+        await svc.finalize(a, target, approval)
+    assert exc.value.details["reason"] == "recovery_cooldown"
+    env.clock.advance(microseconds=1)
     async with UnitOfWork(env.sessions) as uow:
         original = await uow.session.raw.get(User, user_id)
         assert original and original.phone_verified_at
@@ -845,6 +962,33 @@ async def test_recovery_requires_confirmed_notice_and_cooldown_then_revokes_sess
         )
         assert session and session.revoke_reason == "lost_phone_recovered"
         assert row and row.state == "completed" and row.encrypted_decision_reason
+        audit = (
+            await db.scalars(
+                select(AuditLog).where(
+                    AuditLog.action == "admin.recovery_complete", AuditLog.entity_id == target
+                )
+            )
+        ).one()
+        assert audit.after == {"state": "completed", "approval_id": str(approval)}
+        from app.db.models.trust_ops import OutboxEvent
+
+        outbox = (
+            await db.scalars(select(OutboxEvent).where(OutboxEvent.aggregate_id == target))
+        ).all()
+        assert {event.event_key for event in outbox} == {
+            f"recovery.old_phone_notice_requested:{target}",
+            f"recovery.completed:{target}",
+        }
+        assert len(outbox) == 2 and all(
+            phone not in str(event.payload) and "Synthetic comparison" not in str(event.payload)
+            for event in outbox
+        )
+        # These methods need no OTP provider: the request state itself invalidates the capability.
+        phone_service = PhoneChangeService(env.sessions, None, seed, env.clock, None)  # type: ignore[arg-type]
+        capability = phone_service._recovery_capability(row)
+    with pytest.raises(Unauthorized):
+        await phone_service.recovery_request(target, capability)
+    async with env.sessions() as db:
         from app.db.models.idempotency import IdempotencyKey
 
         replays = (
@@ -1164,3 +1308,97 @@ async def test_queue_signed_cursor_risk_age_and_overdue_scope(admin_env: Environ
     async with env.sessions() as db:
         rows = await TransactionSession(db).execute(overdue_approvals(now))
         assert [row.id for row in rows.scalars()] == [first_id]
+
+
+async def test_unusable_super_admin_cannot_replace_last_usable_admin(
+    admin_env: Environment,
+) -> None:
+    env = admin_env
+    actor, _, _ = await env.admin(enrolled=True)
+    other, _, _ = await env.admin(enrolled=True)
+    auth = await env.direct_session(actor)
+    path = f"/api/v1/admin/admin-users/{actor}"
+    other_auth = await env.direct_session(other)
+    async with env.sessions() as db:
+        original = await db.get(AdminUser, other)
+        assert original is not None
+        digest, secret = original.password_hash, original.totp_secret_encrypted
+    for update in (
+        {"totp_enabled": False},
+        {"status": "disabled"},
+        {"totp_secret_encrypted": None},
+        {"totp_secret_encrypted": "wrong-key-or-corrupt-envelope"},
+        {"password_hash": "not-argon2"},
+        {"locked_until": env.clock.now() + dt.timedelta(minutes=15)},
+    ):
+        # Acting via this admin's still-live session, the other unusable account is the caller.
+        # A disabled/un-enrolled caller fails authentication before the last-admin check.
+        async with UnitOfWork(env.sessions) as uow:
+            row = await uow.session.raw.get(AdminUser, other)
+            assert row is not None
+            row.password_hash, row.totp_secret_encrypted = digest, secret
+            row.totp_enabled, row.status, row.locked_until = True, "active", None
+            for key, value in update.items():
+                setattr(row, key, value)
+        result = await env.clients[1].patch(
+            path, headers=other_auth, json={"role": "support", "reason_code": "staffing"}
+        )
+        assert result.status_code == (401 if {"status", "totp_enabled"} & update.keys() else 409)
+    assert (await env.clients[0].get(path, headers=auth)).json()["role"] == "super_admin"
+
+
+async def test_factor_attempt_limit_generation_and_session_bound_step_up(
+    admin_env: Environment,
+) -> None:
+    env = admin_env
+    first, second = env.clients
+    actor, email, _ = await env.admin()
+    pair, totp = await enroll(env, await initiate(first, email))
+    before = await initiate(first, email)
+    env.clock.advance(seconds=30)
+    proof = {"password": PASSWORD, "code": totp.at(env.clock.now())}
+    assert (
+        await first.post(f"{PREFIX}/reauth", headers=headers(pair), json=proof)
+    ).status_code == 204
+    refresh = await second.post(f"{PREFIX}/refresh", json={"refresh_token": pair["refresh_token"]})
+    assert refresh.status_code == 200 and refresh.headers["cache-control"] == "no-store"
+    change = f"{PREFIX}/password/change"
+    password = {"new_password": "updated independent test passphrase"}
+    assert (
+        await second.post(change, headers=headers(refresh.json()), json=password)
+    ).status_code == 403
+    backup = await second.post(
+        f"{PREFIX}/2fa",
+        json={"challenge_id": before, "code": pair["backup_codes"][0], "backup": True},
+    )
+    assert backup.status_code == 200
+    assert (
+        await second.post(change, headers=headers(backup.json()), json=password)
+    ).status_code == 403
+    outstanding = await initiate(first, email)
+    env.clock.advance(seconds=30)
+    proof["code"] = totp.at(env.clock.now())
+    assert (
+        await second.post(f"{PREFIX}/reauth", headers=headers(backup.json()), json=proof)
+    ).status_code == 204
+    assert (
+        await second.post(change, headers=headers(backup.json()), json=password)
+    ).status_code == 204
+    env.clock.advance(seconds=30)
+    valid_code = totp.at(env.clock.now())
+    assert (
+        await first.post(f"{PREFIX}/2fa", json={"challenge_id": outstanding, "code": valid_code})
+    ).status_code == 401
+    challenge = await initiate(first, email, password["new_password"])
+    for client in (first, second, first, second, first):
+        result = await client.post(
+            f"{PREFIX}/2fa", json={"challenge_id": challenge, "code": "invalid"}
+        )
+        assert result.status_code == 401
+    assert (
+        await second.post(f"{PREFIX}/2fa", json={"challenge_id": challenge, "code": valid_code})
+    ).status_code == 401
+    async with env.sessions() as db:
+        row = await db.get(AdminUser, actor)
+        assert row and row.failed_login_count == 5 and not row.challenges
+        assert row.locked_until == env.clock.now() + dt.timedelta(minutes=15)

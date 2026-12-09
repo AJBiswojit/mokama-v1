@@ -2052,7 +2052,8 @@ async def test_prompt06_settings_and_admin_auth_as_restricted_runtime(
     from app.core.clock import FrozenClock, SystemClock
     from app.core.security import generate_token, hash_password
     from app.main import create_app
-    from app.modules.admin_auth.service import Principal
+    from app.modules.admin_auth.service import AdminAuth, Principal
+    from sqlalchemy.exc import DBAPIError
 
     assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
     owner = _engine(fresh_alembic_target)
@@ -2170,6 +2171,54 @@ async def test_prompt06_settings_and_admin_auth_as_restricted_runtime(
                 path, headers={**hdr, "Idempotency-Key": str(uuid.uuid4())}, json=body
             )
             assert response.status_code == 200, response.text
+            service = AdminAuth(app.state.sessionmaker, settings, clock, app.state.admin_hash_slots)
+            session_id = service.parse(access).session
+            writer_sql = text(
+                "SELECT public.admin_write_setting(:sid,:key,CAST(:value AS jsonb),'pilot',NULL)"
+            )
+            params = {"sid": session_id, "key": "REQUEST_TTL_SECONDS", "value": "601"}
+            async with app.state.engine.begin() as connection:
+                fn = (
+                    await connection.execute(
+                        text("""
+                    SELECT r.rolname, r.rolcanlogin, p.prosecdef, p.proconfig,
+                           EXISTS (SELECT FROM aclexplode(p.proacl) acl
+                                   WHERE acl.grantee=0 AND acl.privilege_type='EXECUTE')
+                    FROM pg_proc p JOIN pg_roles r ON r.oid=p.proowner
+                    WHERE p.oid=CAST('public.admin_write_setting(uuid,text,jsonb,text,text)'
+                                    AS regprocedure)
+                """)
+                    )
+                ).one()
+                assert tuple(fn) == (
+                    "mokama_settings_writer",
+                    False,
+                    True,
+                    ["search_path=pg_catalog"],
+                    False,
+                )
+            for patch in (
+                {"key": "PAYMENT_MODE"},
+                {"value": '"601"'},
+                {"value": "0"},
+                {"value": "604801"},
+            ):
+                with pytest.raises(DBAPIError) as exc:
+                    async with app.state.engine.begin() as connection:
+                        await connection.scalar(writer_sql, {**params, **patch})
+                assert getattr(exc.value.orig, "sqlstate", None) == "22023"
+            with pytest.raises(DBAPIError) as exc:
+                async with app.state.engine.begin() as connection:
+                    await connection.scalar(writer_sql, {**params, "sid": actor})
+            assert getattr(exc.value.orig, "sqlstate", None) == "42501"
+            async with app.state.engine.begin() as connection:
+                assert await connection.scalar(writer_sql, params) is True
+                assert (
+                    await connection.scalar(
+                        text("SELECT updated_by FROM settings WHERE key='REQUEST_TTL_SECONDS'")
+                    )
+                    == actor
+                )
             async with owner.begin() as connection:
                 await connection.execute(
                     text(
@@ -2280,7 +2329,32 @@ async def test_prompt06_upgrade_preserves_legacy_and_downgrade_refuses_security_
             == 0
         )
         assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+        change_id = uuid.uuid4()
         async with engine.begin() as connection:
+            await connection.execute(
+                text(
+                    "INSERT INTO profile_change_requests "
+                    "(id,user_id,role,proposed_fields,baseline_hash) "
+                    "VALUES (:id,:uid,'worker','{}'::jsonb,repeat('a',64))"
+                ),
+                {"id": change_id, "uid": subject},
+            )
+        baseline_refused = _run_alembic_downgrade(
+            fresh_alembic_target, "0007_profiles_verification"
+        )
+        assert baseline_refused.returncode != 0
+        assert "downgrade 0008 would lose security state" in _output(baseline_refused)
+        async with engine.begin() as connection:
+            assert (
+                await connection.scalar(
+                    text("SELECT baseline_hash FROM profile_change_requests WHERE id=:id"),
+                    {"id": change_id},
+                )
+                == "a" * 64
+            )
+            await connection.execute(
+                text("DELETE FROM profile_change_requests WHERE id=:id"), {"id": change_id}
+            )
             await connection.execute(
                 text("UPDATE admin_users SET review_identity_attested=true WHERE id=:id"),
                 {"id": actor},

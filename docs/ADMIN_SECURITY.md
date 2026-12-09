@@ -95,3 +95,21 @@ storage, synthetic notices and test scanner rows demonstrate control flow only.
   Standard decision outbox entries carry scoped IDs, state, role and language,
   not confidential evidence. No Prompt 07 delivery or Prompt 09 scheduling is
   implemented here. Keep migration credentials out of the API environment.
+
+### Final merge-gate clarifications
+
+The last-usable-super-admin guard treats a candidate as usable only while active
+and not currently locked out, with non-bootstrap Argon2id credential material,
+completed MFA, and a context-valid TOTP secret readable with the configured
+keyring. This is a structural check under the existing serialized account
+change; it cannot prove that the independent operator still possesses their
+password and authenticator. No API action reopens installation bootstrap.
+
+The settings function derives audit attribution from a live, recently verified
+session row, not an HTTP body or a caller-supplied actor ID. `mokama_app` is a
+trusted backend identity, not the identity of a human or a boundary against a
+compromised application/database credential. Keep it private; the API remains
+responsible for bearer/RBAC enforcement. Local and CI coverage both use
+`source = ["app"]`, `branch = true`, and `concurrency = ["thread", "greenlet"]`
+with the unchanged 85% floor and exclusions. Coverage reported before enabling
+SQLAlchemy greenlet tracing is not directly comparable with current coverage.

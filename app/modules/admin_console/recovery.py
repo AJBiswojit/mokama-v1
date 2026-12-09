@@ -67,6 +67,7 @@ class Recovery:
             or not row.new_phone_verified_at
             or not row.encrypted_target
             or not row.not_before
+            or user.phone_verified_at is None
             or user.deleted_at is not None
             or user.status in {"suspended", "deleted"}
             or row.old_identity_hash != recovery_old_identity(secret, user)
