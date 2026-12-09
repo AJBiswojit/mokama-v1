@@ -624,6 +624,7 @@ async def test_otp_registration_creates_one_incomplete_role_and_session(
                 "864209",
                 "111222",
                 user.pin_hash,
+                *(session.token_hash for session in auth_sessions),
                 sender.provider_secret,
                 validation_phone,
                 validation_provider_credential,
