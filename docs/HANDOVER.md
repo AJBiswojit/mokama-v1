@@ -7,11 +7,15 @@ from `main` at `c725d2e0f80886b5bfc9415d40e45f060661020a`.
 Baseline `make ci-tests` passed 631 tests, zero skips, 88.49% coverage.
 Prompt 05 code, migration `0007_profiles_verification`, real PostgreSQL/Redis
 and synthetic private-storage tests passed the chained local `make ci-tests`: 255
-integration + 400 unit = 655 full suite, zero skips, 86.07% coverage. Do not
+integration + 400 unit = 655 full suite, zero skips, 86.13% coverage. Do not
 merge this PR as agent and do not begin Prompt 06. Detailed storage, legal-notice, eligibility, recovery and
 production dependencies: `docs/PROFILE_FILE_VERIFICATION.md`. This project
 still lacks real verified Odisha geography, production legal text, an approved
-scanner and provider integrations. Exact-head CI is not yet verified.
+scanner and provider integrations. PR #7: https://github.com/AJBiswojit/mokama-v1/pull/7.
+Both push workflow `48303531669` and PR workflow `48303552418` passed all four
+jobs (Python 3.11, Python 3.12, dependency audit, workflow syntax) at code/docs
+head `1c1990bcb8fd2a5d21b6aea7036a0c365233e5b2`. This later documentation
+record also requires an exact-head CI check after push.
 
 ### What Prompt 03 delivers
 
@@ -65,8 +69,8 @@ then, any feature that needs real Odisha districts or blocks is blocked.
 
 ### Remaining gates and dependencies
 
-The chained local gates passed on the working tree; recheck exact-head GitHub CI
-after push. Strict mypy, Ruff, docs, Docker syntax, lock check, workflow-equivalent
+The chained local gates passed on the code/docs head; verify the final
+documentation commit in GitHub CI after push. Strict mypy, Ruff, docs, Docker syntax, lock check, workflow-equivalent
 runtime dependency audit and Alembic drift passed locally. Do not activate production notices, scanned uploads or
 identity recovery decisions without the approvals documented in
 `docs/PROFILE_FILE_VERIFICATION.md`. Prompt 03 geography still requires a
