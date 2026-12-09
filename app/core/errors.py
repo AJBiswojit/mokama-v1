@@ -29,6 +29,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.core.i18n import parse_accept_language, t
 from app.core.logging import get_logger
 from app.core.request_context import current_request_id, request_id_for_error
 
@@ -376,6 +377,12 @@ def _error_headers(request: Request, extra: dict[str, str] | None = None) -> dic
     return headers
 
 
+def _negotiated_message(request: Request, message_code: str, default: str) -> str:
+    language = parse_accept_language(request.headers.get("accept-language"))
+    translated = t(message_code, language)
+    return translated if translated != message_code else default
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     """Install the handlers that guarantee the envelope on every error."""
 
@@ -398,9 +405,14 @@ def register_exception_handlers(app: FastAPI) -> None:
                 method=request.method,
                 status=exc.http_status,
             )
+        content = exc.to_envelope(request_id=_request_id(request))
+        if exc.message == exc.default_message:
+            content[ERROR_ENVELOPE_KEY]["message"] = _negotiated_message(
+                request, exc.message_code, exc.default_message
+            )
         return JSONResponse(
             status_code=exc.http_status,
-            content=exc.to_envelope(request_id=_request_id(request)),
+            content=content,
             headers=_error_headers(request, exc.headers),
         )
 
@@ -420,7 +432,11 @@ def register_exception_handlers(app: FastAPI) -> None:
             status_code=ValidationFailed.http_status,
             content=error_envelope(
                 code=ValidationFailed.code,
-                message=ValidationFailed.default_message,
+                message=_negotiated_message(
+                    request,
+                    ValidationFailed.message_code,
+                    ValidationFailed.default_message,
+                ),
                 details={"errors": _jsonable_errors(exc)},
                 message_code=ValidationFailed.message_code,
                 request_id=_request_id(request),

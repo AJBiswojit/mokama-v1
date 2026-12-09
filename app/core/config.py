@@ -260,6 +260,13 @@ class Settings(BaseSettings):
     rate_limit_default_window_seconds: int = Field(default=60, gt=0)
     #: Security-critical limiters must fail closed when Redis is unavailable.
     ratelimit_fail_closed: bool = True
+    notification_outbox_max_attempts: int = Field(default=5, ge=1, le=5)
+    notification_delivery_max_attempts: int = Field(default=5, ge=1, le=5)
+    notification_retry_initial_seconds: int = Field(default=30, ge=1, le=900)
+    notification_retry_multiplier: float = Field(default=2.0, ge=1.0, le=2.0)
+    notification_retry_jitter_fraction: float = Field(default=0.2, ge=0.0, le=0.2)
+    notification_retry_max_seconds: int = Field(default=900, ge=30, le=900)
+    notification_claim_lease_seconds: int = Field(default=120, ge=30, le=900)
 
     # --- Pagination (Prompt 01 infrastructure) ----------------------------
     pagination_cursor_ttl_seconds: int = Field(default=24 * 60 * 60, gt=0)

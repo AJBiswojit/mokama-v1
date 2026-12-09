@@ -792,6 +792,70 @@ REGISTRY: Final[tuple[SettingDef, ...]] = (
         description="Non-critical SMS is held during this window.",
         owner_prompt="07",
     ),
+    # No production quota or spend budget was supplied. These remain explicit
+    # NULL gates until an operator supplies approved limits; no channel may
+    # infer unlimited capacity from a missing preference or setting.
+    *(
+        SettingDef(
+            key=key,
+            kind=SettingKind.INT,
+            default=None,
+            unit=unit,
+            description=description,
+            owner_prompt="07",
+            nullable=True,
+            minimum=1,
+            verified=False,
+            gating=True,
+        )
+        for key, unit, description in (
+            (
+                "NOTIFICATION_SMS_USER_DAILY_CAP",
+                "messages/user/day",
+                "Approved per-user SMS daily limit; NULL disables production SMS.",
+            ),
+            (
+                "NOTIFICATION_SMS_GLOBAL_DAILY_CAP",
+                "messages/day",
+                "Approved global SMS daily limit; NULL disables production SMS.",
+            ),
+            (
+                "NOTIFICATION_SMS_DAILY_SPEND_CAP_PAISE",
+                "paise/day",
+                "Approved SMS spend ceiling; NULL disables production SMS.",
+            ),
+            (
+                "NOTIFICATION_WHATSAPP_USER_DAILY_CAP",
+                "messages/user/day",
+                "Approved per-user WhatsApp daily limit; NULL disables production WhatsApp.",
+            ),
+            (
+                "NOTIFICATION_WHATSAPP_GLOBAL_DAILY_CAP",
+                "messages/day",
+                "Approved global WhatsApp daily limit; NULL disables production WhatsApp.",
+            ),
+            (
+                "NOTIFICATION_WHATSAPP_DAILY_SPEND_CAP_PAISE",
+                "paise/day",
+                "Approved WhatsApp spend ceiling; NULL disables production WhatsApp.",
+            ),
+            (
+                "NOTIFICATION_EMAIL_USER_DAILY_CAP",
+                "messages/user/day",
+                "Approved per-user email daily limit; NULL disables production email.",
+            ),
+            (
+                "NOTIFICATION_EMAIL_GLOBAL_DAILY_CAP",
+                "messages/day",
+                "Approved global email daily limit; NULL disables production email.",
+            ),
+            (
+                "NOTIFICATION_EMAIL_DAILY_SPEND_CAP_PAISE",
+                "paise/day",
+                "Approved email spend ceiling; NULL disables production email.",
+            ),
+        )
+    ),
 )
 
 BY_KEY: Final[dict[str, SettingDef]] = {definition.key: definition for definition in REGISTRY}

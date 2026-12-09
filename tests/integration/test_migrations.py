@@ -36,7 +36,7 @@ logger = get_logger(__name__)
 
 #: Prompt 01 remains the ancestor; Prompt 02 owns the current linear head.
 PROMPT_01_REVISION = "0001_idempotency_keys"
-HEAD_REVISION = "0008_admin_security"
+HEAD_REVISION = "1bd7c0ba45f3"
 #: Prompt 01 alone owns this infrastructure table. Prompt 02 extends, never recreates it.
 PROMPT_01_TABLES = {"idempotency_keys", "alembic_version"}
 
@@ -422,7 +422,7 @@ def test_scratch_table_detection_separates_leaks_from_schema() -> None:
 def test_prompt_02_extends_prompt_01_without_recreating_its_table(alembic_target: str) -> None:
     """Prompt 01's revision/table ownership stays stable as Prompt 02 advances."""
     assert PROMPT_01_REVISION == "0001_idempotency_keys"
-    assert HEAD_REVISION == "0008_admin_security"
+    assert HEAD_REVISION == "1bd7c0ba45f3"
     assert "0006_auth_sessions" in _output(_alembic("history", database_url=alembic_target))
     assert {"idempotency_keys", "alembic_version"} == PROMPT_01_TABLES
 
@@ -2364,5 +2364,94 @@ async def test_prompt06_upgrade_preserves_legacy_and_downgrade_refuses_security_
             refused
         )
         assert HEAD_REVISION in _output(_alembic("current", database_url=fresh_alembic_target))
+    finally:
+        await engine.dispose()
+
+
+async def test_prompt07_upgrade_preserves_legacy_records_without_confirming_delivery(
+    fresh_alembic_target: str,
+) -> None:
+    base = _alembic("upgrade", "0008_admin_security", database_url=fresh_alembic_target)
+    assert base.returncode == 0, _output(base)
+    engine = _engine(fresh_alembic_target)
+    user_id, notification_id, delivery_id, event_id = (uuid.uuid4() for _ in range(4))
+    event_key = f"historical:{uuid.uuid4().hex}"
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("INSERT INTO users(id, phone_e164) VALUES (:id, '+916000009901')"),
+                {"id": user_id},
+            )
+            await connection.execute(
+                text("""
+                INSERT INTO notifications(
+                    id, user_id, notification_type, title_code, body_code, params, dedupe_key
+                ) VALUES (:id, :user_id, 'account_approved', 'old.title', 'old.body', '{}', :dedupe)
+                """),
+                {"id": notification_id, "user_id": user_id, "dedupe": f"old:{notification_id}"},
+            )
+            await connection.execute(
+                text("""
+                INSERT INTO notification_deliveries(
+                    id, notification_id, channel, status, provider_message_id, sent_at
+                ) VALUES (:id, :notification, 'sms', 'sent', 'legacy-provider-message', now())
+                """),
+                {"id": delivery_id, "notification": notification_id},
+            )
+            await connection.execute(
+                text("""
+                INSERT INTO outbox_events(
+                    id, event_key, event_type, aggregate_type, aggregate_id, payload, published_at
+                ) VALUES (:id, :key, 'account_approved', 'user', :user_id, '{}', now())
+                """),
+                {"id": event_id, "key": event_key, "user_id": user_id},
+            )
+        upgrade = _alembic("upgrade", "head", database_url=fresh_alembic_target)
+        assert upgrade.returncode == 0, _output(upgrade)
+        async with engine.connect() as connection:
+            notification = (
+                await connection.execute(
+                    text("""
+                    SELECT stream_seq, language, template_version, rendered_title, rendered_body
+                    FROM notifications WHERE id=:id
+                    """),
+                    {"id": notification_id},
+                )
+            ).one()
+            assert tuple(notification) == (1, "en", 1, None, None)
+            assert (
+                await connection.scalar(
+                    text("SELECT notification_stream_seq FROM users WHERE id=:id"),
+                    {"id": user_id},
+                )
+                == 1
+            )
+            delivery = (
+                await connection.execute(
+                    text("""
+                    SELECT operation_key, outcome, delivered_at, status, provider_message_id
+                    FROM notification_deliveries WHERE id=:id
+                    """),
+                    {"id": delivery_id},
+                )
+            ).one()
+            assert tuple(delivery) == (
+                f"legacy:{delivery_id}",
+                None,
+                None,
+                "sent",
+                "legacy-provider-message",
+            )
+            assert (
+                await connection.scalar(
+                    text("SELECT status FROM outbox_events WHERE id=:id"), {"id": event_id}
+                )
+                == "processed"
+            )
+        refused = _run_alembic_downgrade(fresh_alembic_target, "0008_admin_security")
+        assert refused.returncode != 0
+        assert "downgrade 1bd7c0ba45f3 would lose notification/outbox evidence" in _output(refused)
+        current = _alembic("current", database_url=fresh_alembic_target)
+        assert HEAD_REVISION in _output(current)
     finally:
         await engine.dispose()

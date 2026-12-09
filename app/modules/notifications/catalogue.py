@@ -1,0 +1,195 @@
+"""Typed, versioned notification templates and immutable rendering snapshots."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Final
+
+from app.core.i18n import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES, normalise_language
+
+TEMPLATE_VERSION: Final[int] = 1
+ADMIN_ONLY_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "approval_overdue",
+        "dispute_sla_24h",
+        "dispute_sla_48h",
+        "dispute_overdue",
+        "stuck_payment",
+        "reconciliation_mismatch",
+    }
+)
+REQUIRED_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "request_received",
+        "request_accepted",
+        "request_rejected",
+        "request_expired",
+        "funding_needed",
+        "funding_reminder",
+        "funding_expired",
+        "booking_funded",
+        "worker_arrived",
+        "arrival_auto_confirmed",
+        "work_finished_review_started",
+        "approval_reminder",
+        "work_auto_approved",
+        "payment_released",
+        "payment_failed_needs_action",
+        "refund_issued",
+        "no_show_reminder",
+        "no_show_declared",
+        "job_cancelled",
+        "cancellation_compensation",
+        "wage_proposal_received",
+        "wage_proposal_decided",
+        "dispute_raised",
+        "dispute_response_due",
+        "dispute_decided",
+        "hold_expiry_warning",
+        "account_approved",
+        "account_rejected",
+        "account_suspended",
+        "honour_changed",
+        "payout_kyc_status",
+        "match_blast_new_job",
+        "interest_received",
+    }
+    | ADMIN_ONLY_TYPES
+)
+# These types correspond only to existing recovery/profile review events. They
+# are not workflow producers and intentionally accept no private parameters.
+INTEGRATION_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "verification_document_decided",
+        "profile_change_decided",
+        "recovery_review_rejected",
+        "recovery_completed",
+        "recovery_old_phone_notice",
+    }
+)
+ALL_TYPES: Final[frozenset[str]] = REQUIRED_TYPES | INTEGRATION_TYPES
+PARAMETER_SCHEMAS: Final[dict[str, dict[str, type[str] | type[int]]]] = {
+    notification_type: {} for notification_type in ALL_TYPES
+}
+for _type in ("account_approved", "account_rejected"):
+    PARAMETER_SCHEMAS[_type] = {"role": str}
+ROLE_LABELS: Final[dict[str, dict[str, str]]] = {
+    "en": {"worker": "worker", "employer": "employer"},
+    "hi": {"worker": "कर्मचारी", "employer": "नियोक्ता"},
+    "or": {"worker": "କର୍ମୀ", "employer": "ନିଯୁକ୍ତିଦାତା"},
+}
+
+
+class TemplateProcessingError(ValueError):
+    """An unknown, incomplete, or unsafe template event must not be acknowledged."""
+
+
+@dataclass(frozen=True, slots=True)
+class RenderedTemplate:
+    notification_type: str
+    language: str
+    version: int
+    title_code: str
+    body_code: str
+    title: str
+    body: str
+
+
+@lru_cache(maxsize=1)
+def catalogues() -> dict[str, dict[str, Any]]:
+    root = Path(__file__).parent / "templates"
+    loaded: dict[str, dict[str, Any]] = {}
+    for language in SUPPORTED_LANGUAGES:
+        path = root / f"{language}.json"
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise TemplateProcessingError(
+                f"notification catalogue unavailable: {language}"
+            ) from exc
+        if not isinstance(value, dict) or value.get("version") != TEMPLATE_VERSION:
+            raise TemplateProcessingError(f"notification catalogue version mismatch: {language}")
+        templates = value.get("templates")
+        if not isinstance(templates, dict) or not REQUIRED_TYPES.issubset(templates):
+            raise TemplateProcessingError(f"notification catalogue incomplete: {language}")
+        loaded[language] = templates
+    return loaded
+
+
+def render_template(
+    notification_type: str, language: str | None, params: dict[str, Any] | None = None
+) -> RenderedTemplate:
+    """Validate a typed parameter map and freeze localized rendered content."""
+    if notification_type not in ALL_TYPES:
+        raise TemplateProcessingError("unknown notification template")
+    supplied = params or {}
+    schema = PARAMETER_SCHEMAS[notification_type]
+    if set(supplied) != set(schema):
+        raise TemplateProcessingError("notification template parameters do not match schema")
+    for key, expected_type in schema.items():
+        value = supplied[key]
+        if type(value) is not expected_type:
+            raise TemplateProcessingError(f"invalid notification parameter: {key}")
+        if isinstance(value, str) and (
+            len(value) > 160 or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", value)
+        ):
+            raise TemplateProcessingError(f"invalid notification parameter: {key}")
+        if key == "role" and value not in {"worker", "employer"}:
+            raise TemplateProcessingError("notification role parameter is not allowlisted")
+
+    resolved_language = normalise_language(language)
+    catalog = catalogues()
+    template = catalog.get(resolved_language, {}).get(notification_type)
+    if template is None:
+        resolved_language = DEFAULT_LANGUAGE
+        template = catalog[DEFAULT_LANGUAGE].get(notification_type)
+    if not isinstance(template, dict):
+        raise TemplateProcessingError("notification template is missing")
+    title, body = template.get("title"), template.get("body")
+    if not isinstance(title, str) or not isinstance(body, str) or not title or not body:
+        raise TemplateProcessingError("notification template is invalid")
+    placeholders = set(re.findall(r"\{([a-z][a-z0-9_]*)\}", title + body))
+    if placeholders != set(schema):
+        raise TemplateProcessingError("template placeholders do not match parameter allowlist")
+    safe_values = {
+        key: ROLE_LABELS[resolved_language][value] if key == "role" else str(value)
+        for key, value in supplied.items()
+    }
+
+    def interpolate(text: str) -> str:
+        rendered = re.sub(
+            r"\{([a-z][a-z0-9_]*)\}",
+            lambda match: safe_values[match.group(1)],
+            text,
+        )
+        if "{" in rendered or "}" in rendered:
+            raise TemplateProcessingError("unapproved template expression")
+        return rendered
+
+    title, body = interpolate(title), interpolate(body)
+    return RenderedTemplate(
+        notification_type=notification_type,
+        language=resolved_language,
+        version=TEMPLATE_VERSION,
+        title_code=f"notification.{notification_type}.title",
+        body_code=f"notification.{notification_type}.body",
+        title=title,
+        body=body,
+    )
+
+
+def validate_catalogue_completeness() -> None:
+    """Build gate: all 39 contract entries and integration entries in all locales."""
+    for language, templates in catalogues().items():
+        missing = ALL_TYPES - templates.keys()
+        if missing:
+            raise TemplateProcessingError(
+                f"notification catalogue {language} missing {sorted(missing)}"
+            )
+        for notification_type in ALL_TYPES:
+            params = {"role": "worker"} if "role" in PARAMETER_SCHEMAS[notification_type] else {}
+            render_template(notification_type, language, params)

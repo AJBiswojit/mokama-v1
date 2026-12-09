@@ -36,6 +36,7 @@ from app.modules.admin_auth.credentials import HashSlots
 from app.modules.admin_auth.router import router as admin_auth_router
 from app.modules.admin_console.router import router as admin_console_router
 from app.modules.auth.router import router as auth_router
+from app.modules.notifications.router import router as notifications_router
 from app.modules.reference.settings_service import SettingsService
 from app.modules.users.file_router import router as files_router
 from app.modules.users.recovery_router import router as recovery_router
@@ -141,6 +142,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     app.include_router(users_router, prefix="/api/v1")
     app.include_router(files_router, prefix="/api/v1")
     app.include_router(recovery_router, prefix="/api/v1")
+    app.include_router(notifications_router, prefix="/api/v1")
 
     return app
 

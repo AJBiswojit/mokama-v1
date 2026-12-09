@@ -849,3 +849,58 @@ requires matching typed registry and migration changes. Keep operational
 settings and provider readiness outside this API. Audit and settings changes
 commit together. Use versioned purpose-bound AES-GCM only for recoverable
 identity secrets; hash short-lived credentials and one-time codes instead.
+
+## D-07-01 — Durable notification materialization, no speculative producers
+
+Prompt 07 consumes only the approved existing events and keeps each business
+mutation plus its outbox intent in the same transaction. It does not add
+speculative workflow producers, rewrite historical event identities, send OTP
+or PIN material through notifications, or implement Prompt 08/09 behavior.
+Inbox records are owner-scoped, deduplicated, immutable rendered snapshots with
+versioned en/hi/or catalogues. Hindi and Odia catalogue text is unreviewed
+machine translation; no production registration IDs are asserted.
+
+## D-07-02 — Channels and production delivery remain fail-closed
+
+In-app is required. SMS is restricted to approved critical/security notices;
+WhatsApp requires explicit per-event opt-in; email is limited to verified,
+permitted receipts. Missing preference never means external consent. The old-
+phone security notice is mandatory and cannot be disabled. Noncritical SMS
+observes the 21:00–07:00 Asia/Kolkata quiet window. Production adapters remain
+unconfigured; production delivery is rejected until provider contracts,
+callback authentication, verified quota/rate-card values and operating limits
+are explicitly approved. No arbitrary budgets or throughput are invented.
+
+## D-07-03 — Outbox and channel attempts are fenced, not exactly once
+
+PostgreSQL is authoritative. Workers claim with `FOR UPDATE SKIP LOCKED`,
+commit a random lease and monotonically increasing fence before doing work, and
+validate both on completion. No provider call occurs inside a DB transaction.
+Each notification/channel operation has a durable unique key. Defaults are five
+outbox attempts and five external submissions, 30-second initial backoff, ×2
+exponential growth, deterministic ±20% jitter, 15-minute cap, and 120-second
+claim lease. A submission reserved before the call counts as an attempt; a crash
+or timeout after that boundary is ambiguous and never automatically retried.
+Provider acceptance is not delivery proof; no exactly-once guarantee is made.
+
+## D-07-04 — Recovery cooldown requires authenticated delivered evidence
+
+The old-phone notice event rechecks request, original verified identity, account
+and approval evidence at materialization and immediately before submission.
+Recipients and recovery evidence remain transient and out of event payloads
+and logs. Only an authenticated, deduplicated provider receipt bound to the
+operation, provider message, original identity and occurrence time can produce
+trusted delivered evidence. Intent, lease, attempt, provider acceptance and
+`notice_sent_at` do not qualify. Prompt 06 remains the sole finalizer and keeps
+`now >= max(not_before, delivered_at + 24 hours)`; production finalization
+remains blocked until the evidence and provider prerequisites are approved.
+
+## D-07-05 — Inbox replay is session-bound and PostgreSQL ordered
+
+Inbox cursors bind the authenticated caller. SSE uses signed caller/purpose-
+bound stream positions, authenticates with the Authorization header (never a
+query token), revalidates session/account on each emission/heartbeat, and uses
+Redis Pub/Sub only as wake-up hints. Per-user stream positions serialize under
+the user row lock so sequence order follows commit order; every wake-up is
+followed by PostgreSQL catch-up. Streams are bounded and do not hold a DB
+connection for their lifetime.

@@ -912,8 +912,9 @@ async def test_recovery_requires_confirmed_notice_and_cooldown_then_revokes_sess
         request = await uow.session.raw.get(PhoneChangeRequest, target)
         assert request is not None
         request.notice_sent_at = now
-    with pytest.raises(ServiceUnavailable):
+    with pytest.raises(Conflict) as exc:
         await Recovery(env.service).finalize(a, target, approval)
+    assert exc.value.details["reason"] == "confirmed_old_phone_notice_required"
     with pytest.raises(Conflict) as exc:
         await svc.finalize(a, target, approval)
     assert exc.value.details["reason"] == "confirmed_old_phone_notice_required"

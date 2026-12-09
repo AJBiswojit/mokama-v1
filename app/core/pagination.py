@@ -49,6 +49,7 @@ CURSOR_VERSION = 1
 #: Sorts the cursor scheme supports. ``-`` means descending.
 SORT_CREATED_DESC = "-created_at"
 SORT_CREATED_ASC = "created_at"
+SORT_NOTIFICATION_STREAM = "notification_stream_seq"
 SUPPORTED_SORTS: frozenset[str] = frozenset({SORT_CREATED_DESC, SORT_CREATED_ASC})
 
 #: A cursor longer than this is not one we produced; reject before decoding.
@@ -93,6 +94,14 @@ class Cursor:
     sort: str
     expires_at: dt.datetime
     version: int = CURSOR_VERSION
+
+
+@dataclass(frozen=True, slots=True)
+class StreamCursor:
+    """Decoded per-user publication-order cursor for durable SSE replay."""
+
+    sequence: int
+    expires_at: dt.datetime
 
 
 class CursorCodec:
@@ -159,6 +168,71 @@ class CursorCodec:
             payload_b64, _canonical_filters(filters), sort, CURSOR_VERSION, caller
         )
         return f"{CURSOR_VERSION}.{payload_b64}.{signature}"
+
+    def encode_stream(
+        self,
+        *,
+        sequence: int,
+        now: dt.datetime,
+        caller: str,
+        filters: dict[str, Any] | None = None,
+    ) -> str:
+        """Sign an ordered replay position using the shared cursor codec."""
+        if sequence < 0:
+            raise ValueError("stream sequence must be non-negative")
+        expires_at = now + dt.timedelta(seconds=self._ttl_seconds)
+        payload_b64 = _b64encode(
+            json.dumps(
+                {"s": sequence, "e": expires_at.astimezone(dt.UTC).isoformat()},
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+        signature = self._sign(
+            payload_b64,
+            _canonical_filters(filters),
+            SORT_NOTIFICATION_STREAM,
+            CURSOR_VERSION,
+            caller,
+        )
+        return f"{CURSOR_VERSION}.{payload_b64}.{signature}"
+
+    def decode_stream(
+        self,
+        token: str,
+        *,
+        now: dt.datetime,
+        caller: str,
+        filters: dict[str, Any] | None = None,
+    ) -> StreamCursor:
+        """Validate caller-bound SSE replay position with the shared cursor key."""
+        if not token or len(token) > MAX_CURSOR_LENGTH:
+            raise InvalidCursor("cursor is invalid")
+        parts = token.split(".")
+        if len(parts) != 3 or parts[0] != str(CURSOR_VERSION):
+            raise InvalidCursor("cursor is invalid")
+        _, payload_b64, signature = parts
+        expected = self._sign(
+            payload_b64,
+            _canonical_filters(filters),
+            SORT_NOTIFICATION_STREAM,
+            CURSOR_VERSION,
+            caller,
+        )
+        if not constant_time_compare(signature, expected):
+            raise InvalidCursor("cursor is invalid")
+        try:
+            payload = json.loads(_b64decode(payload_b64))
+            sequence = payload["s"]
+            expires_at = dt.datetime.fromisoformat(payload["e"])
+            if type(sequence) is not int or sequence < 0 or expires_at.tzinfo is None:
+                raise ValueError
+        except (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError, ValueError) as exc:
+            raise InvalidCursor("cursor is invalid") from exc
+        expires_at = expires_at.astimezone(dt.UTC)
+        if now >= expires_at:
+            raise InvalidCursor("cursor is invalid")
+        return StreamCursor(sequence=sequence, expires_at=expires_at)
 
     def decode(
         self,
@@ -271,6 +345,7 @@ def build_page(
     sort: str = SORT_CREATED_DESC,
     created_at_of: Any = None,
     id_of: Any = None,
+    caller: str | None = None,
 ) -> Page[Any]:
     """Build a :class:`Page` from ``limit + 1`` fetched rows.
 
@@ -291,6 +366,7 @@ def build_page(
             sort=sort,
             filters=filters,
             now=clock.now(),
+            caller=caller,
         )
     return Page[Any](
         items=page_rows,

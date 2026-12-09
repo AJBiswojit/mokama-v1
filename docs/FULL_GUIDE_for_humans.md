@@ -1162,6 +1162,38 @@ All paths are under `/api/v1`. "Auth" column: **P** public, **U** logged-in user
 - GET /me/jobs includes assignment, work and settlement dimensions.
 - All state mutations require idempotency and ownership.
 
+## G10. Prompt 07 notifications API (implemented; provider send is fail-closed)
+
+All paths are under `/api/v1`, require the current authenticated user and return
+`Cache-Control: no-store`:
+
+| Method | Path | Contract |
+| --- | --- | --- |
+| GET | `/me/notifications?limit=&cursor=` | Owner inbox, stable keyset page, `has_more`/`next_cursor`, and unread count in this response. No separate unread-count route. |
+| POST | `/me/notifications/{notification_id}/read` | Idempotent owner-only read marker; cross-owner and missing IDs share generic not-found. |
+| POST | `/me/notifications/read-all` | Idempotently marks currently unread rows in one statement/transaction. |
+| GET | `/me/notification-preferences` | Supplemental read of supported event/channel preferences and defaults. |
+| PATCH | `/me/notification-preferences` | Bounded `changes` array of `channel`, `event_class`, and `enabled`; unsupported pairs and disabling in-app/mandatory recovery SMS fail validation. |
+| GET | `/me/stream` | SSE with signed `Last-Event-ID` replay, 20-second heartbeat; no query-string token. |
+
+Inbox cursors bind caller, filters and expiry. Notifications contain only an
+explicit public allowlist and frozen rendered content. Background events use
+the saved user language; API error messages negotiate from `Accept-Language`
+with English fallback. The 39 required codes ship in versioned `en`, `hi` and
+`or` catalogue files. Hindi/Odia are machine-generated and unreviewed.
+
+The SSE database sequence is serialized by a per-user row lock and committed
+with the notification, so a late commit cannot be skipped by replay. Redis
+Pub/Sub is only a wake-up hint; PostgreSQL is always queried for catch-up.
+Session/account validity and access-token expiry are rechecked on emissions and
+heartbeats. Connections are per-user bounded, replay batches are capped, and a
+stream does not hold a database connection for its lifetime.
+
+For outbox, delivery, provider acceptance versus delivery, retry/lease/crash
+semantics, privacy, recovery identity binding and production prerequisites, see
+[`../NOTIFICATIONS.md`](../NOTIFICATIONS.md). No real provider, callback
+contract, production quota, spend budget or throughput is enabled or implied.
+
 
 ---
 

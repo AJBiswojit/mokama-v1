@@ -174,3 +174,4 @@ warn_required_dynamic_aliases = true
 
 [tool.setuptools.package-data]
 "app.modules.admin_auth" = ["common_passwords.sha256"]
+"app.modules.notifications" = ["templates/*.json"]

@@ -1,6 +1,27 @@
 # Changelog
 
-## Prompt 06 — admin security and review (2026-12-09)
+## Prompt 07 — notifications, delivery and transactional outbox (2026-12-09; submitted for review)
+
+- Added the `1bd7c0ba45f3` additive migration, reusing existing tables and
+  preserving one Alembic head. User-scoped stream sequence, immutable rendering
+  snapshot, operation/receipt identity, and outbox lease/fence columns are
+  backfilled without rewriting historical business event keys.
+- Added 39 required notification codes with English, Hindi and Odia catalogue
+  entries, five additional existing-event integrations, in-app inbox and
+  preferences APIs, signed caller-bound cursors and an authenticated SSE replay
+  endpoint. Hindi/Odia text is explicitly unreviewed machine translation.
+- Added fenced PostgreSQL outbox and delivery workers, retry/lease defaults,
+  Redis wake-up hints, fail-closed provider and receipt contracts, daily cap
+  gates, quiet-hour deferral, and trusted recovery receipt evidence. No
+  production provider or recovery finalization is enabled.
+- Added focused PostgreSQL/Redis integration and migration-preservation coverage;
+  updated schema, API, operations and decision docs. Local `make ci-tests` passed
+  291 integration + 415 unit tests (706 total, zero skips) at 86.69% overall
+  coverage (71% for the notification package); strict mypy, Ruff, Alembic drift,
+  docs, Docker config, workflow syntax, lockfile and dependency audit also passed.
+  Exact-head GitHub matrix checks remain the merge gate; see `docs/PROGRESS.md`.
+
+## Prompt 06 — admin security and review (2026-12-09; MERGED into main at `a716bc35b0acfc3c8dad8b8925300b8e1715c10e`)
 
 - Added separate admin credentials, mandatory TOTP enrollment, single-use
   backup codes, rotating sessions, recent-auth guard and explicit RBAC.
