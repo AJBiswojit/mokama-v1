@@ -35,9 +35,8 @@ def effective_channels(
     if notification_type in ADMIN_ONLY_TYPES:
         raise UnsupportedAudienceError("admin-only notification has no user recipient")
     selected = ["in_app"]
-    if notification_type in MANDATORY_SECURITY_TYPES or (
-        notification_type in CRITICAL_SMS_TYPES
-        and preferences.get(("sms", notification_type), False)
+    if notification_type in MANDATORY_SECURITY_TYPES or preferences.get(
+        ("sms", notification_type), False
     ):
         selected.append("sms")
     if preferences.get(("whatsapp", notification_type), False):

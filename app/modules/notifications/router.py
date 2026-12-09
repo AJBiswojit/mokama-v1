@@ -202,6 +202,14 @@ async def stream_notifications(
                 )
                 if rows:
                     for row in rows:
+                        # Revalidate before each private event, not merely once per
+                        # database batch: revocation can race a long replay batch.
+                        try:
+                            live = await _runtime(request).authenticate_access(access_token)
+                        except Exception:
+                            return
+                        if live[0].id != user_id or live[1].id != principal[1].id:
+                            return
                         position = row.stream_seq
                         event_id = svc.cursor_codec.encode_stream(
                             sequence=position,

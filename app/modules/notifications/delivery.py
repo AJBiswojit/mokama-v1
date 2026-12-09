@@ -26,7 +26,11 @@ from app.db.models.identity import PhoneChangeRequest, User
 from app.db.models.trust_ops import Notification, NotificationDelivery
 from app.modules.auth.recovery import recovery_old_identity
 from app.modules.notifications import repository
-from app.modules.notifications.channels import CRITICAL_SMS_TYPES, MANDATORY_SECURITY_TYPES
+from app.modules.notifications.channels import (
+    CRITICAL_SMS_TYPES,
+    MANDATORY_SECURITY_TYPES,
+    effective_channels,
+)
 from app.modules.notifications.providers.base import (
     DeliveryAdapter,
     ProviderFailureError,
@@ -302,6 +306,15 @@ class DeliveryWorker:
                 or user.deleted_at is not None
                 or user.status == "deleted"
             ):
+                return None
+            current_preferences = await repository.preference_map(uow.session, user.id)
+            channels = effective_channels(
+                notification.notification_type,
+                current_preferences,
+                email_verified=user.email_verified_at is not None,
+            )
+            if delivery.channel not in channels:
+                await self._block_in_session(delivery, "preference_disabled_before_submission")
                 return None
             recipient: str | None = None
             binding_hash: str | None = None

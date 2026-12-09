@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from dataclasses import replace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -15,13 +16,19 @@ from app.core.config import Settings
 from app.core.errors import Forbidden
 from app.core.i18n import t
 from app.core.pagination import CursorCodec, InvalidCursor
-from app.core.security import hmac_sha256
+from app.core.security import generate_token, hmac_sha256
 from app.core.uow import UnitOfWork
 from app.db.models.identity import AuthSession, PhoneChangeRequest, User
-from app.db.models.trust_ops import Notification, NotificationDelivery, OutboxEvent
+from app.db.models.trust_ops import (
+    Notification,
+    NotificationDelivery,
+    NotificationPreference,
+    OutboxEvent,
+)
 from app.main import create_app
 from app.modules.admin_console.recovery import DatabaseNoticeEvidenceReader
 from app.modules.auth.router import current_user
+from app.modules.auth.tokens import issue_access
 from app.modules.notifications import router as notification_router
 from app.modules.notifications.catalogue import (
     ALL_TYPES,
@@ -332,6 +339,14 @@ async def test_delivery_submission_and_verified_receipt(
         notification.id = notification_id
         uow.session.raw.add(notification)
         uow.session.raw.add(
+            NotificationPreference(
+                user_id=user_id,
+                channel="sms",
+                event_class="account_approved",
+                enabled=True,
+            )
+        )
+        uow.session.raw.add(
             NotificationDelivery(
                 id=delivery_id,
                 notification_id=notification_id,
@@ -373,7 +388,31 @@ async def test_delivery_submission_and_verified_receipt(
             outcome="delivered",
             occurred_at=frozen_clock.now(),
         )
+        assert not await record_verified_receipt(
+            sessionmaker, frozen_clock, replace(receipt, recipient_binding_hash="c" * 64)
+        )
+        assert not await record_verified_receipt(
+            sessionmaker, frozen_clock, replace(receipt, operation_key=f"wrong:{operation_key}")
+        )
+        assert not await record_verified_receipt(
+            sessionmaker,
+            frozen_clock,
+            replace(receipt, occurred_at=frozen_clock.now() - dt.timedelta(seconds=1)),
+        )
         assert await record_verified_receipt(sessionmaker, frozen_clock, receipt)
+        assert not await record_verified_receipt(
+            sessionmaker,
+            frozen_clock,
+            VerifiedReceipt(
+                provider_name=receipt.provider_name,
+                provider_event_id=receipt.provider_event_id,
+                operation_key=receipt.operation_key,
+                provider_message_id="different-message-id",
+                recipient_binding_hash=receipt.recipient_binding_hash,
+                outcome="delivered",
+                occurred_at=receipt.occurred_at,
+            ),
+        )
         async with UnitOfWork(sessionmaker) as uow:
             delivery = await uow.session.raw.get(NotificationDelivery, delivery_id)
             assert delivery is not None
@@ -554,6 +593,14 @@ async def test_noncritical_sms_quiet_hour_boundaries_are_kolkata_local(
         notification.id = notification_id
         uow.session.raw.add(notification)
         uow.session.raw.add(
+            NotificationPreference(
+                user_id=user_id,
+                channel="sms",
+                event_class="request_received",
+                enabled=True,
+            )
+        )
+        uow.session.raw.add(
             NotificationDelivery(
                 notification_id=notification_id,
                 channel="sms",
@@ -592,3 +639,92 @@ async def test_noncritical_sms_quiet_hour_boundaries_are_kolkata_local(
                 assert delivery.next_attempt_at > frozen_clock.now()
     finally:
         await redis_client.aclose()
+
+
+async def test_historical_notification_keeps_its_rendered_snapshot(
+    sessionmaker: Any,
+    truncate_tables: None,
+    test_settings: Settings,
+    frozen_clock: FrozenClock,
+) -> None:
+    user_id = uuid.uuid4()
+    await _add_user(sessionmaker, user_id, "+916000000398")
+    notification = _notification(user_id)
+    notification.rendered_title = "Frozen title from the original catalogue"
+    notification.rendered_body = "Frozen body with original wording."
+    async with UnitOfWork(sessionmaker) as uow:
+        uow.session.raw.add(notification)
+    # Simulate later catalogue/schema changes: historical display must use only
+    # the immutable rendered snapshot, not these obsolete codes or params.
+    async with UnitOfWork(sessionmaker) as uow:
+        row = await uow.session.raw.get(Notification, notification.id)
+        assert row is not None
+        row.title_code = "retired.catalogue.title"
+        row.body_code = "retired.catalogue.body"
+        row.params = {"role": "obsolete-value"}
+    service = NotificationService(sessionmaker, test_settings, frozen_clock)
+    listing = await service.list_for_user(user_id, cursor_token=None, requested_limit=20)
+    assert listing["items"][0]["title"] == "Frozen title from the original catalogue"
+    assert listing["items"][0]["body"] == "Frozen body with original wording."
+
+
+async def test_notification_routes_use_real_access_token_on_mokama_app(
+    sessionmaker: Any,
+    truncate_tables: None,
+    test_settings: Settings,
+    frozen_clock: FrozenClock,
+) -> None:
+    user_id, session_id = uuid.uuid4(), uuid.uuid4()
+    await _add_user(sessionmaker, user_id, "+916000000397")
+    async with UnitOfWork(sessionmaker) as uow:
+        uow.session.raw.add(
+            AuthSession(
+                id=session_id,
+                user_id=user_id,
+                family_id=uuid.uuid4(),
+                token_hash=f"auth-token-hash:{session_id}",
+                auth_method="otp",
+                issued_at=frozen_clock.now(),
+                expires_at=frozen_clock.now() + dt.timedelta(days=1),
+            )
+        )
+        notification = _notification(user_id, sequence=1)
+        uow.session.raw.add(notification)
+        await uow.session.flush()
+        notification_id = notification.id
+    app_settings = test_settings.model_copy(update={"jwt_secrets": [generate_token()]})
+    token = issue_access(
+        app_settings,
+        user_id=user_id,
+        session_id=session_id,
+        roles=[],
+        now=frozen_clock.now(),
+    )
+    app = create_app(app_settings, clock=frozen_clock)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://mokama.test"
+        ) as client,
+    ):
+        headers = {"Authorization": f"Bearer {token}"}
+        listing = await client.get("/api/v1/me/notifications", headers=headers)
+        assert listing.status_code == 200
+        assert listing.json()["items"][0]["id"] == str(notification_id)
+        assert listing.headers["cache-control"] == "no-store"
+        read = await client.post(
+            f"/api/v1/me/notifications/{notification_id}/read", headers=headers
+        )
+        assert read.status_code == 200 and read.json()["read_at"]
+        preferences = await client.get("/api/v1/me/notification-preferences", headers=headers)
+        assert preferences.status_code == 200
+        updated = await client.patch(
+            "/api/v1/me/notification-preferences",
+            headers=headers,
+            json={
+                "changes": [{"channel": "sms", "event_class": "account_approved", "enabled": True}]
+            },
+        )
+        assert updated.status_code == 200
+        unauthorized = await client.get("/api/v1/me/notifications")
+        assert unauthorized.status_code == 401
