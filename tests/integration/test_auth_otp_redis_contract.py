@@ -46,6 +46,11 @@ class _FailedSender:
         return DeliveryReceipt(accepted=False)
 
 
+class _TimeoutSender:
+    async def send(self, *, phone_e164: str, code: str, purpose: str) -> DeliveryReceipt:
+        raise TimeoutError("synthetic provider timeout")
+
+
 async def _service(
     test_redis_url: str, sender: OtpSender, *, settings: _Settings | None = None
 ) -> tuple[OtpService, redis_asyncio.Redis, str]:
@@ -225,6 +230,19 @@ async def test_failed_delivery_never_leaves_usable_otp(test_redis_url: str) -> N
                 phone="9876543211", purpose="register", ip="192.0.2.2", device="fixture-device"
             )
         assert not [key async for key in client.scan_iter(f"{namespace}:challenge:*")]
+    finally:
+        await _cleanup(client, namespace)
+
+
+async def test_provider_timeout_cannot_leave_usable_challenge(test_redis_url: str) -> None:
+    service, client, namespace = await _service(test_redis_url, _TimeoutSender())
+    try:
+        with pytest.raises(ServiceUnavailable):
+            await service.issue(
+                phone="9876543213", purpose="register", ip="192.0.2.4", device="timeout-test"
+            )
+        assert not [key async for key in client.scan_iter(f"{namespace}:challenge:*")]
+        assert not [key async for key in client.scan_iter(f"{namespace}:current:*")]
     finally:
         await _cleanup(client, namespace)
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import secrets
+import threading
 import uuid
 
 import httpx
@@ -11,12 +12,13 @@ from app.core.config import AppEnv, Settings
 from app.core.db import create_sessionmaker
 from app.core.ratelimit import RateLimiter
 from app.core.redis import SlidingWindowLimiter, create_redis
-from app.core.security import hash_password
+from app.core.security import hash_password, verify_password
 from app.core.uow import UnitOfWork
 from app.db.models.identity import AuthSession, User, UserRoleAssignment
 from app.main import create_app
 from sqlalchemy import select, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 pytestmark = pytest.mark.integration
@@ -33,7 +35,10 @@ class _SettingsService:
 
 
 async def test_restricted_runtime_auth_and_refresh_replay_revoke_family(
-    test_database_url: str, test_redis_url: str, truncate_tables: None
+    test_database_url: str,
+    test_redis_url: str,
+    truncate_tables: None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     owner_engine = create_async_engine(test_database_url, pool_size=5, max_overflow=0)
     owner_sessions = create_sessionmaker(owner_engine)
@@ -143,6 +148,10 @@ async def test_restricted_runtime_auth_and_refresh_replay_revoke_family(
                     client_two.post("/api/v1/auth/refresh", json={"refresh_token": first_refresh}),
                 )
             assert sorted(response.status_code for response in rotation_responses) == [200, 401]
+            successful_rotation = next(
+                response for response in rotation_responses if response.status_code == 200
+            )
+            assert successful_rotation.headers["cache-control"] == "no-store"
             successor_response = next(
                 response for response in rotation_responses if response.status_code == 200
             )
@@ -241,6 +250,51 @@ async def test_restricted_runtime_auth_and_refresh_replay_revoke_family(
                 headers={"Authorization": f"Bearer {suspended_token}"},
             )
             assert suspended_access.status_code == 401
+
+            verification_started = threading.Event()
+            release_verification = threading.Event()
+            original_verify = verify_password
+
+            def pause_verify(pin: str, encoded: str) -> bool:
+                verification_started.set()
+                release_verification.wait(timeout=10)
+                return original_verify(pin, encoded)
+
+            monkeypatch.setattr("app.modules.auth.service.verify_password", pause_verify)
+            stale_login_task = asyncio.create_task(
+                client.post("/api/v1/auth/pin/login", json={"phone": phone, "pin": "864209"})
+            )
+            assert await asyncio.to_thread(verification_started.wait, 10)
+            try:
+                async with UnitOfWork(owner_sessions) as uow:
+                    changed_credential = (
+                        await uow.session.execute(
+                            select(User).where(User.id == user_id).with_for_update()
+                        )
+                    ).scalar_one()
+                    changed_credential.pin_hash = hash_password("975310")
+            finally:
+                release_verification.set()
+            stale_login = await stale_login_task
+            assert stale_login.status_code == 401, "concurrent-pin-change-invalidates-stale-check"
+
+            shared_phone = "+91" + str(7000000000 + uuid.uuid4().int % 2999999999)[:10]
+
+            async def concurrently_claim_phone(account_id: uuid.UUID) -> str:
+                try:
+                    async with owner_engine.begin() as connection:
+                        await connection.execute(
+                            text("UPDATE users SET phone_e164=:phone WHERE id=:user_id"),
+                            {"phone": shared_phone, "user_id": account_id},
+                        )
+                except IntegrityError:
+                    return "conflict"
+                return "committed"
+
+            claims = await asyncio.gather(
+                concurrently_claim_phone(user_id), concurrently_claim_phone(other_user_id)
+            )
+            assert sorted(claims) == ["committed", "conflict"]
         async with UnitOfWork(owner_sessions) as uow:
             rows = list(
                 (

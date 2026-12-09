@@ -27,6 +27,19 @@ A successful supplier response means accepted for delivery only, never handset
 delivery. Production enablement requires deployment-owned credentials,
 monitoring and verified delivery/notice workflows.
 
+## D-04-03 — Deferred recovery ownership
+
+Prompt 05 owns account/profile identity-review records and the user-facing
+review lifecycle; Prompt 06 owns the authenticated support/admin reviewer,
+approval authority, permissions and audit trail. The final phone mutation must
+be performed only by that reviewed, audited workflow. Prompt 07 owns queued
+notification delivery (including old-phone notice) through its outbox/channel
+system. Prompt 23 owns production SMS sender/template provisioning, provider
+outage runbooks and launch checks; production CAPTCHA credentials/integration
+must likewise be supplied and exercised by deployment. Arena's missing Docker
+runtime is an environment limitation; deployment image execution belongs to
+Prompt 23. No future admin or notification module is implemented in Prompt 04.
+
 
 ## V3 proposed baseline
 See V3_CHANGE_SUMMARY.md and Part M. Owner approval pending; no real payment or launch authorization implied. Record any owner-approved departure here and update canonical guide/tests together.

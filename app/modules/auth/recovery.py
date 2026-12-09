@@ -295,6 +295,32 @@ class PhoneChangeService:
         self, *, user_id: uuid.UUID, request_id: uuid.UUID, target: str, challenge: str, code: str
     ) -> None:
         target = normalize_phone(target)
+        async with UnitOfWork(self.sessionmaker) as uow:
+            candidate = (
+                await uow.session.execute(
+                    select(PhoneChangeRequest).where(
+                        PhoneChangeRequest.id == request_id,
+                        PhoneChangeRequest.user_id == user_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if (
+                candidate is None
+                or candidate.expires_at <= self.clock.now()
+                or candidate.target_phone_hmac != hmac_sha256(self.secret, target)
+                or not (
+                    (
+                        candidate.state == "pending_verification"
+                        and candidate.reason == "old_phone_verified"
+                    )
+                    or (
+                        candidate.state == "under_review"
+                        and candidate.reason is not None
+                        and candidate.reason.startswith("lost_old_phone")
+                    )
+                )
+            ):
+                raise Unauthorized()
         attempts = await self.settings_service.get_fresh("OTP_MAX_ATTEMPTS")
         if not await self.otp.verify(
             phone=target,

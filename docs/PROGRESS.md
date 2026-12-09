@@ -2,11 +2,11 @@
 
 ## Prompt 04 — corrective authentication work (2026-12-08, in progress; merge blocked)
 
-Current branch `arena/5bab5d10-mokama-v1`, based on `23740c5cc3af8e28fd906ca7a71b8382368ab50d`. PR #6 remains OPEN and mergeable. Current PR/remote head is `703ef33ba742d7b77c854c8961bc8b55f6e3e577`. Stage A's restricted-runtime fix passed push run 48138783126 and PR run 48138796026. Stage B corrective changes are local and uncommitted. Do not merge or begin Prompt 05.
+Current branch `arena/5bab5d10-mokama-v1`, based on `23740c5cc3af8e28fd906ca7a71b8382368ab50d`. PR #6 remains OPEN. Previously reviewed head `53cfca02ce8e7e9c124d7fd4a7cd5454c8d67beb` passed its push and PR CI runs. A focused final-gate correction now prevalidates phone-change request ownership before consuming the new-number OTP; its regression tests and final exact-head CI are pending. Do not merge or begin Prompt 05.
 
-- Full test suite on isolated PostgreSQL 16.16/Redis 6.2.14: 246 integration + 384 unit = 630 passed, zero skipped; total coverage 88.48% (minimum 85%). A first attempt on stale schema failed 3 cases; rerunning against clean migrated schema passed.
-- Local checks passed on current tree: Ruff check/format, strict mypy (127 files), docs (9 checks), Docker config, lockfile check, Alembic schema-drift check and `git diff --check`. `pip-audit` passes after correcting the virtualenv's outdated build-time setuptools to 84.2.1; lockfiles do not pin setuptools. Docker build/compose cannot run in Arena.
-- Corrective work includes OTP/CAPTCHA boundary, registration role/consent placeholders, PIN failure persistence and recovery, refresh/session rotation, normal phone changes and pending-only lost-phone recovery. Production SMS/CAPTCHA, handset delivery, notice/review operations remain deployment/support-owned and unverified.
+- Latest full local suite after the focused changes: 247 integration + 384 unit = 631 passed, zero skipped; total coverage 88.49% (minimum 85%). PostgreSQL 16.16 and Redis 6.2.14.
+- Ruff, formatting, strict mypy (127 files), docs, Docker config, lockfile check, and pip-audit passed; Alembic check had no drift before this test-only/model-logic correction. Docker build/compose cannot run in Arena.
+- Focused verification covers provider timeout invalidation, OTP consumed before DB failure, replacement limits, independent Redis client single-use, stale provider fencing, concurrent PIN lockout/PIN-change race, proof binding/ownership, concurrent phone uniqueness, credential redaction, no-store success responses and absence of auth idempotency rows. Production SMS/CAPTCHA, handset delivery, notice/review operations remain deferred as assigned in D-04-03.
 
 
 ## Prompt 03 — reference data (2026-12-08, MERGED; historical record)

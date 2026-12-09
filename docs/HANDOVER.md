@@ -2,7 +2,7 @@
 
 ## Current task — Prompt 04 authentication (2026-12-08)
 
-**Updated continuation:** Stage A commit `703ef33ba742d7b77c854c8961bc8b55f6e3e577` is pushed and both push/PR CI runs passed. Local Stage B includes OTP/Turnstile, registration/consent, PIN lock/recovery, refresh replay, ownership and pending-only lost-phone recovery. Full local gates: 246 integration + 384 unit = 630 passed, zero skipped, 88.48% coverage; Ruff, strict mypy, docs, Docker config, lockfile, Alembic drift and pip-audit passed. Stage B remains uncommitted pending exact-head CI. Do not merge or begin Prompt 05. Production SMS/CAPTCHA and lost-phone review/notice operation are not verified. `docs/PROGRESS.md` is the current ledger.
+**Final-gate continuation:** Previously reviewed head `53cfca02ce8e7e9c124d7fd4a7cd5454c8d67beb` passed exact push/PR CI. A narrowly scoped correction now prevents a different authenticated user from consuming another user's phone-change OTP before request ownership validation. Latest full suite: 247 integration + 384 unit = 631 passed, zero skipped, 88.49% coverage. The corrective tests/code must be committed, pushed and checked at exact head before merge; PR #6 remains open. Do not merge or begin Prompt 05. Deferred review/notification/provider owners are recorded in D-04-03.
 
 Branch `arena/5bab5d10-mokama-v1`, based on `main` at
 `23740c5cc3af8e28fd906ca7a71b8382368ab50d`. Prompt 03 PR #5 is **MERGED**.

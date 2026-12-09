@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import uuid
 
 import httpx
@@ -9,12 +10,14 @@ from app.core.config import AppEnv, Settings
 from app.core.db import create_sessionmaker
 from app.core.ratelimit import RateLimiter
 from app.core.redis import SlidingWindowLimiter, create_redis
-from app.core.security import verify_password
+from app.core.security import hash_password, verify_password
 from app.core.uow import UnitOfWork
+from app.db.models.idempotency import IdempotencyKey
 from app.db.models.identity import (
     AuthSession,
     Consent,
     EmployerProfile,
+    OTPEvent,
     PhoneChangeRequest,
     User,
     UserRoleAssignment,
@@ -58,10 +61,15 @@ class _TestSender:
     def __init__(self) -> None:
         self.code: str | None = None
         self.codes: list[str] = []
+        self.fail_next_with_timeout = False
+        self.provider_secret = "synthetic-provider-secret-never-log"
 
     async def send(self, *, phone_e164: str, code: str, purpose: str) -> DeliveryReceipt:
         self.code = code
         self.codes.append(code)
+        if self.fail_next_with_timeout:
+            self.fail_next_with_timeout = False
+            raise TimeoutError(f"synthetic provider credential={self.provider_secret} code={code}")
         return DeliveryReceipt(accepted=True, message_id="fixture-accepted")
 
     def latest_code(self) -> str | None:
@@ -111,6 +119,19 @@ async def test_otp_registration_creates_one_incomplete_role_and_session(
     failed_phone = "+91" + str(6000000000 + uuid.uuid4().int % 3999999999)[:10]
     try:
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            validation_phone = "sensitive-invalid-phone-value"
+            validation_provider_credential = "synthetic-validation-provider-credential"
+            validation_error = await client.post(
+                "/api/v1/auth/otp/send",
+                json={
+                    "phone": validation_phone,
+                    "purpose": "register",
+                    "captcha_token": validation_provider_credential,
+                },
+            )
+            assert validation_error.status_code == 422
+            assert validation_phone not in validation_error.text
+            assert validation_provider_credential not in validation_error.text
             captcha_body = {
                 "phone": failed_phone,
                 "purpose": "register",
@@ -135,6 +156,28 @@ async def test_otp_registration_creates_one_incomplete_role_and_session(
                     "captcha-rejection-blocks-otp"
                 )
             app.state.captcha_verifier = captcha
+            provider_failure_phone = "+91" + str(6000000000 + uuid.uuid4().int % 3999999999)[:10]
+            sender.fail_next_with_timeout = True
+            provider_failure_transport = httpx.ASGITransport(
+                app=app, client=(f"203.0.113.{uuid.uuid4().int % 240 + 1}", 4987)
+            )
+            async with httpx.AsyncClient(
+                transport=provider_failure_transport, base_url="http://test"
+            ) as provider_failure_client:
+                provider_failure = await provider_failure_client.post(
+                    "/api/v1/auth/otp/send",
+                    json={
+                        "phone": provider_failure_phone,
+                        "purpose": "register",
+                        "captcha_token": "synthetic-captcha-token",
+                    },
+                )
+            failed_provider_code = sender.latest_code()
+            assert provider_failure.status_code == 503
+            assert provider_failure_phone not in provider_failure.text
+            assert sender.provider_secret not in provider_failure.text
+            assert failed_provider_code is not None
+            assert failed_provider_code not in provider_failure.text
             failed_send = await client.post(
                 "/api/v1/auth/otp/send",
                 json={
@@ -175,6 +218,10 @@ async def test_otp_registration_creates_one_incomplete_role_and_session(
                         },
                     )
                 assert failed_verify.status_code == 500, "otp-consumed-db-failure-http"
+                assert "INTERNAL_ERROR" in failed_verify.text
+                assert "unexpected error occurred" in failed_verify.text.lower()
+                assert failed_phone not in failed_verify.text
+                assert consumed_code not in failed_verify.text
             finally:
                 async with engine.begin() as connection:
                     await connection.execute(
@@ -269,6 +316,14 @@ async def test_otp_registration_creates_one_incomplete_role_and_session(
             assert reset_otp.status_code == 202
             reset_code = sender.latest_code()
             assert reset_code is not None
+            reset_digest_values = []
+            for key in [key async for key in redis_client.scan_iter(f"{namespace}:challenge:*")]:
+                payload = await redis_client.get(key)
+                if payload:
+                    item = json.loads(payload)
+                    if item.get("state") == "active":
+                        reset_digest_values.append(item["digest"])
+            assert len(reset_digest_values) == 1
             reset_pin = await client.post(
                 "/api/v1/auth/pin/reset",
                 json={
@@ -322,6 +377,30 @@ async def test_otp_registration_creates_one_incomplete_role_and_session(
                 ("worker", "incomplete"),
                 ("employer", "incomplete"),
             }
+            intruder_phone = "+91" + str(7000000000 + uuid.uuid4().int % 2999999999)[:10]
+            async with UnitOfWork(sessions) as uow:
+                intruder = User(
+                    phone_e164=intruder_phone,
+                    phone_verified_at=dt.datetime.now(dt.UTC),
+                    status="active",
+                    pin_hash=hash_password("357913"),
+                )
+                uow.session.raw.add(intruder)
+                await uow.session.flush()
+                uow.session.raw.add(
+                    UserRoleAssignment(user_id=intruder.id, role="worker", role_status="incomplete")
+                )
+            intruder_transport = httpx.ASGITransport(
+                app=app, client=(f"192.0.2.{uuid.uuid4().int % 240 + 1}", 7654)
+            )
+            async with httpx.AsyncClient(
+                transport=intruder_transport, base_url="http://test"
+            ) as intruder_client:
+                intruder_login = await intruder_client.post(
+                    "/api/v1/auth/pin/login",
+                    json={"phone": intruder_phone, "pin": "357913"},
+                )
+            assert intruder_login.status_code == 200
             new_phone = "+91" + str(7000000000 + uuid.uuid4().int % 2999999999)[:10]
             change_start = await client.post(
                 "/api/v1/auth/phone-change/start",
@@ -329,6 +408,17 @@ async def test_otp_registration_creates_one_incomplete_role_and_session(
                 headers={"Authorization": f"Bearer {employer_login.json()['access_token']}"},
             )
             assert change_start.status_code == 202
+            unverified_new_proof = await client.post(
+                "/api/v1/auth/phone-change/confirm-new",
+                json={
+                    "request_id": change_start.json()["request_id"],
+                    "phone": new_phone,
+                    "challenge_id": change_start.json()["challenge_id"],
+                    "code": sender.latest_code(),
+                },
+                headers={"Authorization": f"Bearer {employer_login.json()['access_token']}"},
+            )
+            assert unverified_new_proof.status_code == 401
             old_code = sender.latest_code()
             assert old_code is not None
             old_proof = await client.post(
@@ -344,6 +434,43 @@ async def test_otp_registration_creates_one_incomplete_role_and_session(
             assert old_proof.status_code == 200
             new_code = sender.latest_code()
             assert new_code is not None
+            changed_target = "+91" + str(8000000000 + uuid.uuid4().int % 1999999999)[:10]
+            cross_user_proof = await client.post(
+                "/api/v1/auth/phone-change/confirm-new",
+                json={
+                    "request_id": old_proof.json()["request_id"],
+                    "phone": new_phone,
+                    "challenge_id": old_proof.json()["challenge_id"],
+                    "code": new_code,
+                },
+                headers={"Authorization": f"Bearer {intruder_login.json()['access_token']}"},
+            )
+            wrong_target_proof = await client.post(
+                "/api/v1/auth/phone-change/confirm-new",
+                json={
+                    "request_id": old_proof.json()["request_id"],
+                    "phone": changed_target,
+                    "challenge_id": old_proof.json()["challenge_id"],
+                    "code": new_code,
+                },
+                headers={"Authorization": f"Bearer {employer_login.json()['access_token']}"},
+            )
+            wrong_request_proof = await client.post(
+                "/api/v1/auth/phone-change/confirm-new",
+                json={
+                    "request_id": str(uuid.uuid4()),
+                    "phone": new_phone,
+                    "challenge_id": old_proof.json()["challenge_id"],
+                    "code": new_code,
+                },
+                headers={"Authorization": f"Bearer {employer_login.json()['access_token']}"},
+            )
+            assert (
+                cross_user_proof.status_code
+                == wrong_target_proof.status_code
+                == wrong_request_proof.status_code
+                == 401
+            )
             new_proof = await client.post(
                 "/api/v1/auth/phone-change/confirm-new",
                 json={
@@ -393,6 +520,15 @@ async def test_otp_registration_creates_one_incomplete_role_and_session(
                 },
             )
             assert replay_recovery.status_code == 401
+            async with UnitOfWork(sessions) as uow:
+                pending_recovery = (
+                    await uow.session.execute(
+                        select(PhoneChangeRequest).where(
+                            PhoneChangeRequest.id == uuid.UUID(recovery_start.json()["request_id"])
+                        )
+                    )
+                ).scalar_one()
+                pending_recovery.not_before = dt.datetime.now(dt.UTC) - dt.timedelta(days=1)
         async with UnitOfWork(sessions) as uow:
             user = (
                 await uow.session.execute(select(User).where(User.phone_e164 == new_phone))
@@ -410,6 +546,28 @@ async def test_otp_registration_creates_one_incomplete_role_and_session(
                         select(AuthSession).where(AuthSession.user_id == user.id)
                     )
                 ).scalars()
+            )
+            otp_events = list((await uow.session.execute(select(OTPEvent))).scalars())
+            auth_replays = list(
+                (
+                    await uow.session.execute(
+                        select(IdempotencyKey).where(IdempotencyKey.route.like("%/api/v1/auth/%"))
+                    )
+                ).scalars()
+            )
+            assert auth_replays == []
+            assert all(len(row.token_hash) == 64 for row in auth_sessions)
+            plaintext_credentials = {
+                result["access_token"],
+                result["refresh_token"],
+                employer_login.json()["access_token"],
+                employer_login.json()["refresh_token"],
+            }
+            assert all(row.token_hash not in plaintext_credentials for row in auth_sessions)
+            assert all(len(event.phone_hash) == 64 for event in otp_events)
+            assert all(
+                event.phone_hash not in {phone, failed_phone, new_phone, recovery_phone}
+                for event in otp_events
             )
             assert {role.role for role in roles} == {"worker", "employer"}
             assert all(role.role_status == "incomplete" for role in roles)
@@ -452,12 +610,26 @@ async def test_otp_registration_creates_one_incomplete_role_and_session(
             assert user.phone_e164 == new_phone
             assert user.pin_hash is not None and verify_password("111222", user.pin_hash)
             assert user.pin_recovery_required is False and user.pin_locked_until is None
-            log_text = "\n".join(record.getMessage() for record in caplog.records)
+            log_text = (
+                caplog.text
+                + "\n"
+                + "\n".join(
+                    record.getMessage() + repr(record.__dict__) for record in caplog.records
+                )
+            )
             assert settings.captcha_secret is not None
             sensitive_values = [
                 *sender.codes,
+                *reset_digest_values,
                 "864209",
                 "111222",
+                user.pin_hash,
+                sender.provider_secret,
+                validation_phone,
+                validation_provider_credential,
+                provider_failure_phone,
+                failed_provider_code,
+                intruder_phone,
                 settings.jwt_secrets[0],
                 settings.otp_hmac_secret.get_secret_value(),
                 settings.captcha_secret.get_secret_value(),
