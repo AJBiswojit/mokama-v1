@@ -825,3 +825,27 @@ Additional evidence policies, cryptographic at-rest protection for confidential
 free-text explanations, production scanner/image parser, retention/reconciliation
 and verified geography remain explicit dependencies. See
 `docs/PROFILE_FILE_VERIFICATION.md` for detailed limitations and safety behavior.
+
+
+## D-06-01 — Admin credentials and explicit review identity are separate
+
+Part M supersedes legacy G1/G8 shorthand. User/admin audiences, signing keys,
+refresh credentials and sessions are independent. An operator must attest an
+actual user link or independently verified absence; no inference from email.
+The review guard cannot detect otherwise undisclosed relationships.
+
+## D-06-02 — Maker/checker is typed; notices are not delivery
+
+Role grants and final lost-phone mutation bind a specific operation, subject
+and immutable payload. Distinct current authorities and fresh proof are
+required. No generic executor, emergency factor bypass or public recovery
+mutation is provided. Outbox events are intent, not proof of contact. Real
+completion waits for approved evidence policy and durable Prompt 07 delivery.
+
+## D-06-03 — Keep the registry and restrict the settings writer
+
+The only HTTP-editable key is `REQUEST_TTL_SECONDS`; changing the allowlist
+requires matching typed registry and migration changes. Keep operational
+settings and provider readiness outside this API. Audit and settings changes
+commit together. Use versioned purpose-bound AES-GCM only for recoverable
+identity secrets; hash short-lived credentials and one-time codes instead.

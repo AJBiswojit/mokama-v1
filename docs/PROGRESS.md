@@ -1,6 +1,30 @@
 # Implementation progress
 
-## Prompt 05 — profiles and verification (2026-12-09; implementation on assigned branch)
+## Prompt 06 — admin security and review (2026-12-09)
+
+Assigned branch `arena/1a59c153-mokama-v1`; merged Prompt 05 baseline
+`4b7bc942bd5b0a0ee16814c40afa308e45f44e02`. Local baseline: 657 tests
+(256 integration, 401 unit), zero skips, 86.26% on PostgreSQL 16.16 and Redis
+6.2.14. Prompt 06 keeps 66 tables, adds `0008_admin_security`, and uses real DB
+and Redis fixtures. See `docs/ADMIN_SECURITY.md` for the permission matrix,
+configuration, secret handling, and outstanding production dependencies.
+Production recovery finalization and emergency MFA reset are blocked, not
+simulated as operational capabilities. Prompt 07 delivery and Prompt 09 timers
+are out of scope.
+
+Focused validation: 30 passed across admin auth, maker/checker, settings/audit,
+role/document/profile review, the synthetic recovery finalizer, existing OTP
+and recovery evidence flows, and guarded migration tests. A real
+`mokama_app` connection exercised login, TOTP, step-up, provisioning,
+settings function, direct permission denial and rollback on audit failure.
+Fresh migration and `alembic check` passed with no ORM drift; the 0007 upgrade
+preserves legacy state and the protected downgrade refuses security-state loss.
+Ruff, strict mypy, docs/workflow/Docker configuration validators, dependency
+lock consistency, and the runtime lock audit passed. Docker execution and
+real notice providers were not available locally. Full chained and exact-head
+CI results are tracked in the PR checks.
+
+## Prompt 05 — profiles and verification (2026-12-09; MERGED)
 
 Prompt 04 PR #6 is **MERGED** into `main` at the approved baseline
 `c725d2e0f80886b5bfc9415d40e45f060661020a`. The assigned branch is
@@ -235,8 +259,8 @@ Status options: PLANNED / IN_PROGRESS / IMPLEMENTED / SANDBOX_VERIFIED / CI_VERI
 | 02 | Database schema and migrations | MERGED | PR #4 **MERGED** into `main` at merge commit `5cbc8ce`; P02 head `8ee30f4a69a17a3db5d885b3f71147dd15118f5e` per PR metadata. Verified in its own run: PR run 48082136103 passed all 4 required jobs; local `make ci-tests` 447 passed, 0 skipped, 94.16%. The local clone is shallow, so ancestry was not re-checked locally. Reconciling the list and view timestamps is not required for this status. |
 | 03 | Reference data | MERGED | Branch `arena/8d593eb4-mokama-v1`, base `5cbc8ce`. Migration `0005_reference_data_contract` (head). Settings registry, cache and invalidation, seed, LGD importer (synthetic-validated only), six `/api/v1/ref` endpoints. Production geography **incomplete**: no verified LGD data is in the repository. See the Prompt 03 section and `docs/DECISIONS.md` D-03-01 to D-03-15. |
 | 04 | Authentication (workers and employers) | MERGED | PR #6, baseline `c725d2e0` (631 tests, zero skips). |
-| 05 | Profiles, files, consents, review submission | CI_VERIFIED | Branch `arena/151c9652-mokama-v1`, revision `0007_profiles_verification`, 655 local full tests, zero skips, 86.13% coverage; see Prompt 05 section above. |
-| 06 | Admin authentication, roles, approvals, audit log, settings | PLANNED | — |
+| 05 | Profiles, files, consents, review submission | MERGED | PR #7; reviewed `da48f4cdab281ef2a303e73620dacd408841215e`; merged `4b7bc942bd5b0a0ee16814c40afa308e45f44e02`, identical trees. |
+| 06 | Admin authentication, roles, approvals, audit log, settings | IMPLEMENTED | `0008_admin_security`; see Prompt 06 section and `docs/ADMIN_SECURITY.md`. |
 | 07 | Notifications | PLANNED | — |
 | 08 | Honour engine | PLANNED | — |
 | 09 | Scheduler (deadline engine) | PLANNED | — |

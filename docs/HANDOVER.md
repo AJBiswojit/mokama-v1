@@ -1,21 +1,15 @@
 # Session handover
 
-## Current task — Prompt 05 profiles and verification (2026-12-09)
+## Current task — Prompt 06 admin security and review (2026-12-09)
 
-Prompt 04 PR #6 is **MERGED**. Assigned branch `arena/151c9652-mokama-v1`
-from `main` at `c725d2e0f80886b5bfc9415d40e45f060661020a`.
-Baseline `make ci-tests` passed 631 tests, zero skips, 88.49% coverage.
-Prompt 05 code, migration `0007_profiles_verification`, real PostgreSQL/Redis
-and synthetic private-storage tests passed the chained local `make ci-tests`: 255
-integration + 400 unit = 655 full suite, zero skips, 86.13% coverage. Do not
-merge this PR as agent and do not begin Prompt 06. Detailed storage, legal-notice, eligibility, recovery and
-production dependencies: `docs/PROFILE_FILE_VERIFICATION.md`. This project
-still lacks real verified Odisha geography, production legal text, an approved
-scanner and provider integrations. PR #7: https://github.com/AJBiswojit/mokama-v1/pull/7.
-Both push workflow `48303531669` and PR workflow `48303552418` passed all four
-jobs (Python 3.11, Python 3.12, dependency audit, workflow syntax) at code/docs
-head `1c1990bcb8fd2a5d21b6aea7036a0c365233e5b2`. This later documentation
-record also requires an exact-head CI check after push.
+Prompt 05 PR #7 is **MERGED** into `main` at `4b7bc942bd5b0a0ee16814c40afa308e45f44e02`.
+Work is on `arena/1a59c153-mokama-v1`. Baseline: 657 tests, zero skips, 86.26%
+locally on PostgreSQL 16.16 and Redis 6.2.14. New migration head:
+`0008_admin_security`, 66 ORM tables. See `docs/ADMIN_SECURITY.md` for operator
+bootstrap, endpoints, configuration, and production restrictions; see
+`docs/PROGRESS.md` for gate evidence. Leave the PR open, do not merge or start
+Prompt 07. Recovery completion is internal and synthetic-test-only until
+trusted notice proof and approved production evidence policy are available.
 
 ### What Prompt 03 delivers
 
