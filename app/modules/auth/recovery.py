@@ -80,7 +80,8 @@ class PhoneChangeService:
                 masked_target=mask_phone(target),
                 target_phone_hmac=hmac_sha256(self.secret, target),
                 state="under_review" if lost_old else "pending_verification",
-                expires_at=self.clock.now() + dt.timedelta(hours=24),
+                expires_at=self.clock.now()
+                + (dt.timedelta(days=7) if lost_old else dt.timedelta(hours=24)),
                 not_before=(self.clock.now() + dt.timedelta(hours=24)) if lost_old else None,
                 reason=("lost_old_phone; evidence=" + (evidence or "pending"))
                 if lost_old
@@ -127,6 +128,98 @@ class PhoneChangeService:
                 if failed is not None:
                     failed.state = "expired"
             raise
+
+    async def start_lost_public(
+        self,
+        *,
+        account_phone: str,
+        target: str,
+        evidence: str,
+        ip: str,
+        device: str,
+    ) -> dict[str, str]:
+        """Create only a pending recovery request; never change identity here."""
+        account_phone = normalize_phone(account_phone)
+        target = normalize_phone(target)
+        request_id = uuid.uuid4()
+        challenge = await self.otp.issue(
+            phone=target,
+            purpose="phone_change_new",
+            ip=ip,
+            device=device,
+            context=str(request_id),
+        )
+        async with UnitOfWork(self.sessionmaker) as uow:
+            user = (
+                await uow.session.execute(
+                    select(User).where(User.phone_e164 == account_phone).with_for_update()
+                )
+            ).scalar_one_or_none()
+            if user is not None and user.deleted_at is None and account_phone != target:
+                pending = (
+                    await uow.session.execute(
+                        select(PhoneChangeRequest.id).where(
+                            PhoneChangeRequest.user_id == user.id,
+                            PhoneChangeRequest.state == "under_review",
+                            PhoneChangeRequest.expires_at > self.clock.now(),
+                        )
+                    )
+                ).scalar_one_or_none()
+                if pending is None:
+                    uow.session.raw.add(
+                        PhoneChangeRequest(
+                            id=request_id,
+                            user_id=user.id,
+                            masked_target=mask_phone(target),
+                            target_phone_hmac=hmac_sha256(self.secret, target),
+                            state="under_review",
+                            expires_at=self.clock.now() + dt.timedelta(days=7),
+                            not_before=self.clock.now() + dt.timedelta(hours=24),
+                            reason="lost_phone_evidence:" + evidence,
+                        )
+                    )
+        return {
+            "request_id": str(request_id),
+            "challenge_id": challenge,
+            "state": "under_review",
+        }
+
+    async def confirm_lost_public(
+        self,
+        *,
+        request_id: uuid.UUID,
+        target: str,
+        challenge: str,
+        code: str,
+    ) -> None:
+        target = normalize_phone(target)
+        attempts = await self.settings_service.get_fresh("OTP_MAX_ATTEMPTS")
+        valid = await self.otp.verify(
+            phone=target,
+            purpose="phone_change_new",
+            challenge=challenge,
+            code=code,
+            max_attempts=attempts,
+            context=str(request_id),
+        )
+        if not valid:
+            raise Unauthorized()
+        async with UnitOfWork(self.sessionmaker) as uow:
+            row = (
+                await uow.session.execute(
+                    select(PhoneChangeRequest)
+                    .where(
+                        PhoneChangeRequest.id == request_id,
+                        PhoneChangeRequest.target_phone_hmac == hmac_sha256(self.secret, target),
+                        PhoneChangeRequest.state == "under_review",
+                        PhoneChangeRequest.expires_at > self.clock.now(),
+                        PhoneChangeRequest.reason.like("lost_phone_evidence:%"),
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if row is not None and row.new_phone_verified_at is None:
+                row.new_phone_verified_at = self.clock.now()
 
     async def confirm_old(
         self,
@@ -237,7 +330,8 @@ class PhoneChangeService:
                 and row.reason
                 and row.reason.startswith("lost_old_phone")
             ):
-                row.reason = row.reason + ";new_phone_verified"
+                if row.new_phone_verified_at is None:
+                    row.new_phone_verified_at = self.clock.now()
                 return
             if row.state != "pending_verification" or row.reason != "old_phone_verified":
                 raise Unauthorized()

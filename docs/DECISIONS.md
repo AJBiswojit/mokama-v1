@@ -9,6 +9,25 @@
 
 (Add every new assumption below.)
 
+## D-04-01 — Lost-phone recovery is pending-only without an approval principal
+
+No existing authenticated support/review role or evidence workflow is available.
+The public recovery endpoints may create a request and verify control of the new
+number, but they never approve it, change the account phone, or revoke sessions.
+The 24-hour `not_before` is only a minimum cooldown, not approval. Requests expire
+after seven days; approval, old-number notice and final mutation remain deferred
+to the owning support/identity-review workflow. Synthetic evidence text is not
+independently validated, so it is not sufficient proof by itself.
+
+## D-04-02 — Provider adapter tests are synthetic, not delivery evidence
+
+Turnstile HTTP behavior is tested with a deterministic mock transport. No
+production CAPTCHA secret or SMS supplier credentials are available in Arena.
+A successful supplier response means accepted for delivery only, never handset
+delivery. Production enablement requires deployment-owned credentials,
+monitoring and verified delivery/notice workflows.
+
+
 ## V3 proposed baseline
 See V3_CHANGE_SUMMARY.md and Part M. Owner approval pending; no real payment or launch authorization implied. Record any owner-approved departure here and update canonical guide/tests together.
 

@@ -17,7 +17,14 @@ from app.core.config import Settings
 from app.core.errors import Conflict, Forbidden, Unauthorized
 from app.core.security import hash_password, hmac_sha256, verify_password
 from app.core.uow import UnitOfWork
-from app.db.models.identity import AuthSession, User, UserRoleAssignment
+from app.db.models.identity import (
+    AuthSession,
+    Consent,
+    EmployerProfile,
+    User,
+    UserRoleAssignment,
+    WorkerProfile,
+)
 from app.modules.auth.otp import OtpService
 from app.modules.auth.tokens import decode_access, issue_access, new_refresh_token
 
@@ -110,6 +117,7 @@ class AuthService:
         ip: str | None,
         user_agent: str | None,
         context: str = "",
+        language: str = "en",
     ) -> dict[str, Any]:
         if purpose not in {"login", "register"}:
             raise _invalid_credentials()
@@ -187,6 +195,9 @@ class AuthService:
                     .scalars()
                     .all()
                 )
+                await self._ensure_role_placeholders(
+                    uow, user_id=user.id, role_rows=role_rows, language=language, ip=ip
+                )
                 tokens = await self._new_session(
                     uow,
                     user,
@@ -202,9 +213,63 @@ class AuthService:
                     **tokens,
                 }
         except IntegrityError as exc:
-            # The one-phone unique constraint arbitrates concurrent registration.
-            raise Conflict(details={"reason": "registration_conflict"}) from exc
+            # Only the phone identity uniqueness race is a registration conflict.
+            # Other integrity failures (or database faults) must remain server
+            # errors; the already-consumed OTP is deliberately never restored.
+            original = exc.orig
+            sqlstate = getattr(original, "sqlstate", None)
+            constraint = getattr(original, "constraint_name", None)
+            if sqlstate == "23505" and constraint == "uq_users_phone_e164":
+                raise Conflict(details={"reason": "registration_conflict"}) from exc
+            raise
         raise AssertionError("unreachable authentication transaction exit")
+
+    async def _ensure_role_placeholders(
+        self,
+        uow: UnitOfWork,
+        *,
+        user_id: uuid.UUID,
+        role_rows: list[UserRoleAssignment],
+        language: str,
+        ip: str | None,
+    ) -> None:
+        """Create empty role profiles and explicitly unaccepted consent placeholders."""
+        role_values = {row.role for row in role_rows}
+        if "worker" in role_values:
+            exists = await uow.session.execute(
+                select(WorkerProfile.id).where(WorkerProfile.user_id == user_id)
+            )
+            if exists.scalar_one_or_none() is None:
+                uow.session.raw.add(WorkerProfile(user_id=user_id))
+        if "employer" in role_values:
+            exists = await uow.session.execute(
+                select(EmployerProfile.id).where(EmployerProfile.user_id == user_id)
+            )
+            if exists.scalar_one_or_none() is None:
+                uow.session.raw.add(EmployerProfile(user_id=user_id, employer_type=None))
+        current = (
+            await uow.session.execute(
+                select(Consent.consent_type, Consent.role).where(Consent.user_id == user_id)
+            )
+        ).all()
+        existing = {(str(consent_type), str(role)) for consent_type, role in current}
+        ip_hash = hmac_sha256(self.settings.otp_hmac_secret.get_secret_value(), ip) if ip else None
+        for role in role_values:
+            for consent_type in ("terms", "privacy_notice"):
+                if (consent_type, role) not in existing:
+                    uow.session.raw.add(
+                        Consent(
+                            user_id=user_id,
+                            role=role,
+                            consent_type=consent_type,
+                            version="pending",
+                            language=language,
+                            granted=False,
+                            granted_at=None,
+                            ip_hash=ip_hash,
+                        )
+                    )
+        await uow.session.flush()
 
     @staticmethod
     def _normalize(phone: str) -> str:
@@ -375,21 +440,42 @@ class AuthService:
             ]
         raise AssertionError("unreachable session listing transaction exit")
 
-    async def set_pin(self, user_id: uuid.UUID, pin: str) -> None:
+    async def set_pin(self, user_id: uuid.UUID, session_id: uuid.UUID, pin: str) -> None:
         length = await self.settings_service.get_fresh("PIN_LENGTH")
         if not pin.isascii() or not pin.isdigit() or len(pin) != length:
             raise Conflict(details={"reason": "pin_policy"})
         async with self._pin_slots:
             pin_hash = await asyncio.to_thread(hash_password, pin)
         async with UnitOfWork(self.sessionmaker) as uow:
+            current_session = (
+                await uow.session.execute(
+                    select(AuthSession)
+                    .where(AuthSession.id == session_id, AuthSession.user_id == user_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            now = self._now()
+            if (
+                current_session is None
+                or current_session.auth_method != "otp"
+                or current_session.revoked_at is not None
+                or current_session.expires_at <= now
+                or (now - current_session.issued_at).total_seconds() > 600
+            ):
+                raise Unauthorized(details={"reason": "recent_otp_authentication_required"})
             user = (
                 await uow.session.execute(select(User).where(User.id == user_id).with_for_update())
             ).scalar_one_or_none()
-            if user is None or user.deleted_at is not None:
+            if (
+                user is None
+                or user.deleted_at is not None
+                or user.status in {"suspended", "deleted", "rejected"}
+            ):
                 raise _invalid_credentials()
             user.pin_hash = pin_hash
             user.pin_failed_count = 0
             user.pin_locked_until = None
+            user.pin_recovery_required = False
             await uow.session.execute(
                 update(AuthSession)
                 .where(AuthSession.user_id == user_id, AuthSession.revoked_at.is_(None))
@@ -423,6 +509,7 @@ class AuthService:
             user.pin_hash = encoded
             user.pin_failed_count = 0
             user.pin_locked_until = None
+            user.pin_recovery_required = False
             await uow.session.execute(
                 update(AuthSession)
                 .where(AuthSession.user_id == user.id, AuthSession.revoked_at.is_(None))
@@ -441,12 +528,14 @@ class AuthService:
             ).scalar_one_or_none()
             stored = row.pin_hash if row else None
             locked_until = row.pin_locked_until if row else None
+            recovery_required = row.pin_recovery_required if row else False
         now = self._now()
         async with self._pin_slots:
-            if stored:
+            if stored and not recovery_required and (locked_until is None or locked_until <= now):
                 verified = await asyncio.to_thread(verify_password, pin, stored)
             else:
-                # Bounded equivalent KDF work for unknown account enumeration resistance.
+                # Same bounded KDF class for unknown, cooling-down and OTP-required
+                # states; never verify a credential after the security gate closes.
                 await asyncio.to_thread(hash_password, "000000")
                 verified = False
         outcome: dict[str, Any] | None = None
@@ -461,6 +550,7 @@ class AuthService:
                 current is None
                 or current.pin_hash != stored
                 or current.pin_locked_until != locked_until
+                or current.pin_recovery_required != recovery_required
                 or current.deleted_at is not None
                 or current.status in {"suspended", "deleted", "rejected"}
                 or (locked_until is not None and locked_until > now)
@@ -471,6 +561,7 @@ class AuthService:
                 if current.pin_failed_count >= max_failures:
                     current.pin_failed_count = 0
                     current.pin_locked_until = now + dt.timedelta(seconds=lockout_seconds)
+                    current.pin_recovery_required = True
                 failed = True
             else:
                 current.pin_failed_count = 0

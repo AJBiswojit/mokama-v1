@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import uuid
 
@@ -68,9 +69,8 @@ async def test_failed_pin_lockout_is_committed_before_http_error(
     app.state.redis = redis_client
     app.state.settings_service = _SettingsService()
     app.state.rate_limiter = RateLimiter(SlidingWindowLimiter(redis_client), settings)
-    transport = httpx.ASGITransport(
-        app=app, client=(f"198.51.100.{uuid.uuid4().int % 240 + 1}", 1234)
-    )
+    client_address = f"198.51.100.{uuid.uuid4().int % 240 + 1}"
+    transport = httpx.ASGITransport(app=app, client=(client_address, 1234))
     try:
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             statuses = []
@@ -85,6 +85,29 @@ async def test_failed_pin_lockout_is_committed_before_http_error(
                 await uow.session.execute(select(User).where(User.id == user_id))
             ).scalar_one()
             assert persisted.pin_failed_count == 0
+            assert persisted.pin_locked_until is not None
+            assert persisted.pin_recovery_required is True
+            persisted.pin_failed_count = 0
+            persisted.pin_locked_until = None
+            persisted.pin_recovery_required = False
+        concurrent_transport = httpx.ASGITransport(app=app, client=(client_address, 2345))
+        async with (
+            httpx.AsyncClient(transport=concurrent_transport, base_url="http://test") as client_a,
+            httpx.AsyncClient(transport=concurrent_transport, base_url="http://test") as client_b,
+        ):
+            responses = await asyncio.gather(
+                client_a.post("/api/v1/auth/pin/login", json={"phone": phone, "pin": "000000"}),
+                client_b.post("/api/v1/auth/pin/login", json={"phone": phone, "pin": "000000"}),
+                client_a.post("/api/v1/auth/pin/login", json={"phone": phone, "pin": "000000"}),
+                client_b.post("/api/v1/auth/pin/login", json={"phone": phone, "pin": "000000"}),
+                client_a.post("/api/v1/auth/pin/login", json={"phone": phone, "pin": "000000"}),
+            )
+            assert [response.status_code for response in responses] == [401] * 5
+        async with UnitOfWork(sessions) as uow:
+            persisted = (
+                await uow.session.execute(select(User).where(User.id == user_id))
+            ).scalar_one()
+            assert persisted.pin_recovery_required is True
             assert persisted.pin_locked_until is not None
     finally:
         await redis_client.aclose()

@@ -140,6 +140,9 @@ DEFAULT_POLICIES: dict[str, RateLimitPolicy] = {
     "otp_request": RateLimitPolicy(
         name="otp_request", limit=5, window_seconds=300, scope=client_ip, fail_closed=True
     ),
+    "otp_verify": RateLimitPolicy(
+        name="otp_verify", limit=20, window_seconds=300, scope=client_ip, fail_closed=True
+    ),
     "login": RateLimitPolicy(
         name="login", limit=10, window_seconds=300, scope=client_ip, fail_closed=True
     ),

@@ -1,69 +1,35 @@
 # Implementation progress
 
-## Prompt 04 — authentication (2026-12-08, audit in progress; merge blocked)
+## Prompt 04 — corrective authentication work (2026-12-08, in progress; merge blocked)
 
-Current branch `arena/5bab5d10-mokama-v1`, based on verified `main` commit
-`23740c5cc3af8e28fd906ca7a71b8382368ab50d`. Prompt 03 reviewed head
-`6adadfb7882f32a6c8be750a5d6763793080e783` and merged tree were verified equal
-(tree `ce53e4b6dbc5fdc52d5574bf16e60b6d8b44adce`); local absence of historical
-object is due to shallow clone. PR #5 is MERGED. Prompt 04 implementation work is on PR #6; final audit is not approved and
-merge is blocked. Prompt 05 has not begun.
+Current branch `arena/5bab5d10-mokama-v1`, based on `23740c5cc3af8e28fd906ca7a71b8382368ab50d`. PR #6 remains OPEN and mergeable. Current PR/remote head is `703ef33ba742d7b77c854c8961bc8b55f6e3e577`. Stage A's restricted-runtime fix passed push run 48138783126 and PR run 48138796026. Stage B corrective changes are local and uncommitted. Do not merge or begin Prompt 05.
 
-- Reproduced baseline before implementation: 234 integration + 375 unit = 609
-  passed, zero skipped; coverage 93.04% (Python 3.11.2, PostgreSQL 16.16, Redis 6.2.14).
-- Existing schema was 65 ORM tables at Prompt 03 head `0005_reference_data_contract`.
-- Prompt 04 adds only session proof/recovery fields in forward migration
-  `0006_auth_sessions`; no new table is planned.
-- Existing registry OTP settings are reused; device/day cap, PIN length and
-  specified PIN cooldown/failure values are typed gating settings. Current
-  registry: 63 definitions, 62 seeded, 12 public. Six numeric PIN digits is an
-  explicitly documented conservative choice because Prompt 04 omitted PIN shape.
-- Production SMS delivery remains unavailable in Arena; the app defaults to an
-  unavailable sender, while integration tests inject an explicit fake.
-- Audit evidence on initial PR head `2f81e391172c0c2766a807aa7fd4a7053799eb34`:
-  push run 48132277451 and pull_request run 48132300359 both failed in strict
-  mypy before downstream test/docs/docker/lock steps. Dependency-audit and
-  workflow-syntax jobs passed. `gh run view` confirms both matrix mypy steps
-  failed; the log-download endpoint returned EOF. Local strict mypy exposed
-  three test double typing errors, fixed by expressing the OTP settings
-  dependency as a structural protocol and typing the sender correctly.
-- Latest local `make ci-tests`: 244 integration + 382 unit = 626 passed, zero
-  skipped; full coverage 87.45%. Authentication module coverage is approximately
-  60% combined (OTP 72%, recovery 14%, router 67%, service 43%, tokens 84%);
-  these low recovery/service branches mean high-risk phone-change/recovery paths
-  are not sufficiently exercised.
-- Audit gaps currently block merge: registration does not create the Prompt 04
-  empty profile/consent placeholder; CAPTCHA interface/adapter and requested
-  delivery fallback chain are not implemented; lost-phone flow records a pending
-  request but has no review executor, notice delivery or completed cooldown
-  transition. Several session revocation, phone-change and auth failure branches
-  lack end-to-end coverage. The observed auth-session replay and failed-PIN tests
-  do query PostgreSQL after actual HTTP failures, but this does not cover all
-  required concurrency/failure cases. Production SMS is unavailable.
-- After the Protocol typing correction, exact head `1d8f7829faa875c967d8032ea1772b11e25cdd27`
-  was checked in push run `48136082362` and PR run `48136089215`. Both Python
-  matrix jobs pass Ruff, formatting, strict mypy, docs, Docker config and lockfile
-  checks, then fail the mandatory integration gate at
-  `test_restricted_runtime_auth_and_refresh_replay_revoke_family`; sanitized CI
-  annotations withhold the underlying exception. Dependency audit and workflow
-  syntax pass; unit and coverage suites are skipped after integration failure.
-  Local isolated `make ci-tests` passes this same test, but CI remains a blocker.
-  CI log and artifact download endpoints returned EOF in this sandbox.
-- Merge remains blocked until CI integration failure is understood/resolved and
-  the mandatory audit gaps are addressed with passing exact-head checks.
-
-## Prompt 03 — reference data (2026-12-08, MERGED)
-
-Prompt 03 merged as PR #5 into `main` at `23740c5cc3af8e28fd906ca7a71b8382368ab50d`.
-The reviewed head and merge tree match. Historical evidence below is retained.
-
-- Migration `0005_reference_data_contract`; 65 ORM tables, no new table.
-- Typed settings registry, cache/invalidation, seed/import commands and six
-  reference endpoints. Geography is synthetic-validated only; production Odisha
-  geography remains incomplete until a verified LGD export is supplied.
-- Pincodes deferred; two `PaymentMode` enums remain as documented in D-03-15.
+- Full test suite on isolated PostgreSQL 16.16/Redis 6.2.14: 246 integration + 384 unit = 630 passed, zero skipped; total coverage 88.48% (minimum 85%). A first attempt on stale schema failed 3 cases; rerunning against clean migrated schema passed.
+- Local checks passed on current tree: Ruff check/format, strict mypy (127 files), docs (9 checks), Docker config, lockfile check, Alembic schema-drift check and `git diff --check`. `pip-audit` passes after correcting the virtualenv's outdated build-time setuptools to 84.2.1; lockfiles do not pin setuptools. Docker build/compose cannot run in Arena.
+- Corrective work includes OTP/CAPTCHA boundary, registration role/consent placeholders, PIN failure persistence and recovery, refresh/session rotation, normal phone changes and pending-only lost-phone recovery. Production SMS/CAPTCHA, handset delivery, notice/review operations remain deployment/support-owned and unverified.
 
 
+## Prompt 03 — reference data (2026-12-08, MERGED; historical record)
+
+Prompt 03 was implemented on `arena/8d593eb4-mokama-v1` and merged as PR #5;
+its changes are present at current base `23740c5cc3af8e28fd906ca7a71b8382368ab50d`.
+Prompt 02 is also **MERGED** (PR #4). Historical implementation/evidence follows.
+
+- Migration: `0005_reference_data_contract` extends `0004_schema_integrity`. The
+  Alembic chain is linear. `alembic check` reports no drift. Tables: 65 ORM tables
+  (no new table); columns and constraints change as described in
+  `docs/SCHEMA_INVENTORY.md`.
+- Settings: 59 registry entries, 58 seeded, 12 public. Derived and env-only keys
+  are not stored. Operator values survive reseeding.
+- Geography: the importer validates a manifest, checksums and a CSV contract
+  before writing. It is proven only against the **synthetic** fixture
+  (`tests/fixtures/locations_synthetic/`). **Production Odisha geography is not
+  imported, and is incomplete** until a verified LGD export is supplied. See
+  `docs/DATA_IMPORT.md`.
+- Pincodes are deferred (D3).
+- Known inconsistency recorded, not refactored: two `PaymentMode` enums (D-03-15).
+
+Gates are recorded in the Prompt 03 evidence below.
 
 ## Prompt 03 — evidence (2026-12-08)
 
@@ -246,7 +212,7 @@ Status options: PLANNED / IN_PROGRESS / IMPLEMENTED / SANDBOX_VERIFIED / CI_VERI
 | 00 | Project bootstrap | CI_VERIFIED | PR #2 (open, awaiting owner review); branch `arena/73cd857f-mokama-v1`; base `fe05e299`. CI run 48018653166 (**pull_request**): all 4 jobs success — py3.11, py3.12, dependency audit, workflow syntax. Local: 116 pytest passed, ruff/ruff-format/mypy clean, `/healthz` 200 / `/readyz` 200 (live) / 503 (dependency down), PostgreSQL 16.16, Redis 6.2.14, 4/4 extensions, pip-audit clean. Docker build NOT RUN. No migration. |
 | 01 | Core platform | CI_VERIFIED | PR #3 left open and unmerged by the agent; see Prompt 01 evidence below. |
 | 02 | Database schema and migrations | MERGED | PR #4 **MERGED** into `main` at merge commit `5cbc8ce`; P02 head `8ee30f4a69a17a3db5d885b3f71147dd15118f5e` per PR metadata. Verified in its own run: PR run 48082136103 passed all 4 required jobs; local `make ci-tests` 447 passed, 0 skipped, 94.16%. The local clone is shallow, so ancestry was not re-checked locally. Reconciling the list and view timestamps is not required for this status. |
-| 03 | Reference data | MERGED | PR #5 merged into main at `23740c5cc3af8e28fd906ca7a71b8382368ab50d`; reviewed tree verified equal to main. Migration `0005_reference_data_contract`; registry/cache, seed/import and six `/api/v1/ref` endpoints. Production geography remains incomplete. |
+| 03 | Reference data | CI_VERIFIED | Branch `arena/8d593eb4-mokama-v1`, base `5cbc8ce`. Migration `0005_reference_data_contract` (head). Settings registry, cache and invalidation, seed, LGD importer (synthetic-validated only), six `/api/v1/ref` endpoints. Production geography **incomplete**: no verified LGD data is in the repository. See the Prompt 03 section and `docs/DECISIONS.md` D-03-01 to D-03-15. |
 | 04 | Authentication (workers and employers) | PLANNED | — |
 | 05 | Profiles, files, consents, review submission | PLANNED | — |
 | 06 | Admin authentication, roles, approvals, audit log, settings | PLANNED | — |

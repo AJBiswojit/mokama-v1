@@ -68,26 +68,31 @@ async def _cleanup(client: redis_asyncio.Redis, namespace: str) -> None:
 async def test_atomic_otp_verification_is_single_use(test_redis_url: str) -> None:
     sender = _Sender()
     service, client, namespace = await _service(test_redis_url, sender)
+    independent_client = redis_asyncio.Redis.from_url(test_redis_url, decode_responses=True)
+    independent_service = OtpService(
+        independent_client, service.settings, sender, service.secret, namespace
+    )
     try:
         challenge = await service.issue(
             phone="9876543210", purpose="login", ip="192.0.2.1", device="fixture-device"
         )
         results = await asyncio.gather(
             *[
-                service.verify(
+                (service if index % 2 == 0 else independent_service).verify(
                     phone="+919876543210",
                     purpose="login",
                     challenge=challenge,
                     code=sender.codes[0],
                     max_attempts=5,
                 )
-                for _ in range(12)
+                for index in range(12)
             ]
         )
         assert sum(results) == 1
         key_names = [key async for key in client.scan_iter(f"{namespace}:*")]
         assert all("9876543210" not in key for key in key_names)
     finally:
+        await independent_client.aclose()
         await _cleanup(client, namespace)
 
 
@@ -120,11 +125,29 @@ async def test_attempt_cap_burns_challenge(test_redis_url: str) -> None:
 async def test_resend_cooldown_and_phone_cap_survive_replacement(test_redis_url: str) -> None:
     sender = _Sender()
     service, client, namespace = await _service(
-        test_redis_url, sender, settings=_Settings(cooldown=45, phone_cap=1)
+        test_redis_url, sender, settings=_Settings(cooldown=0, phone_cap=2)
     )
     try:
-        await service.issue(
+        first = await service.issue(
             phone="9876543221", purpose="register", ip="192.0.2.21", device="resend-test"
+        )
+        second = await service.issue(
+            phone="9876543221", purpose="register", ip="192.0.2.21", device="resend-test"
+        )
+        assert first != second
+        assert not await service.verify(
+            phone="9876543221",
+            purpose="register",
+            challenge=first,
+            code=sender.codes[0],
+            max_attempts=5,
+        )
+        assert await service.verify(
+            phone="9876543221",
+            purpose="register",
+            challenge=second,
+            code=sender.codes[1],
+            max_attempts=5,
         )
         with pytest.raises(RateLimited):
             await service.issue(
@@ -132,6 +155,47 @@ async def test_resend_cooldown_and_phone_cap_survive_replacement(test_redis_url:
             )
     finally:
         await _cleanup(client, namespace)
+
+
+async def test_otp_purpose_mismatch_is_rejected(test_redis_url: str) -> None:
+    sender = _Sender()
+    service, client, namespace = await _service(test_redis_url, sender)
+    try:
+        challenge = await service.issue(
+            phone="9876543223", purpose="login", ip="192.0.2.23", device="purpose-test"
+        )
+        assert not await service.verify(
+            phone="9876543223",
+            purpose="pin_reset",
+            challenge=challenge,
+            code=sender.codes[0],
+            max_attempts=5,
+        )
+        assert await service.verify(
+            phone="9876543223",
+            purpose="login",
+            challenge=challenge,
+            code=sender.codes[0],
+            max_attempts=5,
+        )
+    finally:
+        await _cleanup(client, namespace)
+
+
+async def test_redis_outage_fails_closed() -> None:
+    sender = _Sender()
+    unavailable = redis_asyncio.Redis.from_url(
+        "redis://127.0.0.1:1/1", decode_responses=True, socket_connect_timeout=0.1
+    )
+    service = OtpService(unavailable, _Settings(), sender, "test-only-secret" * 3)
+    try:
+        with pytest.raises(ServiceUnavailable):
+            await service.issue(
+                phone="9876543224", purpose="login", ip="192.0.2.24", device="outage-test"
+            )
+        assert sender.codes == []
+    finally:
+        await unavailable.aclose()
 
 
 async def test_expired_challenge_cannot_be_verified(test_redis_url: str) -> None:

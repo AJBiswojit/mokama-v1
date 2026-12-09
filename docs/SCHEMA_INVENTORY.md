@@ -140,11 +140,20 @@ Two `PaymentMode` enums exist: `app/core/config.py` (`ESCROW`, `RECORD_ONLY`,
 
 - `auth_sessions.auth_method` is non-null (`otp` or `pin`) and distinguishes
   recent OTP authentication from PIN login. Existing rows migrate as `otp`.
-- `phone_change_requests.not_before` records the lost-phone recovery cooldown;
-  it is set to creation + 24 hours. A pending request remains under review and is
-  never auto-approved by elapsed time.
-- No new table is added. `users`, `user_roles`, `auth_sessions`, `otp_events`,
-  `consents`, and `phone_change_requests` remain the authentication records.
+- `users.pin_recovery_required` persists the OTP-required state after the fifth
+  failed PIN attempt; only purpose-bound OTP reset clears it.
+- `employer_profiles.employer_type` is nullable only for a minimal incomplete
+  registration placeholder. No employer type or profile data is inferred.
+- `consents.granted_at` is nullable only for `granted=false`, version `pending`
+  placeholders scoped to role, type and request language. A placeholder is not
+  acceptance; actual consent requires a separate explicit versioned action.
+- `phone_change_requests.not_before` records the lost-phone 24-hour cooldown;
+  `new_phone_verified_at` records verified target control and `notice_sent_at`
+  remains null until the owning notification workflow fulfills the old-number
+  notice. Pending requests expire after seven days and are never auto-approved.
+- No new table is added. `users`, `user_roles`, `worker_profiles`,
+  `employer_profiles`, `auth_sessions`, `otp_events`, `consents`, and
+  `phone_change_requests` remain the authentication records.
 - Migration chain remains linear: `0006_auth_sessions` follows
   `0005_reference_data_contract`. Runtime role uses existing table grants; the
   migration owner remains responsible for schema changes.

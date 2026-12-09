@@ -11,10 +11,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 
 from app.core.errors import Forbidden, ServiceUnavailable, Unauthorized
+from app.core.i18n import parse_accept_language
 from app.core.ratelimit import DEFAULT_POLICIES, client_ip
 from app.core.security import hmac_sha256
 from app.core.uow import UnitOfWork
 from app.db.models.identity import AuthSession, OTPEvent, User, UserRoleAssignment
+from app.modules.auth.captcha import CaptchaVerifier, TurnstileVerifier
 from app.modules.auth.otp import DeliveryReceipt, OtpSender, OtpService, normalize_phone
 from app.modules.auth.recovery import PhoneChangeService
 from app.modules.auth.service import AuthService
@@ -109,6 +111,32 @@ class PhoneConfirmBody(_PhoneBody):
     code: str = Field(pattern=r"^[0-9]{6}$")
 
 
+class PhoneRecoveryStartBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account_phone: str = Field(min_length=1, max_length=40)
+    new_phone: str = Field(min_length=1, max_length=40)
+    evidence: str = Field(min_length=10, max_length=2000)
+    captcha_token: str | None = Field(default=None, max_length=4096)
+
+    @field_validator("account_phone", "new_phone")
+    @classmethod
+    def _normalize_recovery_phone(cls, value: str) -> str:
+        return normalize_phone(value)
+
+
+class PhoneRecoveryConfirmBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: uuid.UUID
+    new_phone: str = Field(min_length=1, max_length=40)
+    challenge_id: str
+    code: str = Field(pattern=r"^[0-9]{6}$")
+
+    @field_validator("new_phone")
+    @classmethod
+    def _normalize_recovery_phone(cls, value: str) -> str:
+        return normalize_phone(value)
+
+
 class _UnavailableSender:
     async def send(self, *, phone_e164: str, code: str, purpose: str) -> DeliveryReceipt:
         raise ServiceUnavailable(details={"reason": "sms_provider_not_configured"})
@@ -179,6 +207,7 @@ def _phone_service(request: Request) -> PhoneChangeService:
 async def current_user(
     request: Request, authorization: Annotated[str | None, Header()] = None
 ) -> tuple[User, AuthSession, list[UserRoleAssignment]]:
+    await _enforce_limit(request, "default")
     if not authorization or not authorization.startswith("Bearer "):
         raise Unauthorized(details={"reason": "authentication_required"})
     return await _runtime(request).authenticate_access(authorization[7:])
@@ -198,21 +227,35 @@ def require_active_role(role: str) -> Callable[..., Any]:
     return dependency
 
 
+async def _enforce_limit(request: Request, policy_name: str) -> None:
+    limiter = request.app.state.rate_limiter
+    await limiter.enforce(DEFAULT_POLICIES[policy_name], "ip:" + client_ip(request))
+
+
 def _no_store(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
     response.headers["Pragma"] = "no-cache"
 
 
+async def _verify_captcha(request: Request, token: str | None) -> None:
+    settings = request.app.state.settings
+    if settings.captcha_provider == "disabled":
+        return
+    verifier: CaptchaVerifier | None = getattr(request.app.state, "captcha_verifier", None)
+    if verifier is None and settings.captcha_provider == "turnstile" and settings.captcha_secret:
+        verifier = TurnstileVerifier(settings.captcha_secret)
+        request.app.state.captcha_verifier = verifier
+    if verifier is None or not token:
+        raise ServiceUnavailable(details={"reason": "captcha_unavailable"})
+    if not await verifier.verify(token, client_ip(request)):
+        raise Forbidden(details={"reason": "captcha_failed"})
+
+
 @router.post("/otp/send", status_code=202)
 async def otp_send(body: OtpSendBody, request: Request, response: Response) -> dict[str, Any]:
     _no_store(response)
-    settings = request.app.state.settings
-    if settings.captcha_provider != "disabled":
-        verifier = getattr(request.app.state, "captcha_verifier", None)
-        if verifier is None or not body.captcha_token:
-            raise ServiceUnavailable(details={"reason": "captcha_unavailable"})
-        if not await verifier.verify(body.captcha_token, client_ip(request)):
-            raise Forbidden(details={"reason": "captcha_failed"})
+    await _enforce_limit(request, "otp_request")
+    await _verify_captcha(request, body.captcha_token)
     challenge = await _runtime(request).request_otp(
         phone=body.phone,
         purpose=body.purpose,
@@ -231,6 +274,7 @@ async def otp_send(body: OtpSendBody, request: Request, response: Response) -> d
 @router.post("/otp/verify")
 async def otp_verify(body: OtpVerifyBody, request: Request, response: Response) -> dict[str, Any]:
     _no_store(response)
+    await _enforce_limit(request, "otp_verify")
     return await _runtime(request).verify_otp(
         phone=body.phone,
         purpose=body.purpose,
@@ -241,12 +285,14 @@ async def otp_verify(body: OtpVerifyBody, request: Request, response: Response) 
         ip=client_ip(request),
         user_agent=request.headers.get("user-agent"),
         context=body.role_intent or "",
+        language=parse_accept_language(request.headers.get("accept-language")),
     )
 
 
 @router.post("/refresh")
 async def refresh(body: RefreshBody, request: Request, response: Response) -> dict[str, str]:
     _no_store(response)
+    await _enforce_limit(request, "login")
     return await _runtime(request).refresh(
         body.refresh_token, ip=client_ip(request), user_agent=request.headers.get("user-agent")
     )
@@ -279,13 +325,14 @@ async def pin_set(body: PinBody, request: Request, principal: Current) -> Respon
         or (request.app.state.clock.now() - session.issued_at).total_seconds() > 600
     ):
         raise Unauthorized(details={"reason": "recent_otp_authentication_required"})
-    await _runtime(request).set_pin(user.id, body.pin)
+    await _runtime(request).set_pin(user.id, session.id, body.pin)
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/pin/reset", status_code=204)
 async def pin_reset(body: PinResetBody, request: Request, response: Response) -> Response:
     _no_store(response)
+    await _enforce_limit(request, "otp_verify")
     await _runtime(request).reset_pin_with_otp(
         phone=body.phone, challenge=body.challenge_id, code=body.code, pin=body.pin
     )
@@ -334,6 +381,42 @@ async def revoke_session(session_id: uuid.UUID, request: Request, principal: Cur
                 row.revoked_at = request.app.state.clock.now()
                 row.revoke_reason = "user_revoked"
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/phone-recovery/start", status_code=202)
+async def phone_recovery_start(
+    body: PhoneRecoveryStartBody, request: Request, response: Response
+) -> dict[str, str]:
+    _no_store(response)
+    await _enforce_limit(request, "otp_request")
+    await _verify_captcha(request, body.captcha_token)
+    result = await _phone_service(request).start_lost_public(
+        account_phone=body.account_phone,
+        target=body.new_phone,
+        evidence=body.evidence,
+        ip=client_ip(request),
+        device="untrusted-recovery-client",
+    )
+    return {
+        "status": "pending_review",
+        "request_id": result["request_id"],
+        "challenge_id": result["challenge_id"],
+    }
+
+
+@router.post("/phone-recovery/confirm", status_code=202)
+async def phone_recovery_confirm(
+    body: PhoneRecoveryConfirmBody, request: Request, response: Response
+) -> dict[str, str]:
+    _no_store(response)
+    await _enforce_limit(request, "otp_verify")
+    await _phone_service(request).confirm_lost_public(
+        request_id=body.request_id,
+        target=body.new_phone,
+        challenge=body.challenge_id,
+        code=body.code,
+    )
+    return {"status": "pending_review"}
 
 
 @router.post("/phone-change/start", status_code=202)
