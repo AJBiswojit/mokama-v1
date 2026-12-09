@@ -3,17 +3,28 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 import uuid
 from typing import Any
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.core.errors import Conflict, Unauthorized
-from app.core.security import hmac_sha256, mask_phone
+from app.core.errors import Conflict, Unauthorized, ValidationFailed
+from app.core.security import constant_time_compare, hmac_sha256, mask_phone
 from app.core.uow import UnitOfWork
-from app.db.models.identity import AuthSession, PhoneChangeRequest, User
+from app.db.models.identity import AuthSession, File, PhoneChangeRequest, RecoveryEvidence, User
 from app.modules.auth.otp import OtpService, normalize_phone
+
+
+def _safe_recovery_text(value: str) -> bool:
+    return bool(
+        10 <= len(value.strip()) <= 500
+        and not re.search(
+            r"(?i)\b(password|passcode|otp|pin|cvv|bank account|upi pin|secret|aadhaar number)\b",
+            value,
+        )
+    )
 
 
 class PhoneChangeService:
@@ -42,8 +53,8 @@ class PhoneChangeService:
         device: str,
     ) -> dict[str, str]:
         target = normalize_phone(target)
-        if evidence and len(evidence) > 2000:
-            raise Conflict(details={"reason": "recovery_evidence_invalid"})
+        if lost_old and (evidence is None or not _safe_recovery_text(evidence)):
+            raise ValidationFailed(details={"reason": "unsupported_recovery_explanation"})
         request_id = uuid.uuid4()
         async with UnitOfWork(self.sessionmaker) as uow:
             user = (
@@ -83,9 +94,9 @@ class PhoneChangeService:
                 expires_at=self.clock.now()
                 + (dt.timedelta(days=7) if lost_old else dt.timedelta(hours=24)),
                 not_before=(self.clock.now() + dt.timedelta(hours=24)) if lost_old else None,
-                reason=("lost_old_phone; evidence=" + (evidence or "pending"))
-                if lost_old
-                else None,
+                # Legacy text is not identity evidence. Retain older records,
+                # but never persist unstructured proof on new requests.
+                reason="lost_old_phone; awaiting_documents" if lost_old else None,
             )
             uow.session.raw.add(row)
             await uow.session.flush()
@@ -139,6 +150,10 @@ class PhoneChangeService:
         device: str,
     ) -> dict[str, str]:
         """Create only a pending recovery request; never change identity here."""
+        # Legacy evidence field is never treated as proof. Structured documents
+        # are submitted only after new-phone verification using a scoped capability.
+        if not _safe_recovery_text(evidence):
+            raise ValidationFailed(details={"reason": "unsupported_recovery_explanation"})
         account_phone = normalize_phone(account_phone)
         target = normalize_phone(target)
         request_id = uuid.uuid4()
@@ -175,7 +190,7 @@ class PhoneChangeService:
                             state="under_review",
                             expires_at=self.clock.now() + dt.timedelta(days=7),
                             not_before=self.clock.now() + dt.timedelta(hours=24),
-                            reason="lost_phone_evidence:" + evidence,
+                            reason="lost_phone_evidence:awaiting_documents",
                         )
                     )
         return {
@@ -191,8 +206,23 @@ class PhoneChangeService:
         target: str,
         challenge: str,
         code: str,
-    ) -> None:
+    ) -> str | None:
         target = normalize_phone(target)
+        # Check request binding before consuming a one-time new-phone proof.
+        async with UnitOfWork(self.sessionmaker) as uow:
+            candidate = (
+                await uow.session.execute(
+                    select(PhoneChangeRequest).where(
+                        PhoneChangeRequest.id == request_id,
+                        PhoneChangeRequest.target_phone_hmac == hmac_sha256(self.secret, target),
+                        PhoneChangeRequest.state == "under_review",
+                        PhoneChangeRequest.expires_at > self.clock.now(),
+                        PhoneChangeRequest.reason.like("lost_phone_evidence:%"),
+                    )
+                )
+            ).scalar_one_or_none()
+            if candidate is None or candidate.new_phone_verified_at is not None:
+                raise Unauthorized()
         attempts = await self.settings_service.get_fresh("OTP_MAX_ATTEMPTS")
         valid = await self.otp.verify(
             phone=target,
@@ -220,6 +250,128 @@ class PhoneChangeService:
             ).scalar_one_or_none()
             if row is not None and row.new_phone_verified_at is None:
                 row.new_phone_verified_at = self.clock.now()
+                return self._recovery_capability(row)
+        return None  # Unknown account: do not disclose account existence.
+
+    def _recovery_capability(self, row: PhoneChangeRequest) -> str:
+        assert row.new_phone_verified_at is not None
+        expiry = min(row.expires_at, row.new_phone_verified_at + dt.timedelta(days=1))
+        deadline = int(expiry.timestamp())
+        payload = f"recovery-evidence:{row.id}:{row.target_phone_hmac}:{deadline}"
+        return f"{deadline}.{hmac_sha256(self.secret, payload)}"
+
+    async def recovery_request(self, request_id: uuid.UUID, capability: str) -> dict[str, Any]:
+        """One request, verified phone, review state, short expiration, no session scope."""
+        async with UnitOfWork(self.sessionmaker) as uow:
+            row = (
+                await uow.session.execute(
+                    select(PhoneChangeRequest).where(
+                        PhoneChangeRequest.id == request_id,
+                        PhoneChangeRequest.state == "under_review",
+                        PhoneChangeRequest.expires_at > self.clock.now(),
+                        PhoneChangeRequest.new_phone_verified_at.is_not(None),
+                        PhoneChangeRequest.reason.like("lost_phone_evidence:%"),
+                    )
+                )
+            ).scalar_one_or_none()
+            if row is None or row.new_phone_verified_at is None:
+                raise Unauthorized()
+            valid = self._recovery_capability(row)
+            if (
+                not constant_time_compare(capability, valid)
+                or row.new_phone_verified_at + dt.timedelta(days=1) <= self.clock.now()
+            ):
+                raise Unauthorized()
+            return {"user_id": row.user_id, "state": row.state, "expires_at": row.expires_at}
+        raise AssertionError("unit of work suppressed a return")
+
+    async def attach_recovery_evidence(
+        self, request_id: uuid.UUID, capability: str, file_id: uuid.UUID, doc_type: str
+    ) -> dict[str, str]:
+        if doc_type not in {"labour_card", "e_shram", "gst", "other_id"}:
+            raise ValidationFailed(details={"reason": "unsupported_document_type"})
+        scope = await self.recovery_request(request_id, capability)
+        async with UnitOfWork(self.sessionmaker) as uow:
+            row = (
+                await uow.session.execute(
+                    select(PhoneChangeRequest)
+                    .where(
+                        PhoneChangeRequest.id == request_id,
+                        PhoneChangeRequest.user_id == scope["user_id"],
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if (
+                row is None
+                or row.state != "under_review"
+                or row.expires_at <= self.clock.now()
+                or row.new_phone_verified_at is None
+                or not constant_time_compare(capability, self._recovery_capability(row))
+                or row.new_phone_verified_at + dt.timedelta(days=1) <= self.clock.now()
+            ):
+                raise Unauthorized()
+            file = (
+                await uow.session.execute(
+                    select(File).where(
+                        File.id == file_id,
+                        File.owner_user_id == row.user_id,
+                        File.purpose == "recovery_evidence",
+                        File.recovery_request_id == request_id,
+                        File.scanned_status == "clean",
+                        File.deleted_at.is_(None),
+                    )
+                )
+            ).scalar_one_or_none()
+            if file is None:
+                raise Unauthorized()
+            existing = (
+                await uow.session.execute(
+                    select(RecoveryEvidence).where(
+                        RecoveryEvidence.request_id == request_id,
+                        RecoveryEvidence.file_id == file_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing:
+                return {"id": str(existing.id), "status": "pending_review"}
+            evidence = RecoveryEvidence(
+                request_id=request_id, user_id=row.user_id, file_id=file_id, doc_type=doc_type
+            )
+            uow.session.raw.add(evidence)
+            await uow.session.flush()
+            return {"id": str(evidence.id), "status": "pending_review"}
+        raise AssertionError("unit of work suppressed a return")
+
+    async def explain_recovery(
+        self, request_id: uuid.UUID, capability: str, explanation: str
+    ) -> None:
+        """A short private note for reviewers; not an identity or approval proof."""
+        if not _safe_recovery_text(explanation):
+            raise ValidationFailed(details={"reason": "unsupported_recovery_explanation"})
+        scope = await self.recovery_request(request_id, capability)
+        async with UnitOfWork(self.sessionmaker) as uow:
+            row = (
+                await uow.session.execute(
+                    select(PhoneChangeRequest)
+                    .where(
+                        PhoneChangeRequest.id == request_id,
+                        PhoneChangeRequest.user_id == scope["user_id"],
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if (
+                row is None
+                or row.state != "under_review"
+                or row.new_phone_verified_at is None
+                or not constant_time_compare(capability, self._recovery_capability(row))
+                or row.new_phone_verified_at + dt.timedelta(days=1) <= self.clock.now()
+            ):
+                raise Unauthorized()
+            if row.reason != "lost_phone_evidence:awaiting_documents":
+                raise Conflict(details={"reason": "explanation_already_recorded"})
+            row.reason = "lost_phone_evidence:explanation:" + explanation.strip()
 
     async def confirm_old(
         self,
