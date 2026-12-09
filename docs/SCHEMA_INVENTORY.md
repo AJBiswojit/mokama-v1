@@ -15,7 +15,8 @@ approved overrides and exact policy wording are in `docs/DECISIONS.md`.
 | `0003_runtime_permissions` | `e1c2efb7c74c` | Non-owner `mokama_app` grants and deferred append-only/balanced ledger protections. |
 | `0004_schema_integrity` | `0003_runtime_permissions` | Immutable accepted-assignment and escrow-tranche terms; use persisted employment timezone rather than constraining every job to one timezone. |
 
-There is one linear Alembic head: `0004_schema_integrity`. Historical
+At the end of Prompt 02 the linear head was `0004_schema_integrity`; the current
+single head is `0007_profiles_verification` (see the Prompt 05 section below). Historical
 revisions contain literal DDL and do not import mutable application models or
 enums. Downgrading Prompt 02 drops only Prompt 02 tables and database-scoped
 objects; `0001` remains independently reversible. The extension downgrade is a
@@ -157,3 +158,29 @@ Two `PaymentMode` enums exist: `app/core/config.py` (`ESCROW`, `RECORD_ONLY`,
 - Migration chain remains linear: `0006_auth_sessions` follows
   `0005_reference_data_contract`. Runtime role uses existing table grants; the
   migration owner remains responsible for schema changes.
+
+## Prompt 05 — profiles and verification (migration `0007_profiles_verification`)
+
+`0007_profiles_verification` is the single Alembic head after `0006_auth_sessions`.
+There are **66 ORM-registered tables** (one new narrow `recovery_evidence`
+association; 65 baseline tables preserved). Users gain `adult_eligibility_status`
+and update timestamp to distinguish unknown, self-declared and independently
+verified (existing non-null `adult_verified_at` rows migrate to independently
+verified). Consent gains `content_sha256` for immutable notice provenance.
+Files gain `recovery_request_id` bound to the owning phone-change request,
+random staging/sanitized key fields, upload expiry, scan completion/engine/digest,
+and `storage_version_id` for version-bound S3 access. File purpose adds
+`recovery_evidence`; scan state adds honest dev/test `skipped` (not `clean`).
+`verification_documents` also gains a composite file/owner FK, enforcing the
+same ownership invariant even for privileged SQL writes.
+`phone_change_requests` gains a composite unique `(id,user_id)` target for
+owner-enforced FKs. The new `recovery_evidence` table has composite FKs to the
+same owner's request and file, plus uniqueness per request/file. Downgrade
+refuses to discard any new evidence or incompatible status, instead of silently
+losing it; empty-schema round trips remain supported. `mokama_app` receives
+DML only on the new association table; no reference/settings, financial or
+audit privilege broadening, and migration credentials remain separate.
+
+The historical Prompt 02/03/04 counts/head statements in their sections above
+refer to their own revision, not current head. See `docs/PROFILE_FILE_VERIFICATION.md`
+for runtime boundaries and production integration dependencies.

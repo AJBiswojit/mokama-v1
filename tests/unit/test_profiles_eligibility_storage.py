@@ -108,11 +108,14 @@ async def test_s3_adapter_requires_object_version_and_binds_download() -> None:
     fake = S3Fake()
     adapter.client = fake
     adapter.bucket = "synthetic-test-bucket"
-    assert await adapter.upload_url(uuid.uuid4(), "staging/" + "a" * 64, 300, 7, "application/pdf") == "https://synthetic.invalid/versioned"
+    upload_url = await adapter.upload_url(
+        uuid.uuid4(), "staging/" + "a" * 64, 300, 7, "application/pdf"
+    )
+    assert upload_url == "https://synthetic.invalid/versioned"
     assert fake.calls[-1][1]["Params"]["ContentLength"] == 7  # type: ignore[index]
     assert fake.calls[-1][1]["Params"]["ContentType"] == "application/pdf"  # type: ignore[index]
     assert await adapter.put_final("final/" + "a" * 64, b"checked") == "v1"
-    assert fake.calls[0][1]["IfNoneMatch"] == "*"
+    assert fake.calls[-1][1]["IfNoneMatch"] == "*"
     assert (
         await adapter.download_url(uuid.uuid4(), "final/" + "a" * 64, 0, "v1")
         == "https://synthetic.invalid/versioned"

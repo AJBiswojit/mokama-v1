@@ -800,3 +800,28 @@ refactor either one. A test pins both member sets so any change is deliberate.
 - Six numeric PIN digits is a conservative implementation choice because the
   prompt leaves PIN shape unspecified. Settings are registry-owned; current
   registry contains 63 definitions, 62 seeded, 12 public.
+
+## D-05-01 — eligibility, notices, and production gate (2026-12-09)
+
+Binding Part M and owner-approved Prompt 05 decisions apply. `self_declared`
+adult eligibility processes DOB using the Asia/Kolkata local date without
+retaining DOB or claiming independent verification. Pre-existing verified
+adult markers preserve their provenance. Separate, role-scoped terms/privacy
+notices are server-versioned; only synthetic test notices are present and they
+are refused in production. Legal signoff, approved immutable notice content
+and localized en/hi/or presentation are launch blockers, not assumptions.
+
+## D-05-02 — file identity, recovery and future owners
+
+Uploads use existing File ownership and a private local dev/test or S3-compatible
+production adapter. A mutable staging object never inherits clean state:
+validation and scanning refer to newly finalized content; S3 GET is version
+bound and missing bucket versioning fails closed. No scanner is configured in
+production. Dev/test `skipped` is never `clean`. Recovery capability proves only
+new-phone possession and is scoped to a pending request; a reviewer later
+must decide ownership, deliver the old-number notice and audit any mutation.
+Prompt 06 owns review, Prompt 07 notifications, Prompt 23 production SMS.
+Additional evidence policies, cryptographic at-rest protection for confidential
+free-text explanations, production scanner/image parser, retention/reconciliation
+and verified geography remain explicit dependencies. See
+`docs/PROFILE_FILE_VERIFICATION.md` for detailed limitations and safety behavior.

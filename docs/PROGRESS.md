@@ -1,13 +1,24 @@
 # Implementation progress
 
-## Prompt 04 — corrective authentication work (2026-12-08, in progress; merge blocked)
+## Prompt 05 — profiles and verification (2026-12-09; implementation on assigned branch)
 
-Current branch `arena/5bab5d10-mokama-v1`, based on `23740c5cc3af8e28fd906ca7a71b8382368ab50d`. PR #6 remains OPEN. Previously reviewed head `53cfca02ce8e7e9c124d7fd4a7cd5454c8d67beb` passed its push and PR CI runs. A focused final-gate correction now prevalidates phone-change request ownership before consuming the new-number OTP; its regression tests and final exact-head CI are pending. Do not merge or begin Prompt 05.
-
-- Latest full local suite after the focused changes: 247 integration + 384 unit = 631 passed, zero skipped; total coverage 88.49% (minimum 85%). PostgreSQL 16.16 and Redis 6.2.14.
-- Ruff, formatting, strict mypy (127 files), docs, Docker config, lockfile check, and pip-audit passed; Alembic check had no drift before this test-only/model-logic correction. Docker build/compose cannot run in Arena.
-- Focused verification covers provider timeout invalidation, OTP consumed before DB failure, replacement limits, independent Redis client single-use, stale provider fencing, concurrent PIN lockout/PIN-change race, proof binding/ownership, concurrent phone uniqueness, credential redaction, no-store success responses and absence of auth idempotency rows. Production SMS/CAPTCHA, handset delivery, notice/review operations remain deferred as assigned in D-04-03.
-
+Prompt 04 PR #6 is **MERGED** into `main` at the approved baseline
+`c725d2e0f80886b5bfc9415d40e45f060661020a`. The assigned branch is
+`arena/151c9652-mokama-v1`. Baseline `make ci-tests`: 631 passed (247 integration,
+384 unit), zero skips, 88.49% overall. Prompt 05 implementation and new 0007 migration reuse existing records; see
+`docs/PROFILE_FILE_VERIFICATION.md` for policy, security boundaries and
+production blockers. On the working tree after the three code/test commits,
+**the actual chained `make ci-tests` passed**: 255 integration, 400 unit,
+655 full-suite passed, **zero skips**, 86.07% overall coverage (6,048
+statements, 1,218 branches). Module coverage: profiles service 78%, router 75%,
+repository 87%, files service 66%, file router 59%, storage 77%, recovery router
+69%, existing auth recovery 56%. Ruff, strict mypy (137 source files), docs,
+Docker syntax, lock check and Alembic head/drift pass. Workflow-equivalent
+`pip_audit -r requirements.lock --strict` found no known vulnerabilities;
+the sandbox's system pip/setuptools have unrelated findings when auditing the
+installed Python environment. No real S3/MinIO, malware scanner, production
+notices, SMS or Docker build was exercised here. Python 3.12/Redis 7 exact-head
+CI remains to be checked after push. No production integration is claimed.
 
 ## Prompt 03 — reference data (2026-12-08, MERGED; historical record)
 
@@ -212,9 +223,9 @@ Status options: PLANNED / IN_PROGRESS / IMPLEMENTED / SANDBOX_VERIFIED / CI_VERI
 | 00 | Project bootstrap | CI_VERIFIED | PR #2 (open, awaiting owner review); branch `arena/73cd857f-mokama-v1`; base `fe05e299`. CI run 48018653166 (**pull_request**): all 4 jobs success — py3.11, py3.12, dependency audit, workflow syntax. Local: 116 pytest passed, ruff/ruff-format/mypy clean, `/healthz` 200 / `/readyz` 200 (live) / 503 (dependency down), PostgreSQL 16.16, Redis 6.2.14, 4/4 extensions, pip-audit clean. Docker build NOT RUN. No migration. |
 | 01 | Core platform | CI_VERIFIED | PR #3 left open and unmerged by the agent; see Prompt 01 evidence below. |
 | 02 | Database schema and migrations | MERGED | PR #4 **MERGED** into `main` at merge commit `5cbc8ce`; P02 head `8ee30f4a69a17a3db5d885b3f71147dd15118f5e` per PR metadata. Verified in its own run: PR run 48082136103 passed all 4 required jobs; local `make ci-tests` 447 passed, 0 skipped, 94.16%. The local clone is shallow, so ancestry was not re-checked locally. Reconciling the list and view timestamps is not required for this status. |
-| 03 | Reference data | CI_VERIFIED | Branch `arena/8d593eb4-mokama-v1`, base `5cbc8ce`. Migration `0005_reference_data_contract` (head). Settings registry, cache and invalidation, seed, LGD importer (synthetic-validated only), six `/api/v1/ref` endpoints. Production geography **incomplete**: no verified LGD data is in the repository. See the Prompt 03 section and `docs/DECISIONS.md` D-03-01 to D-03-15. |
-| 04 | Authentication (workers and employers) | PLANNED | — |
-| 05 | Profiles, files, consents, review submission | PLANNED | — |
+| 03 | Reference data | MERGED | Branch `arena/8d593eb4-mokama-v1`, base `5cbc8ce`. Migration `0005_reference_data_contract` (head). Settings registry, cache and invalidation, seed, LGD importer (synthetic-validated only), six `/api/v1/ref` endpoints. Production geography **incomplete**: no verified LGD data is in the repository. See the Prompt 03 section and `docs/DECISIONS.md` D-03-01 to D-03-15. |
+| 04 | Authentication (workers and employers) | MERGED | PR #6, baseline `c725d2e0` (631 tests, zero skips). |
+| 05 | Profiles, files, consents, review submission | SANDBOX_VERIFIED | Branch `arena/151c9652-mokama-v1`, revision `0007_profiles_verification`, 655 local full tests, zero skips, 86.07% coverage; see Prompt 05 section above. |
 | 06 | Admin authentication, roles, approvals, audit log, settings | PLANNED | — |
 | 07 | Notifications | PLANNED | — |
 | 08 | Honour engine | PLANNED | — |
