@@ -9,16 +9,11 @@ import sys
 import uuid
 import warnings
 
-from app.core.clock import SystemClock
-from app.core.config import Settings, get_settings
-from app.core.errors import AppError, Conflict, NotFound
+from app.core.config import get_settings
+from app.core.errors import AppError
 from app.core.security import hash_password
-from app.core.uow import UnitOfWork
-from app.db.models.identity import AdminUser
-from app.modules.admin_auth import repository as repo
-from app.modules.admin_auth.audit import audit
+from app.modules.admin_auth.bootstrap import apply_operator_change
 from app.modules.admin_auth.credentials import validate_password
-from app.modules.reference.operator import create_operator_engine, operator_sessionmaker
 
 
 def run(attest: bool) -> None:
@@ -49,45 +44,8 @@ def run(attest: bool) -> None:
                 raise ValueError("Passwords differ")
         validate_password(password)
         digest = hash_password(password)
-    asyncio.run(commit(settings, attest, email, name, digest, linked))
-
-
-async def commit(
-    settings: Settings, attest: bool, email: str, name: str, digest: str, linked: uuid.UUID | None
-) -> None:
-    engine = create_operator_engine(settings)
-    try:
-        async with UnitOfWork(operator_sessionmaker(engine)) as uow:
-            await repo.lock_admin_changes(uow.session)
-            now = SystemClock().now()
-            if attest:
-                prior = await repo.by_email(uow.session, email)
-                if prior is None or (row := await repo.account(uow.session, prior.id)) is None:
-                    raise NotFound()
-                row.linked_user_id = linked
-                row.review_identity_attested = True
-                action = "admin.reviewer_identity_attested"
-            else:
-                existing = await repo.admins(uow.session)
-                if len(existing) >= 2 or any(row.role != "super_admin" for row in existing):
-                    raise Conflict()
-                if await repo.by_email(uow.session, email):
-                    raise Conflict()
-                row = AdminUser(
-                    id=uuid.uuid4(),
-                    email=email,
-                    full_name=name,
-                    password_hash=digest,
-                    role="super_admin",
-                )
-                uow.session.raw.add(row)
-                action = "admin.operator_bootstrap"
-            audit(
-                uow.session, actor=None, action=action, entity="admin_user", target=row.id, now=now
-            )
-        print("Administrator operation committed.")
-    finally:
-        await engine.dispose()
+    asyncio.run(apply_operator_change(settings, attest, email, name, digest, linked))
+    print("Administrator operation committed.")
 
 
 def main() -> None:

@@ -11,7 +11,7 @@ from app.core.errors import Conflict, Forbidden, NotFound
 from app.core.idempotency import canonical_body
 from app.core.security import sha256_hex
 from app.core.uow import TransactionSession
-from app.db.models.identity import AdminActionApproval
+from app.db.models.identity import AdminActionApproval, AdminUser
 from app.modules.admin_auth import repository as accounts
 from app.modules.admin_auth.permissions import require
 
@@ -81,13 +81,16 @@ async def bound_approval(
 
 async def current_approver(
     session: TransactionSession, actor: uuid.UUID | None, permission: str
-) -> None:
+) -> AdminUser:
     if actor is None:
         raise Forbidden()
-    admin = await accounts.account(session, actor)
+    # Owning services hold the shared administrator-change advisory lock.
+    # Do not take another account row lock after a recovery subject row lock.
+    admin = await accounts.account(session, actor, lock=False)
     if admin is None or admin.status != "active" or not admin.totp_enabled:
         raise Forbidden()
     require(admin.role, permission)
+    return admin
 
 
 async def check(

@@ -72,6 +72,7 @@ class Recovery:
             or row.old_identity_hash != recovery_old_identity(secret, user)
         ):
             raise Conflict(details={"reason": "recovery_prerequisite_missing"})
+        independent(await approvals.current_approver(session, row.reviewed_by, RECOVERY), user.id)
         return (
             actor,
             user,
@@ -95,7 +96,7 @@ class Recovery:
         accept: bool = True,
     ) -> uuid.UUID:
         async with UnitOfWork(self.auth.sessions) as uow:
-            actor, _, _, payload = await self._scope(uow.session, principal, target)
+            actor, user, _, payload = await self._scope(uow.session, principal, target)
             now = self.auth.clock.now()
             if approval_id is None:
                 record = approvals.propose(
@@ -117,6 +118,10 @@ class Recovery:
                     payload=payload,
                     state="pending",
                     now=now,
+                )
+                independent(
+                    await approvals.current_approver(uow.session, record.maker_admin_id, RECOVERY),
+                    user.id,
                 )
                 await approvals.check(uow.session, record, actor.id, RECOVERY, accept=accept)
             audit(
@@ -185,6 +190,10 @@ class Recovery:
                     uow.session, phone, user.id
                 ):
                     raise Conflict(details={"reason": "phone_unavailable"})
+                for member in (approval.maker_admin_id, approval.checker_admin_id):
+                    independent(
+                        await approvals.current_approver(uow.session, member, RECOVERY), user.id
+                    )
                 await approvals.consume(uow.session, approval, actor.id, RECOVERY, now)
                 user.phone_e164, user.phone_verified_at = phone, now
                 user.pin_hash, user.pin_locked_until, user.pin_failed_count = None, None, 0

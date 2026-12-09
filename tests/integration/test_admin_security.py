@@ -694,7 +694,7 @@ async def test_document_and_profile_change_decisions(admin_env: Environment) -> 
 
 async def test_recovery_requires_confirmed_notice_and_cooldown_then_revokes_sessions(
     admin_env: Environment,
-    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     from app.core.errors import Conflict, ServiceUnavailable
     from app.core.security import hmac_sha256
@@ -703,6 +703,7 @@ async def test_recovery_requires_confirmed_notice_and_cooldown_then_revokes_sess
     from app.modules.admin_console.recovery import DeliveryEvidence, Recovery
     from app.modules.auth.recovery import recovery_old_identity
 
+    caplog.set_level("INFO", logger="httpx")
     env = admin_env
     maker, _, _ = await env.admin(enrolled=True)
     checker, _, _ = await env.admin(enrolled=True)
@@ -852,7 +853,7 @@ async def test_recovery_requires_confirmed_notice_and_cooldown_then_revokes_sess
         assert len(replays) == 1
         assert replays[0].response_body == {"id": str(target), "state": "approved"}
         assert "Synthetic comparison" not in row.encrypted_decision_reason
-    logs = capsys.readouterr().out
+    logs = caplog.text
     assert "HTTP Request" in logs and "/phone-recoveries/" in logs
     for secret in (phone, "Synthetic comparison", maker_auth["Authorization"].split()[1], PASSWORD):
         assert secret not in logs
@@ -997,3 +998,39 @@ async def test_bootstrap_and_enrollment_challenge_expire_at_cutoff(admin_env: En
     assert (
         await first.post(f"{PREFIX}/2fa/setup", json={"challenge_id": challenge})
     ).status_code == 401
+
+
+async def test_operator_bootstrap_is_serialized_and_permanently_retires(
+    admin_env: Environment,
+) -> None:
+    from app.core.errors import Conflict
+    from app.modules.admin_auth.bootstrap import apply_operator_change
+
+    env = admin_env
+    settings = env.settings.model_copy(update={"migration_database_url": env.settings.database_url})
+    digest = hash_password(PASSWORD)
+    await apply_operator_change(settings, False, "first@example.test", "First Admin", digest, None)
+    await env.admin("support")
+    results = await asyncio.gather(
+        apply_operator_change(settings, False, "second@example.test", "Second Admin", digest, None),
+        apply_operator_change(settings, False, "other@example.test", "Other Admin", digest, None),
+        return_exceptions=True,
+    )
+    assert results.count(None) == 1 and any(isinstance(result, Conflict) for result in results)
+    async with UnitOfWork(env.sessions) as uow:
+        admins = (
+            await uow.session.raw.scalars(select(AdminUser).where(AdminUser.role == "super_admin"))
+        ).all()
+        assert len(admins) == 2 and all(not admin.totp_enabled for admin in admins)
+        admins[
+            1
+        ].role = "support"  # Even an operator demotion cannot reopen installation bootstrap.
+    with pytest.raises(Conflict):
+        await apply_operator_change(
+            settings, False, "replacement@example.test", "Replacement", digest, None
+        )
+    async with env.sessions() as db:
+        events = (
+            await db.scalars(select(AuditLog).where(AuditLog.action == "admin.operator_bootstrap"))
+        ).all()
+        assert len(events) == 2 and len({event.entity_id for event in events}) == 2

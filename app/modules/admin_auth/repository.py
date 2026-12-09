@@ -9,14 +9,16 @@ from sqlalchemy import select, text, update
 
 from app.core.uow import TransactionSession
 from app.db.models.identity import AdminSession, AdminUser
+from app.db.models.trust_ops import AuditLog
 
 
-async def account(session: TransactionSession, admin_id: uuid.UUID) -> AdminUser | None:
-    return (
-        await session.raw.execute(
-            select(AdminUser).where(AdminUser.id == admin_id).with_for_update()
-        )
-    ).scalar_one_or_none()
+async def account(
+    session: TransactionSession, admin_id: uuid.UUID, *, lock: bool = True
+) -> AdminUser | None:
+    statement = select(AdminUser).where(AdminUser.id == admin_id)
+    if lock:
+        statement = statement.with_for_update()
+    return (await session.raw.execute(statement)).scalar_one_or_none()
 
 
 async def by_email(session: TransactionSession, email: str) -> AdminUser | None:
@@ -127,3 +129,13 @@ async def expire_approvals(session: TransactionSession, actor: uuid.UUID) -> Non
         )
         .values(state="expired")
     )
+
+
+async def operator_bootstrap_targets(session: TransactionSession) -> set[uuid.UUID]:
+    rows = await session.raw.scalars(
+        select(AuditLog.entity_id).where(
+            AuditLog.action == "admin.operator_bootstrap",
+            AuditLog.entity_type == "admin_user",
+        )
+    )
+    return set(rows)
