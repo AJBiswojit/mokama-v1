@@ -3,11 +3,13 @@ from __future__ import annotations
 import datetime as dt
 import json
 import uuid
+from base64 import urlsafe_b64encode
 
 import httpx
 import pytest
 from app.core.config import AppEnv, Settings
 from app.core.db import create_sessionmaker
+from app.core.identity_crypto import IdentityCipher
 from app.core.ratelimit import RateLimiter
 from app.core.redis import SlidingWindowLimiter, create_redis
 from app.core.security import hash_password, verify_password
@@ -25,6 +27,7 @@ from app.db.models.identity import (
 )
 from app.main import create_app
 from app.modules.auth.otp import DeliveryReceipt, OtpService
+from app.modules.auth.recovery import recovery_old_identity
 from pydantic import SecretStr
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -92,6 +95,7 @@ async def test_otp_registration_creates_one_incomplete_role_and_session(
         database_url=test_database_url,
         redis_url=test_redis_url,
         jwt_secrets=["j" * 40],
+        identity_encryption_keys=[urlsafe_b64encode(bytes(range(32))).decode()],
         captcha_provider="turnstile",
         captcha_secret=SecretStr("c" * 40),
     )
@@ -607,6 +611,29 @@ async def test_otp_registration_creates_one_incomplete_role_and_session(
             assert recovery_request.not_before is not None
             assert recovery_request.notice_sent_at is None
             assert recovery_request.completed_at is None
+            assert recovery_request.recovery_path == "lost_phone"
+            assert recovery_request.old_identity_hash == recovery_old_identity(
+                settings.otp_hmac_secret.get_secret_value(), user
+            )
+            cipher = IdentityCipher(settings.identity_encryption_keys)
+            assert (
+                recovery_request.encrypted_target
+                and recovery_phone not in recovery_request.encrypted_target
+            )
+            assert (
+                cipher.decrypt(
+                    recovery_request.encrypted_target, f"recovery-target:{recovery_request.id}"
+                )
+                == recovery_phone
+            )
+            assert recovery_request.encrypted_explanation
+            assert (
+                cipher.decrypt(
+                    recovery_request.encrypted_explanation,
+                    f"recovery-explanation:{recovery_request.id}",
+                )
+                == "synthetic support evidence reference"
+            )
             assert user.phone_e164 == new_phone
             assert user.pin_hash is not None and verify_password("111222", user.pin_hash)
             assert user.pin_recovery_required is False and user.pin_locked_until is None

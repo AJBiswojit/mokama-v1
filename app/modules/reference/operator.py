@@ -112,5 +112,6 @@ def create_operator_engine(settings: Settings) -> AsyncEngine:
         pool_size=1,
         max_overflow=0,
         pool_pre_ping=True,
+        hide_parameters=True,
         connect_args={"timeout": settings.db_connect_timeout_seconds},
     )

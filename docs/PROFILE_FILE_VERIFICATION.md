@@ -30,3 +30,12 @@ This document distinguishes exercised local behavior from production integration
 ## Local test evidence and limits
 
 PostgreSQL 16.16 and Redis 6.2.14 are used for integration/concurrency tests; unit tests use synthetic documents, temporary private local storage and deterministic scanner doubles. There is no Docker/MinIO or real S3/scanner/SMS operation in Arena. Python 3.12 and Redis 7 are CI targets, not local observations. See `docs/PROGRESS.md` for actual final gate counts and exact-head CI status. A green local gate does not remove the production launch blockers above.
+
+
+## Prompt 06 follow-on
+
+See `docs/ADMIN_SECURITY.md` for reviewer authorization and scoped evidence
+links. Lost-phone requests now bind their original account/identity and encrypt
+the verified target if identity encryption is configured. Public endpoints
+still cannot approve or complete a recovery. Document acceptance and recovery
+completion are synthetic-tested, not approved production integrations.

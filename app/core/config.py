@@ -17,6 +17,8 @@ degrading. Error messages never echo the offending secret value.
 from __future__ import annotations
 
 import enum
+from base64 import urlsafe_b64decode, urlsafe_b64encode
+from binascii import Error
 from functools import lru_cache
 from typing import Annotated, Any
 
@@ -170,6 +172,10 @@ class Settings(BaseSettings):
 
     # --- Auth (subset needed by the safeguards) ----------------------------
     jwt_secrets: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    admin_jwt_secrets: Annotated[list[str], NoDecode] = Field(default_factory=list, repr=False)
+    identity_encryption_keys: Annotated[list[str], NoDecode] = Field(
+        default_factory=list, repr=False
+    )
     otp_hmac_secret: SecretStr = SecretStr(DEV_DEFAULT_OTP_HMAC_SECRET)
     access_ttl_seconds: int = Field(default=900, gt=0)
     refresh_ttl_days: int = Field(default=30, gt=0)
@@ -261,7 +267,14 @@ class Settings(BaseSettings):
     pagination_max_limit: int = Field(default=100, ge=1, le=500)
 
     # --- Derived helpers ---------------------------------------------------
-    @field_validator("allowed_origins", "jwt_secrets", "test_phone_numbers", mode="before")
+    @field_validator(
+        "allowed_origins",
+        "jwt_secrets",
+        "admin_jwt_secrets",
+        "identity_encryption_keys",
+        "test_phone_numbers",
+        mode="before",
+    )
     @classmethod
     def _split_csv(cls, value: Any) -> Any:
         """Accept ``a,b,c`` from the environment as a list.
@@ -294,6 +307,33 @@ class Settings(BaseSettings):
                 f"every JWT_SECRETS entry must be at least {MIN_SECRET_LENGTH} characters"
             )
         return value
+
+    @model_validator(mode="after")
+    def _admin_secret_domains(self) -> Settings:
+        other = {
+            *self.jwt_secrets,
+            self.app_secret.get_secret_value(),
+            self.otp_hmac_secret.get_secret_value(),
+        }
+        if len(set(self.admin_jwt_secrets)) != len(self.admin_jwt_secrets) or any(
+            self._secret_is_default(key) or key in other for key in self.admin_jwt_secrets
+        ):
+            raise ConfigurationError("Invalid or shared administrator signing keys")
+        try:
+            keys = [urlsafe_b64decode(key) for key in self.identity_encryption_keys]
+            if len(keys) != len(set(keys)) or any(
+                len(raw) != 32
+                or urlsafe_b64encode(raw).decode() != value
+                or value in other
+                or value in self.admin_jwt_secrets
+                for raw, value in zip(keys, self.identity_encryption_keys, strict=True)
+            ):
+                raise ValueError
+        except (ValueError, Error) as exc:
+            raise ConfigurationError("Invalid identity encryption keyring") from exc
+        if self.admin_jwt_secrets and not keys:
+            raise ConfigurationError("Admin signing keys require identity encryption keys")
+        return self
 
     @field_validator("test_phone_numbers")
     @classmethod

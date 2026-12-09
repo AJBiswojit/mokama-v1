@@ -16,7 +16,7 @@ approved overrides and exact policy wording are in `docs/DECISIONS.md`.
 | `0004_schema_integrity` | `0003_runtime_permissions` | Immutable accepted-assignment and escrow-tranche terms; use persisted employment timezone rather than constraining every job to one timezone. |
 
 At the end of Prompt 02 the linear head was `0004_schema_integrity`; the current
-single head is `0007_profiles_verification` (see the Prompt 05 section below). Historical
+single head is `0008_admin_security` (see the Prompt 06 section below). Historical
 revisions contain literal DDL and do not import mutable application models or
 enums. Downgrading Prompt 02 drops only Prompt 02 tables and database-scoped
 objects; `0001` remains independently reversible. The extension downgrade is a
@@ -161,7 +161,7 @@ Two `PaymentMode` enums exist: `app/core/config.py` (`ESCROW`, `RECORD_ONLY`,
 
 ## Prompt 05 — profiles and verification (migration `0007_profiles_verification`)
 
-`0007_profiles_verification` is the single Alembic head after `0006_auth_sessions`.
+`0007_profiles_verification` follows `0006_auth_sessions`.
 There are **66 ORM-registered tables** (one new narrow `recovery_evidence`
 association; 65 baseline tables preserved). Users gain `adult_eligibility_status`
 and update timestamp to distinguish unknown, self-declared and independently
@@ -184,3 +184,19 @@ audit privilege broadening, and migration credentials remain separate.
 The historical Prompt 02/03/04 counts/head statements in their sections above
 refer to their own revision, not current head. See `docs/PROFILE_FILE_VERIFICATION.md`
 for runtime boundaries and production integration dependencies.
+
+
+## Prompt 06 — administrator security (`0008_admin_security`)
+
+The sole head extends `0007_profiles_verification`; no new tables (66 ORM
+metadata tables, plus Alembic metadata when deployed). Admin accounts gain
+bootstrap/challenge state, a credential generation and persistent TOTP replay
+marker plus optional, uniquely associated marketplace identity. Existing admin
+sessions gain nullable recent proof; approvals gain execution actor/time and an
+immutability/forward-transition trigger. Phone recovery gains explicitly bound
+old identity/path, encrypted explanations and assessed evidence; profile change
+gains a persisted proposal-baseline digest. Legacy authority/evidence/proofs are
+not inferred or backfilled. Downgrade refuses to discard populated protected
+security state. Audit and outbox reuse existing tables. `mokama_settings_writer`
+is non-login and owns only the narrow writer; `mokama_app` keeps no direct
+settings DML and cannot attest a reviewer link or rewrite audit rows.

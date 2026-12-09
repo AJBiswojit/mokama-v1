@@ -37,6 +37,7 @@ dependencies = [
   "argon2-cffi>=23.1,<26.0",
   "pyjwt>=2.8,<3.0",
   "pyotp>=2.9,<3.0",
+  "cryptography>=51.0.1,<52.0",
   "boto3>=1.34,<2.0",
   "python-multipart>=0.0.9,<0.1",
   "orjson>=3.10,<4.0",
@@ -87,6 +88,9 @@ filterwarnings = ["error::DeprecationWarning:app.*", "error::DeprecationWarning:
 [tool.coverage.run]
 source = ["app"]
 branch = true
+# SQLAlchemy's async driver switches greenlets inside a request. Track their
+# stacks as well as worker threads so coroutine lines after DB awaits are traced.
+concurrency = ["thread", "greenlet"]
 # Alembic's env.py is executed by the Alembic CLI in a subprocess, never imported
 # by the app or the test suite, so it cannot be covered by pytest. The migrations
 # themselves ARE exercised: tests/conftest.py runs `alembic upgrade head` against
@@ -167,3 +171,6 @@ disable_error_code = ["import-untyped"]
 init_forbid_extra = true
 init_typed = true
 warn_required_dynamic_aliases = true
+
+[tool.setuptools.package-data]
+"app.modules.admin_auth" = ["common_passwords.sha256"]

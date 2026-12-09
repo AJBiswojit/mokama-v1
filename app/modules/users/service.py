@@ -54,6 +54,13 @@ def notice_catalogue(environment: str) -> list[dict[str, str]]:
     ]
 
 
+def profile_change_baseline(profile: object, fields: dict[str, object]) -> str:
+    from app.core.idempotency import canonical_body
+    from app.core.security import sha256_hex
+
+    return sha256_hex(canonical_body({key: getattr(profile, key) for key in fields}))
+
+
 def adult_eligible(dob: dt.date, today: dt.date, minimum: int = 18) -> bool:
     """Calendar birthday, not days/365; a Feb 29 birthday matures on March 1."""
     if dob > today or dob.year < 1900:
@@ -743,10 +750,12 @@ class ProfileService:
             ).scalar_one_or_none()
             if existing:
                 raise Conflict(details={"reason": "profile_change_pending"})
+            current = await repo.profile(uow.session, user_id, kind, lock=True)
             row = ProfileChangeRequest(
                 user_id=user_id,
                 role=kind,
                 proposed_fields=proposed,
+                baseline_hash=profile_change_baseline(current, proposed),
                 state="submitted",
                 submitted_at=self.clock.now(),
                 due_at=self.clock.now() + dt.timedelta(hours=24),

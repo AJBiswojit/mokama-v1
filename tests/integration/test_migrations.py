@@ -36,7 +36,7 @@ logger = get_logger(__name__)
 
 #: Prompt 01 remains the ancestor; Prompt 02 owns the current linear head.
 PROMPT_01_REVISION = "0001_idempotency_keys"
-HEAD_REVISION = "0007_profiles_verification"
+HEAD_REVISION = "0008_admin_security"
 #: Prompt 01 alone owns this infrastructure table. Prompt 02 extends, never recreates it.
 PROMPT_01_TABLES = {"idempotency_keys", "alembic_version"}
 
@@ -422,7 +422,7 @@ def test_scratch_table_detection_separates_leaks_from_schema() -> None:
 def test_prompt_02_extends_prompt_01_without_recreating_its_table(alembic_target: str) -> None:
     """Prompt 01's revision/table ownership stays stable as Prompt 02 advances."""
     assert PROMPT_01_REVISION == "0001_idempotency_keys"
-    assert HEAD_REVISION == "0007_profiles_verification"
+    assert HEAD_REVISION == "0008_admin_security"
     assert "0006_auth_sessions" in _output(_alembic("history", database_url=alembic_target))
     assert {"idempotency_keys", "alembic_version"} == PROMPT_01_TABLES
 
@@ -1785,6 +1785,8 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
         for table in _RUNTIME_READ_ONLY
         for privilege in ("INSERT", "UPDATE", "DELETE")
     }
+    expected_removed |= {("admin_users", p) for p in ("INSERT", "UPDATE", "DELETE")}
+    expected_removed.add(("admin_action_approvals", "DELETE"))
     assert removed == expected_removed, sorted(removed ^ expected_removed)
     assert added == {("recovery_evidence", p) for p in ("SELECT", "INSERT", "UPDATE", "DELETE")}, (
         "only the narrow Prompt 05 recovery-evidence table gets new runtime privileges"
@@ -2037,3 +2039,330 @@ async def test_prompt05_profile_write_executes_as_restricted_runtime_role(
         async with owner.begin() as connection:
             await connection.execute(text("ALTER ROLE mokama_app PASSWORD NULL"))
         await owner.dispose()
+
+
+async def test_prompt06_settings_and_admin_auth_as_restricted_runtime(
+    fresh_alembic_target: str,
+    test_settings: Any,
+) -> None:
+    from base64 import urlsafe_b64encode
+
+    import httpx
+    import pyotp
+    from app.core.clock import FrozenClock, SystemClock
+    from app.core.security import generate_token, hash_password
+    from app.main import create_app
+    from app.modules.admin_auth.service import AdminAuth, Principal
+    from sqlalchemy.exc import DBAPIError
+
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    owner = _engine(fresh_alembic_target)
+    db_password = secrets.token_urlsafe(24)
+    create_secret = pyotp.random_base32()
+    actor = uuid.uuid4()
+    email = f"{actor}@example.test"
+    credential = "fresh independent admin password"
+    runtime_url = make_url(fresh_alembic_target).set(username="mokama_app", password=db_password)
+    settings = test_settings.model_copy(
+        update={
+            "database_url": runtime_url.render_as_string(hide_password=False),
+            "admin_jwt_secrets": [generate_token()],
+            "identity_encryption_keys": [urlsafe_b64encode(secrets.token_bytes(32)).decode()],
+        }
+    )
+    from app.core.identity_crypto import IdentityCipher
+
+    clock = FrozenClock(SystemClock().now())
+    try:
+        async with owner.begin() as connection:
+            command = await connection.scalar(
+                text("SELECT format('ALTER ROLE mokama_app PASSWORD %L', CAST(:password AS text))"),
+                {"password": db_password},
+            )
+            await connection.execute(text(command))
+            await connection.execute(
+                text("INSERT INTO settings(key,value) VALUES ('REQUEST_TTL_SECONDS','600')")
+            )
+            await connection.execute(
+                text(
+                    "INSERT INTO admin_users(id,email,full_name,role,password_hash, "
+                    "totp_enabled,totp_secret_encrypted) "
+                    "VALUES(:actor,:email,'Ops','super_admin',:digest,true,:secret)"
+                ),
+                {
+                    "actor": actor,
+                    "email": email,
+                    "digest": hash_password(credential),
+                    "secret": IdentityCipher(settings.identity_encryption_keys).encrypt(
+                        create_secret, f"admin-totp:{actor}"
+                    ),
+                },
+            )
+        app = create_app(settings, clock=clock)
+        ip = f"198.18.{uuid.uuid4().int % 255}.{uuid.uuid4().int % 255}"
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(
+                    app=app, client=(ip, 101), raise_app_exceptions=False
+                ),
+                base_url="http://test",
+            ) as client,
+        ):
+            root = "/api/v1/admin"
+            async with app.state.engine.begin() as connection:
+                assert await connection.scalar(text("SELECT current_user")) == "mokama_app"
+                assert not await connection.scalar(
+                    text(
+                        "SELECT has_table_privilege(current_user,'settings',"
+                        "'INSERT,UPDATE,DELETE,TRUNCATE')"
+                    )
+                )
+                assert not await connection.scalar(
+                    text(
+                        "SELECT has_table_privilege(current_user,'audit_log',"
+                        "'UPDATE,DELETE,TRUNCATE')"
+                    )
+                )
+                assert not await connection.scalar(
+                    text(
+                        "SELECT has_column_privilege(current_user,'admin_users',"
+                        "'linked_user_id','UPDATE')"
+                    )
+                )
+                assert await connection.scalar(
+                    text(
+                        "SELECT has_function_privilege(current_user,"
+                        "'public.admin_write_setting(uuid,text,jsonb,text,text)','EXECUTE')"
+                    )
+                )
+            response = await client.post(
+                f"{root}/auth/login", json={"email": email, "password": credential}
+            )
+            assert response.status_code == 200, response.text
+            totp = pyotp.TOTP(create_secret)
+            code = totp.at(clock.now(), counter_offset=-1)
+            response = await client.post(
+                f"{root}/auth/2fa",
+                json={"challenge_id": response.json()["challenge_id"], "code": code},
+            )
+            assert response.status_code == 200, response.text
+            access = response.json()["access_token"]
+            hdr = {"Authorization": f"Bearer {access}"}
+            response = await client.post(
+                f"{root}/auth/reauth",
+                headers=hdr,
+                json={"password": credential, "code": totp.at(clock.now())},
+            )
+            assert response.status_code == 204, response.text
+            response = await client.post(
+                f"{root}/admin-users",
+                headers=hdr,
+                json={
+                    "email": "new@example.test",
+                    "full_name": "Pilot Operator",
+                    "reason_code": "pilot",
+                },
+            )
+            assert response.status_code == 201, response.text
+            path = f"{root}/settings/REQUEST_TTL_SECONDS"
+            body = {"value": 601, "reason_code": "pilot"}
+            response = await client.put(
+                path, headers={**hdr, "Idempotency-Key": str(uuid.uuid4())}, json=body
+            )
+            assert response.status_code == 200, response.text
+            service = AdminAuth(app.state.sessionmaker, settings, clock, app.state.admin_hash_slots)
+            session_id = service.parse(access).session
+            writer_sql = text(
+                "SELECT public.admin_write_setting(:sid,:key,CAST(:value AS jsonb),'pilot',NULL)"
+            )
+            params = {"sid": session_id, "key": "REQUEST_TTL_SECONDS", "value": "601"}
+            async with app.state.engine.begin() as connection:
+                fn = (
+                    await connection.execute(
+                        text("""
+                    SELECT r.rolname, r.rolcanlogin, p.prosecdef, p.proconfig,
+                           EXISTS (SELECT FROM aclexplode(p.proacl) acl
+                                   WHERE acl.grantee=0 AND acl.privilege_type='EXECUTE')
+                    FROM pg_proc p JOIN pg_roles r ON r.oid=p.proowner
+                    WHERE p.oid=CAST('public.admin_write_setting(uuid,text,jsonb,text,text)'
+                                    AS regprocedure)
+                """)
+                    )
+                ).one()
+                assert tuple(fn) == (
+                    "mokama_settings_writer",
+                    False,
+                    True,
+                    ["search_path=pg_catalog"],
+                    False,
+                )
+            for patch in (
+                {"key": "PAYMENT_MODE"},
+                {"value": '"601"'},
+                {"value": "0"},
+                {"value": "604801"},
+            ):
+                with pytest.raises(DBAPIError) as exc:
+                    async with app.state.engine.begin() as connection:
+                        await connection.scalar(writer_sql, {**params, **patch})
+                assert getattr(exc.value.orig, "sqlstate", None) == "22023"
+            with pytest.raises(DBAPIError) as exc:
+                async with app.state.engine.begin() as connection:
+                    await connection.scalar(writer_sql, {**params, "sid": actor})
+            assert getattr(exc.value.orig, "sqlstate", None) == "42501"
+            async with app.state.engine.begin() as connection:
+                assert await connection.scalar(writer_sql, params) is True
+                assert (
+                    await connection.scalar(
+                        text("SELECT updated_by FROM settings WHERE key='REQUEST_TTL_SECONDS'")
+                    )
+                    == actor
+                )
+            async with owner.begin() as connection:
+                await connection.execute(
+                    text(
+                        "CREATE FUNCTION public.reject_audit_fixture() RETURNS trigger "
+                        "LANGUAGE plpgsql AS $$ BEGIN "
+                        "RAISE EXCEPTION 'audit fixture failure'; END $$"
+                    )
+                )
+                await connection.execute(
+                    text(
+                        "CREATE TRIGGER reject_audit_fixture BEFORE INSERT ON public.audit_log "
+                        "FOR EACH ROW EXECUTE FUNCTION public.reject_audit_fixture()"
+                    )
+                )
+            try:
+                response = await client.put(
+                    path,
+                    headers={**hdr, "Idempotency-Key": str(uuid.uuid4())},
+                    json={**body, "value": 602},
+                )
+                assert response.status_code == 500
+                async with owner.begin() as connection:
+                    assert (
+                        await connection.scalar(
+                            text("SELECT value FROM settings WHERE key='REQUEST_TTL_SECONDS'")
+                        )
+                        == 601
+                    )
+            finally:
+                async with owner.begin() as connection:
+                    await connection.execute(
+                        text("DROP FUNCTION public.reject_audit_fixture() CASCADE")
+                    )
+            principal = Principal(actor, uuid.uuid4())
+            with pytest.raises(Exception, match="unauthorized settings write"):
+                async with app.state.engine.begin() as connection:
+                    await connection.execute(
+                        text(
+                            "SELECT public.admin_write_setting(:id,"
+                            "'REQUEST_TTL_SECONDS','603','pilot',NULL)"
+                        ),
+                        {"id": principal.session},
+                    )
+    finally:
+        async with owner.begin() as connection:
+            await connection.execute(text("ALTER ROLE mokama_app PASSWORD NULL"))
+        await owner.dispose()
+
+
+async def test_prompt06_upgrade_preserves_legacy_and_downgrade_refuses_security_state(
+    fresh_alembic_target: str,
+) -> None:
+    assert (
+        _alembic(
+            "upgrade", "0007_profiles_verification", database_url=fresh_alembic_target
+        ).returncode
+        == 0
+    )
+    engine = _engine(fresh_alembic_target)
+    actor, subject, request = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("INSERT INTO users(id, phone_e164) VALUES (:id, '+916000009903')"),
+                {"id": subject},
+            )
+            await connection.execute(
+                text(
+                    "INSERT INTO admin_users(id,email,full_name,role,password_hash) "
+                    "VALUES (:id,'legacy@example.test','Legacy','support','legacy-hash')"
+                ),
+                {"id": actor},
+            )
+            await connection.execute(
+                text(
+                    "INSERT INTO phone_change_requests(id,user_id,masked_target, "
+                    "target_phone_hmac,state,expires_at) "
+                    "VALUES(:id,:uid,'+91******1234',repeat('a',64), "
+                    "'under_review',now() + interval '3 days')"
+                ),
+                {"id": request, "uid": subject},
+            )
+        assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+        assert _alembic("check", database_url=fresh_alembic_target).returncode == 0
+        async with engine.begin() as connection:
+            row = (
+                await connection.execute(
+                    text(
+                        "SELECT password_hash,totp_enabled,review_identity_attested,"
+                        "linked_user_id FROM admin_users WHERE id=:id"
+                    ),
+                    {"id": actor},
+                )
+            ).one()
+            assert tuple(row) == ("legacy-hash", False, False, None)
+            row = (
+                await connection.execute(
+                    text(
+                        "SELECT state,old_identity_hash,recovery_path,new_phone_verified_at "
+                        "FROM phone_change_requests WHERE id=:id"
+                    ),
+                    {"id": request},
+                )
+            ).one()
+            assert tuple(row) == ("under_review", None, None, None)
+        assert (
+            _run_alembic_downgrade(fresh_alembic_target, "0007_profiles_verification").returncode
+            == 0
+        )
+        assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+        change_id = uuid.uuid4()
+        async with engine.begin() as connection:
+            await connection.execute(
+                text(
+                    "INSERT INTO profile_change_requests "
+                    "(id,user_id,role,proposed_fields,baseline_hash) "
+                    "VALUES (:id,:uid,'worker','{}'::jsonb,repeat('a',64))"
+                ),
+                {"id": change_id, "uid": subject},
+            )
+        baseline_refused = _run_alembic_downgrade(
+            fresh_alembic_target, "0007_profiles_verification"
+        )
+        assert baseline_refused.returncode != 0
+        assert "downgrade 0008 would lose security state" in _output(baseline_refused)
+        async with engine.begin() as connection:
+            assert (
+                await connection.scalar(
+                    text("SELECT baseline_hash FROM profile_change_requests WHERE id=:id"),
+                    {"id": change_id},
+                )
+                == "a" * 64
+            )
+            await connection.execute(
+                text("DELETE FROM profile_change_requests WHERE id=:id"), {"id": change_id}
+            )
+            await connection.execute(
+                text("UPDATE admin_users SET review_identity_attested=true WHERE id=:id"),
+                {"id": actor},
+            )
+        refused = _run_alembic_downgrade(fresh_alembic_target, "0007_profiles_verification")
+        assert refused.returncode != 0 and "downgrade 0008 would lose security state" in _output(
+            refused
+        )
+        assert HEAD_REVISION in _output(_alembic("current", database_url=fresh_alembic_target))
+    finally:
+        await engine.dispose()

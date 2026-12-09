@@ -1,6 +1,17 @@
 # Changelog
 
-## Prompt 05 — profiles and verification (2026-12-09)
+## Prompt 06 — admin security and review (2026-12-09)
+
+- Added separate admin credentials, mandatory TOTP enrollment, single-use
+  backup codes, rotating sessions, recent-auth guard and explicit RBAC.
+- Added audited operator bootstrap, protected support provisioning, account
+  lifecycle, typed maker/checker role grants, and scoped review/evidence APIs.
+- Added typed settings writes with a narrow PostgreSQL writer and post-commit
+  cache invalidation. Kept 66 tables at `0008_admin_security`.
+- Added a synthetic-only guarded recovery finalizer. No public identity
+  mutation or notification delivery. See `docs/ADMIN_SECURITY.md`.
+
+## Prompt 05 — profiles and verification (2026-12-09; MERGED as PR #7)
 
 - Reused Prompt 04 worker/employer placeholders, independent role assignments, consent, File and review records. Added locked profile completion, declaration-only adult status, active reference checks, trades/primary, 24-hour availability and limited public profiles.
 - Added server-controlled synthetic test notice catalogue, role-scoped consent history and withdrawal; production legal activation stays closed. Verification submissions and profile changes remain pending unless explicitly eligible.

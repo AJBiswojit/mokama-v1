@@ -366,6 +366,8 @@ def _error_headers(request: Request, extra: dict[str, str] | None = None) -> dic
     that identifies its log line.
     """
     headers = dict(extra or {})
+    if request.url.path.startswith("/api/v1/admin/"):
+        headers.setdefault("Cache-Control", "no-store")
     header_name = getattr(request.app.state, "request_id_header", None)
     headers.setdefault(
         header_name if isinstance(header_name, str) else "X-Request-ID",
@@ -428,7 +430,9 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def _unhandled_exception(request: Request, exc: Exception) -> JSONResponse:
-        logger.exception(
+        # Database exceptions may contain failing row details, even with bound parameters hidden.
+        log = logger.error if request.url.path.startswith("/api/v1/admin/") else logger.exception
+        log(
             "unhandled_exception",
             path=request.url.path,
             method=request.method,
