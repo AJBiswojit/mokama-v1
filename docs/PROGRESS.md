@@ -24,6 +24,13 @@ lock consistency, and the runtime lock audit passed. Docker execution and
 real notice providers were not available locally. Full chained and exact-head
 CI results are tracked in the PR checks.
 
+Initial full run: 687 tests passed but the 85% gate failed (82.03%). An
+isolated comparison of the same 30 admin tests showed coverage.py losing
+async service lines after SQLAlchemy DB awaits without greenlet tracking
+(61% vs 89% for the two admin packages). The run configuration now traces
+threads and greenlets. No coverage source, branch check, omission, threshold,
+or assertion was weakened.
+
 ## Prompt 05 — profiles and verification (2026-12-09; MERGED)
 
 Prompt 04 PR #6 is **MERGED** into `main` at the approved baseline

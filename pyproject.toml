@@ -88,6 +88,9 @@ filterwarnings = ["error::DeprecationWarning:app.*", "error::DeprecationWarning:
 [tool.coverage.run]
 source = ["app"]
 branch = true
+# SQLAlchemy's async driver switches greenlets inside a request. Track their
+# stacks as well as worker threads so coroutine lines after DB awaits are traced.
+concurrency = ["thread", "greenlet"]
 # Alembic's env.py is executed by the Alembic CLI in a subprocess, never imported
 # by the app or the test suite, so it cannot be covered by pytest. The migrations
 # themselves ARE exercised: tests/conftest.py runs `alembic upgrade head` against

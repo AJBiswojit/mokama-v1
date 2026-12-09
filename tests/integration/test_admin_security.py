@@ -1034,3 +1034,133 @@ async def test_operator_bootstrap_is_serialized_and_permanently_retires(
             await db.scalars(select(AuditLog).where(AuditLog.action == "admin.operator_bootstrap"))
         ).all()
         assert len(events) == 2 and len({event.entity_id for event in events}) == 2
+
+
+async def test_manage_accounts_never_discloses_secrets_and_revokes_target_session(
+    admin_env: Environment,
+) -> None:
+    env = admin_env
+    admin, email, _ = await env.admin(enrolled=True)
+    target, support_email, otp = await env.admin("support", enrolled=True)
+    root, target_auth = await asyncio.gather(env.direct_session(admin), env.direct_session(target))
+    first, second = env.clients
+    collection = "/api/v1/admin/admin-users"
+    item = f"{collection}/{target}"
+    result = await first.get(collection, headers=root)
+    assert result.status_code == 200
+    assert {member["email"] for member in result.json()["items"]} == {email, support_email}
+    for name in ("password_hash", "totp_secret", "bootstrap_hash", otp, "challenges"):
+        assert name not in result.text
+    assert (await second.get(item, headers=root)).json()["id"] == str(target)
+    assert (
+        await first.post(
+            collection,
+            headers=root,
+            json={
+                "email": support_email.upper(),
+                "full_name": "Duplicate Admin",
+                "reason_code": "duplicate",
+            },
+        )
+    ).status_code == 409
+    for role in ("moderator", "super_admin"):
+        assert (
+            await second.patch(item, headers=root, json={"role": role, "reason_code": "staffing"})
+        ).status_code == 403
+    result = await first.patch(
+        item, headers=root, json={"full_name": "Updated Name", "reason_code": "name_change"}
+    )
+    assert result.status_code == 200 and result.json()["full_name"] == "Updated Name"
+    assert (
+        await first.post(
+            f"{collection}/{admin}/disable", headers=root, json={"reason_code": "self_change"}
+        )
+    ).status_code == 403
+    sid = env.service.parse(target_auth["Authorization"].split()[1]).session
+    assert (await first.delete(f"{PREFIX}/sessions/{sid}", headers=root)).status_code == 404
+    assert (await second.delete(f"{PREFIX}/sessions/{sid}", headers=target_auth)).status_code == 204
+    assert (await second.get(f"{PREFIX}/sessions", headers=target_auth)).status_code == 401
+    for action, status in [("disable", "disabled"), ("enable", "active")]:
+        result = await first.post(
+            f"{item}/{action}", headers=root, json={"reason_code": "staffing"}
+        )
+        assert result.status_code == 200 and result.json()["status"] == status
+    assert (await second.get(f"{PREFIX}/sessions", headers=target_auth)).status_code == 401
+    assert await initiate(second, support_email)
+
+
+async def test_queue_signed_cursor_risk_age_and_overdue_scope(admin_env: Environment) -> None:
+    from app.core.uow import TransactionSession
+    from app.db.models.identity import ApprovalRequest
+    from app.db.models.trust_ops import RiskFlag
+    from app.modules.admin_console.repository import overdue_approvals
+
+    env = admin_env
+    actor, _, _ = await env.admin("moderator", enrolled=True)
+    pending, later, worker, first_id, second_id = (uuid.uuid4() for _ in range(5))
+    now = env.clock.now()
+    async with UnitOfWork(env.sessions) as uow:
+        uow.session.raw.add_all(
+            [
+                User(id=pending, phone_e164="+916000000111"),
+                User(id=later, phone_e164="+916000000112"),
+                User(id=worker, phone_e164="+916000000113"),
+            ]
+        )
+        await uow.session.flush()
+        uow.session.raw.add_all(
+            [
+                ApprovalRequest(
+                    id=first_id,
+                    user_id=pending,
+                    role="employer",
+                    state="submitted",
+                    proposed_fields={"profile_id": str(uuid.uuid4())},
+                    due_at=now,
+                    submitted_at=now - dt.timedelta(days=1),
+                ),
+                ApprovalRequest(
+                    id=second_id,
+                    user_id=later,
+                    role="employer",
+                    state="submitted",
+                    proposed_fields={"profile_id": str(uuid.uuid4())},
+                    due_at=now + dt.timedelta(days=1),
+                    submitted_at=now - dt.timedelta(hours=1),
+                ),
+                ApprovalRequest(
+                    user_id=worker,
+                    role="worker",
+                    state="submitted",
+                    submitted_at=now,
+                    proposed_fields={"profile_id": str(uuid.uuid4())},
+                ),
+                RiskFlag(user_id=pending, flag_type="duplicate_document", score=15),
+            ]
+        )
+    client = env.clients[0]
+    auth = await env.direct_session(actor)
+    url = "/api/v1/admin/approvals"
+    result = await client.get(url, headers=auth, params={"limit": 1, "role": "employer"})
+    assert result.status_code == 200 and len(result.json()["items"]) == 1
+    cursor = result.json()["next_cursor"]
+    assert cursor
+    result_two = await client.get(
+        url, headers=auth, params={"limit": 1, "role": "employer", "cursor": cursor}
+    )
+    assert result_two.status_code == 200 and result_two.json()["next_cursor"] is None
+    assert {result.json()["items"][0]["id"], result_two.json()["items"][0]["id"]} == {
+        str(first_id),
+        str(second_id),
+    }
+    changed_query = await client.get(url, headers=auth, params={"role": "worker", "cursor": cursor})
+    assert changed_query.status_code == 400
+    result = await client.get(
+        url, headers=auth, params={"role": "employer", "older_seconds": 7200, "flagged": "true"}
+    )
+    assert [item["id"] for item in result.json()["items"]] == [str(first_id)]
+    result = await client.get(url, headers=auth, params={"role": "employer", "flagged": "false"})
+    assert [item["id"] for item in result.json()["items"]] == [str(second_id)]
+    async with env.sessions() as db:
+        rows = await TransactionSession(db).execute(overdue_approvals(now))
+        assert [row.id for row in rows.scalars()] == [first_id]
