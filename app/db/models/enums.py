@@ -63,6 +63,7 @@ class FilePurpose(TextEnum):
     LABOUR_CARD = "labour_card"
     DISPUTE_EVIDENCE = "dispute_evidence"
     GST_DOC = "gst_doc"
+    RECOVERY_EVIDENCE = "recovery_evidence"
 
 
 class ScanStatus(TextEnum):
@@ -70,6 +71,8 @@ class ScanStatus(TextEnum):
     QUARANTINED = "quarantined"
     CLEAN = "clean"
     REJECTED = "rejected"
+    #: Honest no-scanner result; permitted only for isolated dev/test storage.
+    SKIPPED = "skipped"
 
 
 class VerificationDocumentType(TextEnum):
@@ -494,6 +497,7 @@ class AuditActorType(TextEnum):
 class RiskFlagType(TextEnum):
     DUPLICATE_PHONE_DEVICE = "duplicate_phone_device"
     DUPLICATE_DOCUMENT = "duplicate_document"
+    DUPLICATE_IDENTITY_PROFILE = "duplicate_identity_profile"
     SUSPICIOUS_OTP_PATTERN = "suspicious_otp_pattern"
     RAPID_CANCELLATIONS = "rapid_cancellations"
 

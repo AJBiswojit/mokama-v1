@@ -14,7 +14,7 @@ async def test_auth_migration_adds_session_proof_and_recovery_cooldown(
     try:
         async with engine.connect() as connection:
             revision = await connection.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision == "0006_auth_sessions"
+            assert revision == "0007_profiles_verification"
             session_columns = set(
                 (
                     await connection.execute(

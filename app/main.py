@@ -33,6 +33,9 @@ from app.core.redis import SlidingWindowLimiter, create_redis
 from app.core.request_context import RequestContextMiddleware
 from app.modules.auth.router import router as auth_router
 from app.modules.reference.settings_service import SettingsService
+from app.modules.users.file_router import router as files_router
+from app.modules.users.recovery_router import router as recovery_router
+from app.modules.users.router import router as users_router
 
 APP_NAME: Final[str] = "MoKama API"
 
@@ -121,6 +124,9 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     app.include_router(health_router)
     app.include_router(reference_router, prefix="/api/v1")
     app.include_router(auth_router, prefix="/api/v1")
+    app.include_router(users_router, prefix="/api/v1")
+    app.include_router(files_router, prefix="/api/v1")
+    app.include_router(recovery_router, prefix="/api/v1")
 
     return app
 

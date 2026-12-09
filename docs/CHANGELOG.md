@@ -1,6 +1,13 @@
 # Changelog
 
-## Prompt 04 — corrective authentication work (2026-12-08, in progress)
+## Prompt 05 — profiles and verification (2026-12-09)
+
+- Reused Prompt 04 worker/employer placeholders, independent role assignments, consent, File and review records. Added locked profile completion, declaration-only adult status, active reference checks, trades/primary, 24-hour availability and limited public profiles.
+- Added server-controlled synthetic test notice catalogue, role-scoped consent history and withdrawal; production legal activation stays closed. Verification submissions and profile changes remain pending unless explicitly eligible.
+- Added 0007 schema provenance/immutable file finalization, private local and versioned S3 boundaries, development scan-skipped state, recovery-scoped file FKs and capability-only pending recovery evidence/status. No review decision, notification or payment operation. See `docs/PROFILE_FILE_VERIFICATION.md` for limitations.
+
+
+## Prompt 04 — corrective authentication work (2026-12-08, MERGED as PR #6)
 
 - Fixed the restricted-runtime test DSN: SQLAlchemy's display string masks a
   password; rendered the synthetic test-only DSN with the password for the
@@ -20,7 +27,7 @@
   independent-client OTP consumption, dual-role placeholders, PIN reset, normal
   phone change/revocation, pending lost-phone state, and concurrent refresh/replay
   and session ownership transitions. Full corrective validation and exact-head CI
-  remain outstanding; production SMS/CAPTCHA and old-number notice delivery
+  were completed before merge; production SMS/CAPTCHA and old-number notice delivery
   require external provider configuration.
 
 ## Prompt 03 — reference data (2026-12-08, implemented)

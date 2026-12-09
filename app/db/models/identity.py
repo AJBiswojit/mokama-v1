@@ -51,6 +51,10 @@ class User(UUIDPrimaryKey, Timestamped, Base):
         enum_check(AccountStatus, column="status", name="status_valid"),
         enum_check(UserRole, column="preferred_role", name="preferred_role_valid"),
         CheckConstraint("language IN ('en', 'hi', 'or')", name="language_valid"),
+        CheckConstraint(
+            "adult_eligibility_status IN ('unknown', 'self_declared', 'independently_verified')",
+            name="adult_eligibility_status_valid",
+        ),
         Index("ix_users_status", "status"),
         Index("ix_users_deleted_at", "deleted_at"),
     )
@@ -75,7 +79,12 @@ class User(UUIDPrimaryKey, Timestamped, Base):
     )
     last_login_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     date_of_birth: Mapped[dt.date | None] = mapped_column(Date, nullable=True)
+    #: Independent verification only; self-declared DOB never sets this marker.
     adult_verified_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    adult_eligibility_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, server_default="unknown"
+    )
+    adult_eligibility_updated_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     deleted_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
 
 
@@ -102,6 +111,12 @@ class File(UUIDPrimaryKey, Timestamped, Base):
     __tablename__ = "files"
     __table_args__ = (
         UniqueConstraint("id", "owner_user_id"),
+        ForeignKeyConstraint(
+            ["recovery_request_id", "owner_user_id"],
+            ["phone_change_requests.id", "phone_change_requests.user_id"],
+            name="recovery_request_owner",
+            ondelete="RESTRICT",
+        ),
         CheckConstraint("size_bytes > 0", name="size_positive"),
         CheckConstraint("sha256 ~ '^[0-9a-f]{64}$'", name="sha256_hex"),
         enum_check(FilePurpose, column="purpose", name="purpose_valid"),
@@ -114,6 +129,7 @@ class File(UUIDPrimaryKey, Timestamped, Base):
         ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
     )
     purpose: Mapped[str] = mapped_column(String(32), nullable=False)
+    recovery_request_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
     storage_key: Mapped[str] = mapped_column(String(512), nullable=False, unique=True)
     content_type: Mapped[str] = mapped_column(String(128), nullable=False)
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -122,6 +138,16 @@ class File(UUIDPrimaryKey, Timestamped, Base):
     scanned_status: Mapped[str] = mapped_column(
         String(16), nullable=False, server_default="pending"
     )
+    #: Staging objects are never exposed; final objects have server-generated immutable keys.
+    staging_storage_key: Mapped[str | None] = mapped_column(String(512), nullable=True, unique=True)
+    sanitized_storage_key: Mapped[str | None] = mapped_column(
+        String(512), nullable=True, unique=True
+    )
+    upload_expires_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    scan_completed_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    scan_engine: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    scan_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    storage_version_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
     deleted_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
 
 
@@ -283,6 +309,12 @@ class EmployerProfile(UUIDPrimaryKey, Timestamped, Base):
 class VerificationDocument(UUIDPrimaryKey, Timestamped, Base):
     __tablename__ = "verification_documents"
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["file_id", "user_id"],
+            ["files.id", "files.owner_user_id"],
+            name="file_owner",
+            ondelete="RESTRICT",
+        ),
         enum_check(UserRole, column="role", name="role_valid"),
         enum_check(VerificationDocumentType, column="doc_type", name="doc_type_valid"),
         enum_check(ReviewStatus, column="status", name="status_valid"),
@@ -321,6 +353,8 @@ class Consent(UUIDPrimaryKey, CreatedAt, Base):
     role: Mapped[str | None] = mapped_column(String(16), nullable=True)
     consent_type: Mapped[str] = mapped_column(String(32), nullable=False)
     version: Mapped[str] = mapped_column(String(64), nullable=False)
+    #: SHA-256 of the exact server-served localized notice, null only on old placeholders.
+    content_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     language: Mapped[str] = mapped_column(String(2), nullable=False)
     granted: Mapped[bool] = mapped_column(Boolean, nullable=False)
     # Null for an explicit pending/unaccepted placeholder; never imply grant.
@@ -328,6 +362,32 @@ class Consent(UUIDPrimaryKey, CreatedAt, Base):
     withdrawn_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     ip_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     user_agent: Mapped[str | None] = mapped_column(String(512), nullable=True)
+
+
+class RecoveryEvidence(UUIDPrimaryKey, CreatedAt, Base):
+    """Owner-enforced, private evidence for a single pending recovery request."""
+
+    __tablename__ = "recovery_evidence"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["request_id", "user_id"],
+            ["phone_change_requests.id", "phone_change_requests.user_id"],
+            name="request_owner",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["file_id", "user_id"],
+            ["files.id", "files.owner_user_id"],
+            name="file_owner",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint("request_id", "file_id"),
+    )
+
+    request_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    file_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    doc_type: Mapped[str] = mapped_column(String(32), nullable=False)
 
 
 class AuthSession(UUIDPrimaryKey, CreatedAt, Base):
@@ -515,6 +575,7 @@ class AdminActionApproval(UUIDPrimaryKey, Timestamped, Base):
 class PhoneChangeRequest(UUIDPrimaryKey, Timestamped, Base):
     __tablename__ = "phone_change_requests"
     __table_args__ = (
+        UniqueConstraint("id", "user_id", name="uq_phone_change_requests_id_user_id"),
         enum_check(PhoneChangeState, column="state", name="state_valid"),
         Index("ix_phone_change_requests_user_state", "user_id", "state"),
         Index("ix_phone_change_requests_expiry", "expires_at"),

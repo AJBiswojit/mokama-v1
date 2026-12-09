@@ -101,7 +101,7 @@ class PinResetBody(_PhoneBody):
 class PhoneStartBody(_PhoneBody):
     phone: str = Field(min_length=1, max_length=40)
     lost_old_phone: bool = False
-    recovery_evidence: str | None = Field(default=None, max_length=2000)
+    recovery_evidence: str | None = Field(default=None, max_length=500)
 
 
 class PhoneConfirmBody(_PhoneBody):
@@ -115,7 +115,7 @@ class PhoneRecoveryStartBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     account_phone: str = Field(min_length=1, max_length=40)
     new_phone: str = Field(min_length=1, max_length=40)
-    evidence: str = Field(min_length=10, max_length=2000)
+    evidence: str = Field(min_length=10, max_length=500)
     captcha_token: str | None = Field(default=None, max_length=4096)
 
     @field_validator("account_phone", "new_phone")
@@ -410,13 +410,16 @@ async def phone_recovery_confirm(
 ) -> dict[str, str]:
     _no_store(response)
     await _enforce_limit(request, "otp_verify")
-    await _phone_service(request).confirm_lost_public(
+    capability = await _phone_service(request).confirm_lost_public(
         request_id=body.request_id,
         target=body.new_phone,
         challenge=body.challenge_id,
         code=body.code,
     )
-    return {"status": "pending_review"}
+    result = {"status": "pending_review"}
+    if capability is not None:
+        result["recovery_capability"] = capability
+    return result
 
 
 @router.post("/phone-change/start", status_code=202)

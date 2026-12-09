@@ -36,7 +36,7 @@ logger = get_logger(__name__)
 
 #: Prompt 01 remains the ancestor; Prompt 02 owns the current linear head.
 PROMPT_01_REVISION = "0001_idempotency_keys"
-HEAD_REVISION = "0006_auth_sessions"
+HEAD_REVISION = "0007_profiles_verification"
 #: Prompt 01 alone owns this infrastructure table. Prompt 02 extends, never recreates it.
 PROMPT_01_TABLES = {"idempotency_keys", "alembic_version"}
 
@@ -419,10 +419,11 @@ def test_scratch_table_detection_separates_leaks_from_schema() -> None:
     assert scratch == {"probe_operation_key", "test_audit_probe"}
 
 
-def test_prompt_02_extends_prompt_01_without_recreating_its_table() -> None:
+def test_prompt_02_extends_prompt_01_without_recreating_its_table(alembic_target: str) -> None:
     """Prompt 01's revision/table ownership stays stable as Prompt 02 advances."""
     assert PROMPT_01_REVISION == "0001_idempotency_keys"
-    assert HEAD_REVISION == "0006_auth_sessions"
+    assert HEAD_REVISION == "0007_profiles_verification"
+    assert "0006_auth_sessions" in _output(_alembic("history", database_url=alembic_target))
     assert {"idempotency_keys", "alembic_version"} == PROMPT_01_TABLES
 
 
@@ -1785,12 +1786,14 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
         for privilege in ("INSERT", "UPDATE", "DELETE")
     }
     assert removed == expected_removed, sorted(removed ^ expected_removed)
-    assert added == set(), "head must not grant anything the 0004 schema did not"
+    assert added == {("recovery_evidence", p) for p in ("SELECT", "INSERT", "UPDATE", "DELETE")}, (
+        "only the narrow Prompt 05 recovery-evidence table gets new runtime privileges"
+    )
     assert after_downgrade == before, "downgrade must restore the 0004 grants exactly"
     assert not {priv for _, priv in at_head if priv == "TRUNCATE"}
-    assert {t for t, p in before if p == "SELECT"} == {t for t, p in at_head if p == "SELECT"}, (
-        "reads must be unchanged by 0005"
-    )
+    assert {t for t, p in before if p == "SELECT"} == (
+        {t for t, p in at_head if p == "SELECT"} - {"recovery_evidence"}
+    ), "existing table reads must be unchanged by 0005"
 
 
 _REPRESENTABLE_ROWS: tuple[str, ...] = (
@@ -1920,3 +1923,117 @@ async def test_downgrade_refuses_incompatible_records_and_loses_nothing(
         assert await _scalar(engine, "SELECT count(*) FROM states WHERE NOT is_active") == 1
     finally:
         await engine.dispose()
+
+
+async def test_0007_preserves_old_account_and_refuses_incompatible_downgrade(
+    fresh_alembic_target: str,
+) -> None:
+    """Old data survives the forward migration; new evidence cannot be silently lost."""
+    assert (
+        _alembic("upgrade", "0006_auth_sessions", database_url=fresh_alembic_target).returncode == 0
+    )
+    uid = uuid.uuid4()
+    engine = _engine(fresh_alembic_target)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("INSERT INTO users (id, phone_e164) VALUES (:id, '+916000009901')"),
+                {"id": uid},
+            )
+    finally:
+        await engine.dispose()
+    result = _alembic("upgrade", "head", database_url=fresh_alembic_target)
+    assert result.returncode == 0, _output(result)
+    engine = _engine(fresh_alembic_target)
+    try:
+        async with engine.begin() as connection:
+            result = await connection.execute(
+                text("SELECT phone_e164, adult_eligibility_status FROM users WHERE id=:id"),
+                {"id": uid},
+            )
+            assert result.one() == ("+916000009901", "unknown")
+            assert (
+                await connection.scalar(
+                    text("SELECT has_table_privilege('mokama_app', 'recovery_evidence', 'INSERT')")
+                )
+                is True
+            )
+            assert (
+                await connection.scalar(
+                    text("SELECT has_table_privilege('mokama_app', 'settings', 'INSERT')")
+                )
+                is False
+            )
+    finally:
+        await engine.dispose()
+    assert (
+        _alembic("downgrade", "0006_auth_sessions", database_url=fresh_alembic_target).returncode
+        == 0
+    )
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    engine = _engine(fresh_alembic_target)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("UPDATE users SET adult_eligibility_status='self_declared' WHERE id=:id"),
+                {"id": uid},
+            )
+    finally:
+        await engine.dispose()
+    refused = _alembic("downgrade", "0006_auth_sessions", database_url=fresh_alembic_target)
+    assert refused.returncode != 0 and "0007 downgrade would discard evidence" in _output(refused)
+    assert HEAD_REVISION in _output(_alembic("current", database_url=fresh_alembic_target))
+
+
+async def test_prompt05_profile_write_executes_as_restricted_runtime_role(
+    fresh_alembic_target: str,
+    test_settings: Any,
+) -> None:
+    """The new ORM operations really execute under mokama_app, not migration owner."""
+    from app.core.clock import FrozenClock
+    from app.core.db import create_sessionmaker
+    from app.modules.users.service import ProfileService
+
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    user_id = uuid.uuid4()
+    owner = _engine(fresh_alembic_target)
+    password = secrets.token_urlsafe(24)
+    try:
+        async with owner.begin() as connection:
+            await connection.execute(
+                text("INSERT INTO users (id, phone_e164) VALUES (:id, '+916000009902')"),
+                {"id": user_id},
+            )
+            command = await connection.scalar(
+                text("SELECT format('ALTER ROLE mokama_app PASSWORD %L', CAST(:password AS text))"),
+                {"password": password},
+            )
+            await connection.execute(text(command))
+        runtime_url = make_url(fresh_alembic_target).set(username="mokama_app", password=password)
+        runtime = _engine(runtime_url)
+        try:
+            async with runtime.begin() as connection:
+                assert await connection.scalar(text("SELECT current_user")) == "mokama_app"
+
+            class Registry:
+                async def get_fresh(self, key: str) -> int:
+                    return 18
+
+            service = ProfileService(
+                create_sessionmaker(runtime), FrozenClock(), test_settings, Registry()
+            )
+            assert (await service.add_role(user_id, "worker"))["status"] == "incomplete"
+            assert (await service.add_role(user_id, "worker"))["status"] == "incomplete"
+            assert (await service.declare_adult(user_id, dt.date(2000, 1, 1)))[
+                "adult_eligibility"
+            ] == "self_declared"
+            assert (await service.me(user_id))["adult_eligibility"] == "self_declared"
+            with pytest.raises(Exception, match="permission denied"):
+                async with runtime.begin() as connection:
+                    await connection.execute(text("UPDATE settings SET description='tampered'"))
+        finally:
+            await runtime.dispose()
+    finally:
+        async with owner.begin() as connection:
+            await connection.execute(text("ALTER ROLE mokama_app PASSWORD NULL"))
+        await owner.dispose()
