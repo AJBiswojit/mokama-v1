@@ -169,13 +169,28 @@ async def test_dual_role_completion_consent_review_and_public_minimization(
         view = await svc.public(one, "worker")
         assert view["name"] == "Synthetic Worker"
         assert view["is_available"] is False
-        assert not {"phone", "date_of_birth", "address_text", "files", "status"} & view.keys()
-        assert (await svc.public(one, "employer"))["name"] == "Synthetic Employer"
+        public_base = {
+            "id",
+            "user_id",
+            "name",
+            "district_id",
+            "block_id",
+            "honour_score",
+            "honour_label",
+            "jobs_completed",
+            "verification_level",
+        }
+        assert set(view) == public_base | {"trades", "is_available"}
+        employer_view = await svc.public(one, "employer")
+        assert employer_view["name"] == "Synthetic Employer"
+        assert set(employer_view) == public_base
         with pytest.raises(NotFound):
             await svc.public(two, "worker")
         await svc.availability(one, True)
         assert (await svc.public(one, "worker"))["is_available"] is True
-        clock.advance(days=1)
+        clock.advance(seconds=24 * 60 * 60 - 1)
+        assert (await svc.public(one, "worker"))["is_available"] is True
+        clock.advance(seconds=1)
         assert (await svc.public(one, "worker"))["is_available"] is False
         await svc.availability(one, True)
         assert (await svc.public(one, "worker"))["is_available"] is True
@@ -411,4 +426,133 @@ async def test_invalid_checksum_and_unavailable_scanner_never_expose_file(
                 ).scalar_one()
                 assert row.scanned_status == "pending" and row.scan_sha256 is None
     finally:
+        await engine.dispose()
+
+
+async def test_file_finalization_failure_and_retry_preserve_immutable_bytes(
+    test_database_url: str,
+    truncate_tables: None,
+    test_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real DB rollback after a local write leaves only an orphan, never clean metadata."""
+    from app.db.models.identity import File
+    from sqlalchemy.exc import DBAPIError
+
+    engine = create_async_engine(test_database_url, pool_size=5)
+    sessions = create_sessionmaker(engine)
+    clock = FrozenClock(CLOCK.now())
+    storage = LocalStorage("synthetic-private-secret" * 3, tmp_path)
+    files = FileService(sessions, clock, test_settings, storage, Scanner())
+    content = b"%PDF-1.4\n1 0 obj <<>> endobj\n%%EOF"
+    digest = hashlib.sha256(content).hexdigest()
+    original_put = storage.put_final
+    try:
+        one, _two, _refs = await setup(sessions, clock)
+        # A DB intent survives upload authorization failure; no object is exposed.
+        original_url = storage.upload_url
+
+        async def url_unavailable(*_args: Any, **_kwargs: Any) -> str:
+            raise OSError("synthetic storage unavailable")
+
+        monkeypatch.setattr(storage, "upload_url", url_unavailable)
+        with pytest.raises(OSError):
+            await files.intent(one, "id_document", "application/pdf", len(content), digest)
+        monkeypatch.setattr(storage, "upload_url", original_url)
+        async with UnitOfWork(sessions) as uow:
+            abandoned = (
+                await uow.session.execute(select(File).where(File.owner_user_id == one))
+            ).scalar_one()
+            assert abandoned.scanned_status == "pending" and abandoned.scan_sha256 is None
+
+        intent = await files.intent(one, "id_document", "application/pdf", len(content), digest)
+        file_id = uuid.UUID(intent["id"])
+        token = intent["upload_url"].split("token=")[1]
+        await files.staging(file_id, token, content)
+
+        async def storage_unavailable(*_args: Any, **_kwargs: Any) -> None:
+            raise OSError("synthetic storage write failure")
+
+        monkeypatch.setattr(storage, "put_final", storage_unavailable)
+        with pytest.raises(OSError):
+            await files.complete(one, file_id)
+        monkeypatch.setattr(storage, "put_final", original_put)
+        async with UnitOfWork(sessions) as uow:
+            pending = (
+                await uow.session.execute(select(File).where(File.id == file_id))
+            ).scalar_one()
+            final_key = pending.storage_key
+            assert pending.scanned_status == "pending" and pending.scan_sha256 is None
+        assert not storage._path(final_key).exists()
+
+        # Interrupted local final write: a truncated immutable object cannot be
+        # accepted on retry, and its pending DB row remains unexposed for manual
+        # reconciliation rather than being marked clean.
+        partial = await files.intent(one, "id_document", "application/pdf", len(content), digest)
+        partial_id = uuid.UUID(partial["id"])
+        await files.staging(partial_id, partial["upload_url"].split("token=")[1], content)
+        async with UnitOfWork(sessions) as uow:
+            partial_row = (
+                await uow.session.execute(select(File).where(File.id == partial_id))
+            ).scalar_one()
+            partial_key = partial_row.storage_key
+        await storage.put_final(partial_key, content[:8])
+        with pytest.raises(Conflict):
+            await files.complete(one, partial_id)
+        with pytest.raises(NotFound):
+            await files.url(one, partial_id)
+        async with UnitOfWork(sessions) as uow:
+            partial_row = (
+                await uow.session.execute(select(File).where(File.id == partial_id))
+            ).scalar_one()
+            assert partial_row.scanned_status == "pending" and partial_row.scan_sha256 is None
+        assert storage._path(partial_key).read_bytes() == content[:8]
+
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("""
+                CREATE FUNCTION test_block_file_clean() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'synthetic commit failure'; END $$
+            """)
+            )
+            await connection.execute(
+                text("""
+                CREATE TRIGGER test_block_file_clean BEFORE UPDATE ON files
+                FOR EACH ROW WHEN (NEW.scanned_status = 'clean')
+                EXECUTE FUNCTION test_block_file_clean()
+            """)
+            )
+        with pytest.raises(DBAPIError):
+            await files.complete(one, file_id)
+        assert storage._path(final_key).read_bytes() == content  # unreferenced final object
+        async with UnitOfWork(sessions) as uow:
+            pending = (
+                await uow.session.execute(select(File).where(File.id == file_id))
+            ).scalar_one()
+            assert pending.scanned_status == "pending" and pending.scan_sha256 is None
+        with pytest.raises(NotFound):
+            await files.url(one, file_id)
+        async with engine.begin() as connection:
+            await connection.execute(text("DROP TRIGGER test_block_file_clean ON files"))
+            await connection.execute(text("DROP FUNCTION test_block_file_clean()"))
+        # Retrying compares the existing immutable final object with the staged
+        # content, then commits the formerly pending row. No second final is created.
+        outcomes = await asyncio.gather(files.complete(one, file_id), files.complete(one, file_id))
+        assert all(result == {"id": str(file_id), "status": "clean"} for result in outcomes)
+        assert {path.name for path in (tmp_path / "final").iterdir()} == {
+            storage._path(final_key).name,
+            storage._path(partial_key).name,
+        }
+        with pytest.raises(NotFound):
+            await files.staging(file_id, token, b"%PDF-1.4\nDIFFERENT\n%%EOF")
+        assert storage._path(final_key).read_bytes() == content
+        link = await files.url(one, file_id)
+        assert (await files.download(file_id, link["download_url"].split("token=")[1]))[
+            0
+        ] == content
+    finally:
+        async with engine.begin() as connection:
+            await connection.execute(text("DROP TRIGGER IF EXISTS test_block_file_clean ON files"))
+            await connection.execute(text("DROP FUNCTION IF EXISTS test_block_file_clean()"))
         await engine.dispose()

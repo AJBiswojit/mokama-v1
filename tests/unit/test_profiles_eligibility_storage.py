@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from pathlib import Path
 
 import pytest
 from app.core.config import AppEnv, ConfigurationError, Settings, StorageBackend
@@ -124,3 +125,29 @@ async def test_s3_adapter_requires_object_version_and_binds_download() -> None:
     fake.version = None
     with pytest.raises(ServiceUnavailable):
         await adapter.put_final("final/" + "b" * 64, b"checked")
+
+
+async def test_local_storage_rejects_symlinked_ancestors_and_objects(tmp_path: Path) -> None:
+    root = tmp_path / "private"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    store = LocalStorage("secret-" * 10, root)
+    staging_key = "staging/" + "a" * 64
+    (root / "staging").symlink_to(elsewhere, target_is_directory=True)
+    with pytest.raises(OSError):
+        await store.write_staging(staging_key, b"private")
+    assert list(elsewhere.iterdir()) == []
+    (root / "staging").unlink()
+    final_key = "final/" + "b" * 64
+    (root / "final").symlink_to(elsewhere, target_is_directory=True)
+    with pytest.raises(OSError):
+        await store.put_final(final_key, b"private")
+    assert list(elsewhere.iterdir()) == []
+    (root / "final").unlink()
+    (root / "final").mkdir()
+    (root / "final" / ("b" * 64)).symlink_to(elsewhere / "target")
+    with pytest.raises(OSError):
+        await store.read(final_key, 100)
+    (tmp_path / "alias").symlink_to(root, target_is_directory=True)
+    with pytest.raises(OSError):
+        LocalStorage("secret-" * 10, tmp_path / "alias")

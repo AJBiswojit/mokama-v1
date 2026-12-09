@@ -7,6 +7,7 @@ never receive write grants, so an old presigned PUT cannot replace a scan result
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import os
@@ -53,8 +54,32 @@ class LocalStorage:
 
     def __init__(self, secret: str, root: pathlib.Path):
         self.secret, self.root = secret, root
-        root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        root.chmod(0o700)
+        # Open every ancestor without following links, including an existing
+        # .local parent. mkdir(parents=True) and chmod(path) would follow links.
+        fd = self._directory_fd()
+        try:
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
+
+    def _directory_fd(self, category: str | None = None) -> int:
+        parts = self.root.parts
+        fd = os.open("/" if self.root.is_absolute() else ".", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for part in (*parts, *((category,) if category else ())):
+                if part in {"", ".", "/"}:
+                    continue
+                if part == "..":
+                    raise ValidationFailed(details={"reason": "invalid_storage_root"})
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                following = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = following
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
 
     def _path(self, key: str) -> pathlib.Path:
         if not (key.startswith("staging/") or key.startswith("final/")):
@@ -66,9 +91,7 @@ class LocalStorage:
             or any(c not in "0123456789abcdef" for c in name)
         ):
             raise ValidationFailed(details={"reason": "invalid_storage_identity"})
-        directory = self.root / category
-        directory.mkdir(mode=0o700, exist_ok=True)
-        return directory / name
+        return self.root / category / name
 
     async def upload_url(
         self, file_id: uuid.UUID, key: str, expires: int, size: int, content_type: str
@@ -93,14 +116,21 @@ class LocalStorage:
         path = self._path(key)
 
         def write() -> None:
+            directory = self._directory_fd("staging")
             try:
-                fd = os.open(
-                    path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600
-                )
-            except FileExistsError as exc:
-                raise Conflict(details={"reason": "upload_already_present"}) from exc
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(content)
+                try:
+                    fd = os.open(
+                        path.name,
+                        os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                        0o600,
+                        dir_fd=directory,
+                    )
+                except FileExistsError as exc:
+                    raise Conflict(details={"reason": "upload_already_present"}) from exc
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(content)
+            finally:
+                os.close(directory)
 
         await asyncio.to_thread(write)
 
@@ -109,10 +139,13 @@ class LocalStorage:
         path = self._path(key)
 
         def load() -> bytes:
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            with os.fdopen(fd, "rb") as stream:
-                content = stream.read(limit + 1)
-            return content
+            directory = self._directory_fd(key.split("/", 1)[0])
+            try:
+                fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+                with os.fdopen(fd, "rb") as stream:
+                    return stream.read(limit + 1)
+            finally:
+                os.close(directory)
 
         return await asyncio.to_thread(load)
 
@@ -123,11 +156,18 @@ class LocalStorage:
             raise ValidationFailed(details={"reason": "invalid_storage_identity"})
 
         def write() -> None:
-            fd = os.open(
-                path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600
-            )
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(content)
+            directory = self._directory_fd("final")
+            try:
+                fd = os.open(
+                    path.name,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=directory,
+                )
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(content)
+            finally:
+                os.close(directory)
 
         await asyncio.to_thread(write)
         return None

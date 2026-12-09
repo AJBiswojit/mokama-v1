@@ -7,22 +7,28 @@ Prompt 04 PR #6 is **MERGED** into `main` at the approved baseline
 `arena/151c9652-mokama-v1`. Baseline `make ci-tests`: 631 passed (247 integration,
 384 unit), zero skips, 88.49% overall. Prompt 05 implementation and new 0007 migration reuse existing records; see
 `docs/PROFILE_FILE_VERIFICATION.md` for policy, security boundaries and
-production blockers. On the code/docs head,
-**the actual chained `make ci-tests` passed**: 255 integration, 400 unit,
-655 full-suite passed, **zero skips**, 86.13% overall coverage (6,048
-statements, 1,218 branches). Module coverage: profiles service 78%, router 75%,
-repository 87%, files service 66%, file router 59%, storage 77%, recovery router
-69%, existing auth recovery 56%. Ruff, strict mypy (137 source files), docs,
-Docker syntax, lock check and Alembic head/drift pass. Workflow-equivalent
-`pip_audit -r requirements.lock --strict` found no known vulnerabilities;
-the sandbox's system pip/setuptools have unrelated findings when auditing the
-installed Python environment. No real S3/MinIO, malware scanner, production
-notices, SMS or Docker build was exercised here. Push workflow `48303531669`
-and PR workflow `48303552418` both passed on code/docs head
-`1c1990bcb8fd2a5d21b6aea7036a0c365233e5b2`: each had successful
-Python 3.11 and 3.12 integration/unit/full coverage gates, audit and workflow
-syntax. The follow-up documentation-only record commit requires its own
-exact-head CI check; no production integration is claimed.
+production blockers. The prior reviewed PR head
+`7b96d8492fbb9a345d980d004eab73fbca3e35c8` passed push and PR CI
+(runs `48304588719`, `48304600158`) and the chained local `make ci-tests`:
+255 integration, 400 unit, 655 full-suite, zero skips, 86.13% coverage.
+
+Focused final merge-gate inspection found a local storage defect: `O_NOFOLLOW`
+protected object basenames but not symlinked parent directories. Directory-fd
+relative operations now reject symlinked ancestors; regression tests cover
+staging/final escape, partial final objects, real DB final-write/commit
+failures, orphan retry and concurrent completion. An existing profile integration test now checks exact
+public allowlists and availability immediately before and at the 24-hour cutoff.
+Local focused tests passed 24/24; the final chained `make ci-tests` passed
+256 integration, 401 unit and 657 full-suite tests, zero skips, with 86.31%
+coverage (6,075 statements, 1,224 branches). Ruff/format, full strict mypy
+(137 source files), docs/workflow validation, Docker syntax, lock consistency,
+locked dependency audit, Alembic head/current/drift and `git diff --check`
+passed locally. Exact-final-head push and PR CI are required before
+recommending a merge (see PR #7 for the run results). Sole schema head remains `0007_profiles_verification`
+(66 ORM tables); no dependency or migration change.
+No real S3/MinIO, production malware scanner, notices, SMS, or Docker build
+was exercised here. Installed-environment pip/setuptools findings are separate
+from the clean locked-runtime `pip_audit -r requirements.lock --strict` result.
 
 ## Prompt 03 — reference data (2026-12-08, MERGED; historical record)
 
