@@ -146,8 +146,10 @@ def test_production_rejects_console_sms_provider() -> None:
     assert "SMS_PROVIDER" in str(excinfo.value)
 
 
-@pytest.mark.parametrize("provider", ["console", "CONSOLE", " Console "])
-def test_console_sms_is_rejected_in_any_casing(provider: str) -> None:
+@pytest.mark.parametrize(
+    "provider", ["console", "CONSOLE", " Console ", "fake", "mock", "disabled", "none"]
+)
+def test_non_delivery_sms_providers_are_rejected_in_production(provider: str) -> None:
     with pytest.raises(ConfigurationError):
         make_settings(**prod_kwargs(sms_provider=provider))
 

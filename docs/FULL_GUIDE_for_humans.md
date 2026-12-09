@@ -1041,6 +1041,8 @@ All paths are under `/api/v1`. "Auth" column: **P** public, **U** logged-in user
 | POST | /auth/phone-change/start | U | Begin phone change |
 | POST | /auth/phone-change/confirm-old | U | OTP to old number |
 | POST | /auth/phone-change/confirm-new | U | OTP to new number |
+| POST | /auth/phone-recovery/start | P | Submit old identity phone, verified-new-phone target and evidence; pending only |
+| POST | /auth/phone-recovery/confirm | P | Verify new-phone OTP; retain request for review/cooldown, never auto-approve |
 | POST | /auth/email/add, /auth/email/verify | U | Optional email |
 | POST | /admin/auth/login, /2fa, /refresh, /logout | P/A | Admin login |
 | POST | /admin/auth/2fa/setup, /2fa/confirm, /password/change | A | Admin security |

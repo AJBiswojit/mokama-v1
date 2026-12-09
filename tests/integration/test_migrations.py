@@ -36,7 +36,7 @@ logger = get_logger(__name__)
 
 #: Prompt 01 remains the ancestor; Prompt 02 owns the current linear head.
 PROMPT_01_REVISION = "0001_idempotency_keys"
-HEAD_REVISION = "0005_reference_data_contract"
+HEAD_REVISION = "0006_auth_sessions"
 #: Prompt 01 alone owns this infrastructure table. Prompt 02 extends, never recreates it.
 PROMPT_01_TABLES = {"idempotency_keys", "alembic_version"}
 
@@ -422,7 +422,7 @@ def test_scratch_table_detection_separates_leaks_from_schema() -> None:
 def test_prompt_02_extends_prompt_01_without_recreating_its_table() -> None:
     """Prompt 01's revision/table ownership stays stable as Prompt 02 advances."""
     assert PROMPT_01_REVISION == "0001_idempotency_keys"
-    assert HEAD_REVISION == "0005_reference_data_contract"
+    assert HEAD_REVISION == "0006_auth_sessions"
     assert {"idempotency_keys", "alembic_version"} == PROMPT_01_TABLES
 
 
@@ -451,8 +451,17 @@ async def _seed_ledger_prerequisites(connection: Any) -> dict[str, uuid.UUID]:
     suffix = uuid.uuid4().hex[:10]
     state_id = (
         await connection.execute(
-            text("INSERT INTO states (code, name_en) VALUES (:code, 'Test State') RETURNING id"),
-            {"code": f"T{suffix[:3]}"},
+            text("""
+                INSERT INTO states (code, name_en)
+                SELECT 'T' || to_char(candidate, 'FM000'), 'Test State'
+                FROM generate_series(0, 4095) AS series(candidate)
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM states s
+                    WHERE s.code = 'T' || to_char(candidate, 'FM000')
+                )
+                LIMIT 1
+                RETURNING id
+            """),
         )
     ).scalar_one()
     district_id = (
@@ -1664,9 +1673,9 @@ async def test_downgrade_refuses_when_translations_would_be_lost(fresh_alembic_t
     result = _run_alembic_downgrade(fresh_alembic_target, "0004_schema_integrity")
     assert result.returncode != 0, _output(result)
     assert "downgrade 0005 refused" in _output(result)
-    # The refused downgrade is transactional: the schema is still at 0005.
+    # The refused downgrade is transactional: schema remains at the Prompt 04 head.
     current = _alembic("current", database_url=fresh_alembic_target)
-    assert "0005_reference_data_contract" in _output(current)
+    assert HEAD_REVISION in _output(current)
     engine = _engine(fresh_alembic_target)
     try:
         assert (

@@ -1,14 +1,36 @@
 # Session handover
 
-## Current task — Prompt 03 reference data (2026-12-08)
+## Current task — Prompt 04 authentication (2026-12-08)
 
-Branch `arena/8d593eb4-mokama-v1`, based on `main` at `5cbc8ce`. Owner approval
-"PROMPT 03 APPROVED IMPLEMENTATION" with D1–D8 (`docs/DECISIONS.md` D-03-01 to
-D-03-15). Prompt 04 has **not** begun.
+**Final-gate continuation:** Previously reviewed head `53cfca02ce8e7e9c124d7fd4a7cd5454c8d67beb` passed exact push/PR CI. A narrowly scoped correction now prevents a different authenticated user from consuming another user's phone-change OTP before request ownership validation. Latest full suite: 247 integration + 384 unit = 631 passed, zero skipped, 88.49% coverage. The corrective tests/code must be committed, pushed and checked at exact head before merge; PR #6 remains open. Do not merge or begin Prompt 05. Deferred review/notification/provider owners are recorded in D-04-03.
 
-**Correction of stale state.** Earlier text in this file said PR #4 (Prompt 02)
-was open. It is **MERGED** into `main` at `5cbc8ce`. The Prompt 02 history below
-is kept as a record, but its "open" wording is superseded.
+Branch `arena/5bab5d10-mokama-v1`, based on `main` at
+`23740c5cc3af8e28fd906ca7a71b8382368ab50d`. Prompt 03 PR #5 is **MERGED**.
+Prompt 04 PR #6 is open and must not be merged yet. The initial PR head was
+`2f81e391172c0c2766a807aa7fd4a7053799eb34`; push and PR runs `48132277451` and
+`48132300359` failed strict mypy (app+scripts+tests). Commit `1d8f782` fixes the
+three test-double typing errors. On head `1d8f7829faa875c967d8032ea1772b11e25cdd27`,
+push run `48136082362` and PR run `48136089215` pass lint/types/docs/Docker/lock
+and dependency/workflow jobs but fail integration at
+`test_restricted_runtime_auth_and_refresh_replay_revoke_family`; sanitized logs
+withhold the exception and artifact/log retrieval returned EOF. Local `make
+ci-tests` passes. The audit found significant feature and security evidence gaps;
+merge is blocked. Do not begin Prompt 05 or merge PR #6.
+
+Before implementation the Prompt 03 baseline was reproduced: 609 passed,
+zero skipped, 93.04% coverage (234 integration, 375 unit). Latest local
+`make ci-tests`: 626 passed, zero skipped (244 integration, 382 unit), 87.45%
+overall coverage; auth-module combined coverage is approximately 60% (otp 72%,
+recovery 14%, router 67%, service 43%, tokens 84%). These local results do not
+replace CI; on the recorded head, all CI matrix jobs failed at mypy before tests.
+The full audit remains open; current gaps are recorded below.
+
+The authentication implementation reuses existing identity models, Base, UoW,
+Redis, settings service, security primitives and rate limiter. Migration
+`0006_auth_sessions` adds auth method and recovery cooldown fields.
+The only defined PIN shape is six numeric digits, recorded as a conservative
+assumption because Prompt 04 omitted a PIN format/length. No mock delivery is
+used in production; Arena has no real SMS adapter credentials/connectivity.
 
 ### What Prompt 03 delivers
 
@@ -62,9 +84,10 @@ then, any feature that needs real Odisha districts or blocks is blocked.
 
 ### Next steps for the next session
 
-1. Obtain a verified LGD export for Odisha (states, districts, blocks) and write
-   its manifest. Run `make import-locations DRY_RUN=1` first, then the real run.
-2. Confirm the `HOLD_BUFFER_DAYS` value (seeded as 5, flagged unverified).
-3. Prompt 04 is the next prompt. It must not start before this PR is reviewed.
+1. Complete the Prompt 04 audit and resolve the documented CI/type and
+   implementation gaps on PR #6; rerun all required gates and verify exact-head CI.
+2. Keep PR #6 open and unmerged pending owner review. Do not start Prompt 05.
+3. Prompt 03 production geography remains incomplete; the next applicable
+   geography work still requires a verified LGD export and manifest.
 
 ## Prompt 02 — schema, migrations and CI investigation (historical, MERGED)

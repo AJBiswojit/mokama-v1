@@ -1,11 +1,19 @@
 # Implementation progress
 
-## Prompt 03 — reference data (2026-12-08, active)
+## Prompt 04 — corrective authentication work (2026-12-08, in progress; merge blocked)
 
-Implementation is on `arena/8d593eb4-mokama-v1`, based on `main` at `5cbc8ce`.
-Owner approval: "PROMPT 03 APPROVED IMPLEMENTATION", with D1–D8. Prompt 02 is
-**MERGED** (PR #4); the earlier "PR #4 open" wording is superseded and corrected
-above. Prompt 04 has not begun.
+Current branch `arena/5bab5d10-mokama-v1`, based on `23740c5cc3af8e28fd906ca7a71b8382368ab50d`. PR #6 remains OPEN. Previously reviewed head `53cfca02ce8e7e9c124d7fd4a7cd5454c8d67beb` passed its push and PR CI runs. A focused final-gate correction now prevalidates phone-change request ownership before consuming the new-number OTP; its regression tests and final exact-head CI are pending. Do not merge or begin Prompt 05.
+
+- Latest full local suite after the focused changes: 247 integration + 384 unit = 631 passed, zero skipped; total coverage 88.49% (minimum 85%). PostgreSQL 16.16 and Redis 6.2.14.
+- Ruff, formatting, strict mypy (127 files), docs, Docker config, lockfile check, and pip-audit passed; Alembic check had no drift before this test-only/model-logic correction. Docker build/compose cannot run in Arena.
+- Focused verification covers provider timeout invalidation, OTP consumed before DB failure, replacement limits, independent Redis client single-use, stale provider fencing, concurrent PIN lockout/PIN-change race, proof binding/ownership, concurrent phone uniqueness, credential redaction, no-store success responses and absence of auth idempotency rows. Production SMS/CAPTCHA, handset delivery, notice/review operations remain deferred as assigned in D-04-03.
+
+
+## Prompt 03 — reference data (2026-12-08, MERGED; historical record)
+
+Prompt 03 was implemented on `arena/8d593eb4-mokama-v1` and merged as PR #5;
+its changes are present at current base `23740c5cc3af8e28fd906ca7a71b8382368ab50d`.
+Prompt 02 is also **MERGED** (PR #4). Historical implementation/evidence follows.
 
 - Migration: `0005_reference_data_contract` extends `0004_schema_integrity`. The
   Alembic chain is linear. `alembic check` reports no drift. Tables: 65 ORM tables

@@ -9,6 +9,38 @@
 
 (Add every new assumption below.)
 
+## D-04-01 — Lost-phone recovery is pending-only without an approval principal
+
+No existing authenticated support/review role or evidence workflow is available.
+The public recovery endpoints may create a request and verify control of the new
+number, but they never approve it, change the account phone, or revoke sessions.
+The 24-hour `not_before` is only a minimum cooldown, not approval. Requests expire
+after seven days; approval, old-number notice and final mutation remain deferred
+to the owning support/identity-review workflow. Synthetic evidence text is not
+independently validated, so it is not sufficient proof by itself.
+
+## D-04-02 — Provider adapter tests are synthetic, not delivery evidence
+
+Turnstile HTTP behavior is tested with a deterministic mock transport. No
+production CAPTCHA secret or SMS supplier credentials are available in Arena.
+A successful supplier response means accepted for delivery only, never handset
+delivery. Production enablement requires deployment-owned credentials,
+monitoring and verified delivery/notice workflows.
+
+## D-04-03 — Deferred recovery ownership
+
+Prompt 05 owns account/profile identity-review records and the user-facing
+review lifecycle; Prompt 06 owns the authenticated support/admin reviewer,
+approval authority, permissions and audit trail. The final phone mutation must
+be performed only by that reviewed, audited workflow. Prompt 07 owns queued
+notification delivery (including old-phone notice) through its outbox/channel
+system. Prompt 23 owns production SMS sender/template provisioning, provider
+outage runbooks and launch checks; production CAPTCHA credentials/integration
+must likewise be supplied and exercised by deployment. Arena's missing Docker
+runtime is an environment limitation; deployment image execution belongs to
+Prompt 23. No future admin or notification module is implemented in Prompt 04.
+
+
 ## V3 proposed baseline
 See V3_CHANGE_SUMMARY.md and Part M. Owner approval pending; no real payment or launch authorization implied. Record any owner-approved departure here and update canonical guide/tests together.
 
@@ -742,3 +774,29 @@ database unchanged and exits 1. No destructive reset exists.
 config enum adds `MOCK`, which is refused in production. The model enum has only
 `ESCROW` and `RECORD_ONLY`. Prompt 03 does not create a third enum and does not
 refactor either one. A test pins both member sets so any change is deliberate.
+
+# Prompt 04 authentication decisions (2026-12-08)
+
+- Prompt 04 is limited to worker/employer identity authentication. Authentication
+  does not activate roles, establish adult eligibility, complete profiles, verify
+  identity, approve employers, or establish payout readiness. Marketplace
+  authorization must re-check authoritative account/session/role state.
+- The existing identity models and a minimal forward migration `0006_auth_sessions`
+  hold session/recovery proof; PostgreSQL is authoritative. Access JWTs are
+  signed with configured key identifiers; refresh credentials rotate and are
+  protected at rest. Logout, credential changes, and replay revoke sessions.
+- OTP challenge and abuse state are Redis-backed and fail closed. Codes are
+  cryptographically random; stored challenge proofs use domain-separated HMAC.
+  Provider acceptance is not handset delivery. Provider calls happen outside DB
+  transactions; cross-system partial failures are handled without claiming
+  distributed atomicity. Arena has no production SMS provider configured.
+- PINs use Argon2id. Credential errors remain generic; failed-attempt accounting
+  is committed even when authentication fails. OTP and PIN transitions are
+  covered by integration tests using PostgreSQL and Redis.
+- Normal phone change requires verification of old and new numbers in the same
+  request and revokes sessions. Lost-phone recovery remains pending until
+  evidence/review and notice/cooldown; elapsed time alone does not approve it.
+  No administrative approval endpoint is introduced.
+- Six numeric PIN digits is a conservative implementation choice because the
+  prompt leaves PIN shape unspecified. Settings are registry-owned; current
+  registry contains 63 definitions, 62 seeded, 12 public.

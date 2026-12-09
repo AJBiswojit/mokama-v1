@@ -70,6 +70,9 @@ class User(UUIDPrimaryKey, Timestamped, Base):
     pin_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
     pin_failed_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     pin_locked_until: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    pin_recovery_required: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
     last_login_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     date_of_birth: Mapped[dt.date | None] = mapped_column(Date, nullable=True)
     adult_verified_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
@@ -248,7 +251,7 @@ class EmployerProfile(UUIDPrimaryKey, Timestamped, Base):
     user_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
     )
-    employer_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    employer_type: Mapped[str | None] = mapped_column(String(24), nullable=True)
     display_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
     contact_person_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
     contact_person_role: Mapped[str | None] = mapped_column(String(120), nullable=True)
@@ -320,7 +323,8 @@ class Consent(UUIDPrimaryKey, CreatedAt, Base):
     version: Mapped[str] = mapped_column(String(64), nullable=False)
     language: Mapped[str] = mapped_column(String(2), nullable=False)
     granted: Mapped[bool] = mapped_column(Boolean, nullable=False)
-    granted_at: Mapped[dt.datetime] = mapped_column(nullable=False)
+    # Null for an explicit pending/unaccepted placeholder; never imply grant.
+    granted_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     withdrawn_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     ip_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     user_agent: Mapped[str | None] = mapped_column(String(512), nullable=True)
@@ -332,6 +336,7 @@ class AuthSession(UUIDPrimaryKey, CreatedAt, Base):
         Index("ix_auth_sessions_user_id", "user_id"),
         Index("ix_auth_sessions_family_id", "family_id"),
         Index("ix_auth_sessions_expires_at", "expires_at"),
+        CheckConstraint("auth_method IN ('otp', 'pin')", name="auth_method_valid"),
     )
 
     user_id: Mapped[uuid.UUID] = mapped_column(
@@ -342,6 +347,7 @@ class AuthSession(UUIDPrimaryKey, CreatedAt, Base):
     device_label: Mapped[str | None] = mapped_column(String(128), nullable=True)
     ip_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     user_agent: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    auth_method: Mapped[str] = mapped_column(String(8), nullable=False, server_default="otp")
     issued_at: Mapped[dt.datetime] = mapped_column(nullable=False, server_default=text("now()"))
     expires_at: Mapped[dt.datetime] = mapped_column(nullable=False)
     last_activity_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
@@ -527,6 +533,9 @@ class PhoneChangeRequest(UUIDPrimaryKey, Timestamped, Base):
         ForeignKey("admin_users.id", ondelete="RESTRICT"), nullable=True
     )
     expires_at: Mapped[dt.datetime] = mapped_column(nullable=False)
+    not_before: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    new_phone_verified_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    notice_sent_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     completed_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 

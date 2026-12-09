@@ -25,7 +25,7 @@ Equivalent to `.venv/bin/python scripts/seed_reference.py`. It seeds:
 - 15 trades and 10 employer categories from Appendix B, keyed by stable slugs.
   Hindi names are supplied as machine translations and are `unreviewed`. Odia
   names are NULL and marked `missing`.
-- 58 settings from the registry with their defaults.
+- 62 settings from the registry with their defaults.
 
 Rules:
 

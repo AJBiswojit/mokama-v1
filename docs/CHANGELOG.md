@@ -1,5 +1,28 @@
 # Changelog
 
+## Prompt 04 — corrective authentication work (2026-12-08, in progress)
+
+- Fixed the restricted-runtime test DSN: SQLAlchemy's display string masks a
+  password; rendered the synthetic test-only DSN with the password for the
+  actual runtime connection. Added assertions that the connected role is
+  `mokama_app`, has no elevated role attributes and owns neither `public` nor
+  `auth_sessions`.
+- Added incomplete worker/employer profile creation and explicitly pending,
+  unaccepted, role-scoped terms/privacy consent placeholders. Minimal nullable
+  schema relaxations in the unmerged `0006_auth_sessions` migration allow these
+  placeholders without fabricated profile details or consent grants.
+- Added durable OTP-required PIN state after five failures; correct-purpose OTP
+  reset is now required and recent OTP session is rechecked transactionally
+  before PIN set. Added per-route auth rate limits, OTP reset and phone recovery
+  cases, configured Turnstile verification boundary, and public pending-only
+  lost-phone recovery that does not change identity without later review.
+- Added real PostgreSQL/Redis tests for OTP consumption after database failure,
+  independent-client OTP consumption, dual-role placeholders, PIN reset, normal
+  phone change/revocation, pending lost-phone state, and concurrent refresh/replay
+  and session ownership transitions. Full corrective validation and exact-head CI
+  remain outstanding; production SMS/CAPTCHA and old-number notice delivery
+  require external provider configuration.
+
 ## Prompt 03 — reference data (2026-12-08, implemented)
 
 - Migration `0005_reference_data_contract` (head): nullable Hindi and Odia names
@@ -7,7 +30,7 @@
   geography; `settings` key format; runtime role read-only for reference data and
   settings. Downgrade refuses instead of discarding data. See
   `docs/SCHEMA_INVENTORY.md`.
-- Typed settings registry (59 entries, 58 seeded, 12 public). Settings service
+- Typed settings registry (63 entries, 62 seeded, 12 public). Settings service
   with a 60 s monotonic TTL, coalesced refresh, Redis invalidation on
   `mokama:settings:invalidate` published after commit, a reconnecting listener
   cancelled in lifespan, and fail-closed reads on database failure.
@@ -283,3 +306,18 @@ statements)**. mypy: 81 files, declared scope.
   `mokama_test`; CI creates `mokama_migrations_test`, and
   `MIGRATION_TEST_DATABASE_URL` supports environments without `CREATEDB`.
 - CI asserts PostgreSQL 16 and Redis 7 at runtime instead of trusting image tags.
+
+## Prompt 04 — authentication (2026-12-08, implementation in progress)
+
+- Reproduced the Prompt 03 baseline (609 passed, 0 skipped, 93.04% coverage) on
+  PostgreSQL 16.16/Redis 6.2.14 before changes.
+- Added user authentication routes and services using existing identity/session
+  models, UoW, Redis, settings service and security primitives.
+- Added Redis atomic OTP challenge/cap/cooldown/consume scripts, HMAC binding,
+  provider interface and explicit fail-closed production behavior.
+- Added access JWT validation, hashed rotating refresh sessions, PIN controls,
+  logout/session management and phone-change/recovery state.
+- Added forward migration `0006_auth_sessions` for OTP/PIN session
+  proof and lost-phone recovery cooldown; no new tables.
+- Added integration coverage for real Redis atomic OTP behavior and persisted PIN
+  lockout after an unsuccessful API response. Full Prompt 04 gates are pending.

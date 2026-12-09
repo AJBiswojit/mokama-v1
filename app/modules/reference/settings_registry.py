@@ -741,6 +741,48 @@ REGISTRY: Final[tuple[SettingDef, ...]] = (
         maximum=1000,
         gating=True,
     ),
+    _int(
+        "OTP_SENDS_PER_DAY_PER_DEVICE",
+        200,
+        unit="count",
+        description="OTP sends allowed per untrusted device label per day.",
+        owner="04",
+        minimum=1,
+        maximum=5000,
+        gating=True,
+    ),
+    # Prompt 04 does not specify PIN shape/length. Six numeric digits is the
+    # conservative selected policy; keep it typed and operator-visible.
+    _int(
+        "PIN_LENGTH",
+        6,
+        unit="digits",
+        description="Required numeric PIN length for worker/employer authentication.",
+        owner="04",
+        minimum=6,
+        maximum=6,
+        gating=True,
+    ),
+    _int(
+        "PIN_MAX_FAILURES",
+        5,
+        unit="count",
+        description="PIN failures before OTP-required cooldown.",
+        owner="04",
+        minimum=5,
+        maximum=5,
+        gating=True,
+    ),
+    _int(
+        "PIN_LOCKOUT_SECONDS",
+        900,
+        unit="seconds",
+        description="PIN cooldown after the specified consecutive failures.",
+        owner="04",
+        minimum=900,
+        maximum=900,
+        gating=True,
+    ),
     # --- Notifications ----------------------------------------------------------
     SettingDef(
         key="QUIET_HOURS",

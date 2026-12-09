@@ -126,8 +126,8 @@ def _looks_like_default_secret(value: str) -> bool:
     )
 
 
-#: Provider values that print or simulate an effect instead of delivering it.
-CONSOLE_PROVIDERS: frozenset[str] = frozenset({"console"})
+#: Provider values that cannot confirm real production SMS delivery.
+CONSOLE_PROVIDERS: frozenset[str] = frozenset({"console", "fake", "mock", "disabled", "none", ""})
 DISABLED_PROVIDERS: frozenset[str] = frozenset({"disabled", "fake", "mock", "none", ""})
 
 #: Private aliases used inside the validator (kept short for line length).
@@ -188,9 +188,8 @@ class Settings(BaseSettings):
     max_upload_mb: int = Field(default=10, ge=1, le=100)
 
     # --- OTP delivery (Part C5) --------------------------------------------
-    #: ``console`` prints the OTP to the log in dev/test; ``real`` uses the SMS
-    #: provider and is required for production. No provider is called in
-    #: Prompt 01 - these are configuration only.
+    #: Production must select an explicitly configured real adapter. The
+    #: development default is not a provider implementation and never logs codes.
     sms_provider: str = "console"
     sms_api_key: SecretStr | None = None
     whatsapp_provider: str = "disabled"
@@ -416,13 +415,12 @@ class Settings(BaseSettings):
             )
 
         # --- C5 variables that become reachable in Prompt 01 --------------
-        # Part C5 marks SMS_PROVIDER as console/real. ``console`` writes the
-        # OTP to the process log, which in production hands every operator the
-        # ability to impersonate any user, so it must not start there.
+        # Test/dev adapters are never a production delivery guarantee. The
+        # auth module also defaults to an unavailable sender rather than fallback.
         if self.sms_provider.strip().lower() in _CONSOLE_PROVIDERS:
             problems.append(
-                "SMS_PROVIDER must be a real provider in production; "
-                f"{self.sms_provider!r} logs one-time codes"
+                "SMS_PROVIDER must name a real delivery adapter in production; "
+                "console, mock and disabled providers are forbidden"
             )
 
         if self.storage_backend is StorageBackend.S3 and not self.s3_bucket:
