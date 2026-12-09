@@ -125,9 +125,16 @@ async def test_restricted_runtime_auth_and_refresh_replay_revoke_family(
         app.state.redis = redis_client
         app.state.settings_service = _SettingsService()
         app.state.rate_limiter = RateLimiter(SlidingWindowLimiter(redis_client), settings)
-        transport = httpx.ASGITransport(
-            app=app, client=(f"203.0.113.{uuid.uuid4().int % 240 + 1}", 2345)
+        # A unique IPv6 test peer avoids reusing the same fail-closed Redis IP
+        # counter when chained integration and full gates execute minutes apart.
+        import ipaddress
+
+        test_peer = str(
+            ipaddress.IPv6Address(
+                0x20010DB8000000000000000000000000 | (uuid.uuid4().int & ((1 << 96) - 1))
+            )
         )
+        transport = httpx.ASGITransport(app=app, client=(test_peer, 2345))
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             login = await client.post(
                 "/api/v1/auth/pin/login", json={"phone": phone, "pin": "864209"}
