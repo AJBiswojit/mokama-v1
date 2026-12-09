@@ -32,44 +32,79 @@ def issue_access(
     roles: list[str],
     now: dt.datetime,
 ) -> str:
-    if not settings.jwt_secrets:
+    return issue_domain_access(
+        settings.jwt_secrets,
+        user_id,
+        session_id,
+        now,
+        ISSUER,
+        AUDIENCE,
+        "access",
+        settings.access_ttl_seconds,
+        roles,
+    )
+
+
+def issue_domain_access(
+    keys: list[str],
+    subject: uuid.UUID,
+    session_id: uuid.UUID,
+    now: dt.datetime,
+    issuer: str,
+    audience: str,
+    purpose: str,
+    ttl: int,
+    roles: list[str] | None = None,
+) -> str:
+    if not keys:
         raise ServiceUnavailable(details={"reason": "jwt_signing_keys_unavailable"})
-    kid = _key_id(settings.jwt_secrets[0])
+    kid = _key_id(keys[0])
     return jwt.encode(
         {
-            "sub": str(user_id),
+            "sub": str(subject),
             "sid": str(session_id),
-            "roles": roles,
-            "typ": "access",
-            "iss": ISSUER,
-            "aud": AUDIENCE,
+            **({"roles": roles} if roles is not None else {}),
+            "typ": purpose,
+            "iss": issuer,
+            "aud": audience,
             "iat": int(now.timestamp()),
             "nbf": int(now.timestamp()),
-            "exp": int((now + dt.timedelta(seconds=settings.access_ttl_seconds)).timestamp()),
+            "exp": int((now + dt.timedelta(seconds=ttl)).timestamp()),
         },
-        settings.jwt_secrets[0],
+        keys[0],
         algorithm=ALGORITHM,
         headers={"kid": kid, "typ": "JWT"},
     )
 
 
 def decode_access(settings: Settings, token: str, *, now: dt.datetime) -> dict[str, Any]:
+    return decode_domain_access(settings.jwt_secrets, token, now, ISSUER, AUDIENCE, "access")
+
+
+def decode_domain_access(
+    keys: list[str],
+    token: str,
+    now: dt.datetime,
+    issuer: str,
+    audience: str,
+    purpose: str,
+) -> dict[str, Any]:
     try:
         header = jwt.get_unverified_header(token)
         kid = header.get("kid")
         if header.get("alg") != ALGORITHM or not isinstance(kid, str):
             raise InvalidTokenError("invalid key metadata")
-        if not settings.jwt_secrets:
+        if not keys:
             raise InvalidTokenError("missing keys")
-        matched_keys = [key for key in settings.jwt_secrets if _key_id(key) == kid]
+        matched_keys = [key for key in keys if _key_id(key) == kid]
         if len(matched_keys) != 1:
             raise InvalidTokenError("unknown or ambiguous key id")
         claims = jwt.decode(
             token,
             matched_keys[0],
             algorithms=[ALGORITHM],
-            issuer=ISSUER,
-            audience=AUDIENCE,
+            issuer=issuer,
+            audience=audience,
             options={
                 "require": ["sub", "sid", "typ", "iss", "aud", "iat", "nbf", "exp"],
                 # The injected Clock is the authoritative time source for this service.
@@ -79,9 +114,11 @@ def decode_access(settings: Settings, token: str, *, now: dt.datetime) -> dict[s
             },
             leeway=0,
         )
-        if claims.get("typ") != "access":
+        if claims.get("typ") != purpose or claims.get("aud") != audience:
             raise InvalidTokenError("wrong token type")
         # Explicitly reject future issued-at and not-before even if library options change.
+        if any(type(claims[name]) is not int for name in ("iat", "nbf", "exp")):
+            raise InvalidTokenError("invalid time claims")
         current = int(now.timestamp())
         if int(claims["iat"]) > current or int(claims["nbf"]) > current:
             raise InvalidTokenError("token is not yet valid")

@@ -12,6 +12,7 @@ from sqlalchemy import select
 
 from app.core.errors import Forbidden, ServiceUnavailable, Unauthorized
 from app.core.i18n import parse_accept_language
+from app.core.identity_crypto import IdentityCipher
 from app.core.ratelimit import DEFAULT_POLICIES, client_ip
 from app.core.security import hmac_sha256
 from app.core.uow import UnitOfWork
@@ -199,6 +200,9 @@ def _phone_service(request: Request) -> PhoneChangeService:
             settings.otp_hmac_secret.get_secret_value(),
             request.app.state.clock,
             request.app.state.settings_service,
+            IdentityCipher(settings.identity_encryption_keys)
+            if settings.identity_encryption_keys
+            else None,
         )
         request.app.state.phone_change_service = service
     return service

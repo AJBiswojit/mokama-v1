@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import uuid
+from base64 import urlsafe_b64encode
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ from app.core.clock import FrozenClock
 from app.core.config import Settings
 from app.core.db import create_sessionmaker
 from app.core.errors import Conflict, Unauthorized, ValidationFailed
+from app.core.identity_crypto import IdentityCipher
 from app.core.uow import UnitOfWork
 from app.db.models.identity import PhoneChangeRequest, RecoveryEvidence, User
 from app.main import create_app
@@ -46,7 +48,15 @@ async def test_recovery_evidence_is_bound_to_one_request_and_one_owner(
     sessions = create_sessionmaker(engine)
     clock = FrozenClock(dt.datetime(2026, 12, 9, 18, tzinfo=dt.UTC))
     secret = "synthetic-recovery-secret" * 3
-    recovery = PhoneChangeService(sessions, UnusedOTP(), secret, clock, None)  # type: ignore[arg-type]
+    cipher = IdentityCipher([urlsafe_b64encode(bytes(range(32))).decode()])
+    recovery = PhoneChangeService(
+        sessions,
+        UnusedOTP(),  # type: ignore[arg-type]
+        secret,
+        clock,
+        None,
+        cipher,
+    )
     storage = LocalStorage(secret, tmp_path)
     files = FileService(sessions, clock, test_settings, storage, Scanner())
     user_id, other_id, first_id, second_id = (uuid.uuid4() for _ in range(4))
@@ -138,6 +148,11 @@ async def test_recovery_evidence_is_bound_to_one_request_and_one_owner(
             assert link.user_id == user_id and link.file_id == file_id
             assert row.state == "under_review" and row.new_phone_verified_at is not None
             assert owner.phone_e164 == "+916000000011"
+            assert row.encrypted_explanation is not None
+            assert "old handset" not in row.encrypted_explanation
+            assert cipher.decrypt(
+                row.encrypted_explanation, f"recovery-explanation:{first_id}"
+            ) == ("The old handset is no longer available.")
         app = create_app(test_settings)
         app.state.auth_service = AuthService(
             sessionmaker=sessions,

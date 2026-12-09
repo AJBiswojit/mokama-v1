@@ -452,6 +452,19 @@ class AdminUser(UUIDPrimaryKey, Timestamped, Base):
     failed_login_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     locked_until: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     last_login_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    last_totp_step: Mapped[int | None] = mapped_column(nullable=True)
+    challenges: Mapped[dict[str, dict[str, object]]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    bootstrap_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    bootstrap_expires_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    linked_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT", use_alter=True), nullable=True, unique=True
+    )
+    review_identity_attested: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    credential_generation: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
 
 
 class AdminSession(UUIDPrimaryKey, CreatedAt, Base):
@@ -476,6 +489,7 @@ class AdminSession(UUIDPrimaryKey, CreatedAt, Base):
     rotated_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     revoked_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     revoke_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    recent_totp_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
 
 
 class ApprovalRequest(UUIDPrimaryKey, Timestamped, Base):
@@ -541,6 +555,7 @@ class ProfileChangeRequest(UUIDPrimaryKey, Timestamped, Base):
         ForeignKey("admin_users.id", ondelete="RESTRICT"), nullable=True
     )
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    baseline_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class AdminActionApproval(UUIDPrimaryKey, Timestamped, Base):
@@ -570,6 +585,10 @@ class AdminActionApproval(UUIDPrimaryKey, Timestamped, Base):
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     approved_payload: Mapped[dict[str, object] | None] = mapped_column(JSONB, nullable=True)
+    executed_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("admin_users.id", ondelete="RESTRICT"), nullable=True
+    )
+    executed_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
 
 
 class PhoneChangeRequest(UUIDPrimaryKey, Timestamped, Base):
@@ -599,6 +618,12 @@ class PhoneChangeRequest(UUIDPrimaryKey, Timestamped, Base):
     notice_sent_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     completed_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    recovery_path: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    old_identity_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    encrypted_explanation: Mapped[str | None] = mapped_column(Text, nullable=True)
+    encrypted_decision_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    decision_code: Mapped[str | None] = mapped_column(String(48), nullable=True)
+    review_evidence_ids: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
 
 
 __all__ = [

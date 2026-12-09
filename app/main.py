@@ -16,8 +16,9 @@ import contextlib
 from collections.abc import AsyncIterator
 from typing import Final
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.base import RequestResponseEndpoint
 
 from app.api.health import API_VERSION
 from app.api.health import router as health_router
@@ -31,6 +32,9 @@ from app.core.logging import configure_logging, get_logger
 from app.core.ratelimit import RateLimiter
 from app.core.redis import SlidingWindowLimiter, create_redis
 from app.core.request_context import RequestContextMiddleware
+from app.modules.admin_auth.credentials import HashSlots
+from app.modules.admin_auth.router import router as admin_auth_router
+from app.modules.admin_console.router import router as admin_console_router
 from app.modules.auth.router import router as auth_router
 from app.modules.reference.settings_service import SettingsService
 from app.modules.users.file_router import router as files_router
@@ -69,6 +73,14 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     )
     app.state.settings = settings
     app.state.clock = clock
+    app.state.admin_hash_slots = HashSlots()
+
+    @app.middleware("http")
+    async def admin_no_store(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        response = await call_next(request)
+        if request.url.path.startswith("/api/v1/admin/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     @contextlib.asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -123,6 +135,8 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     register_exception_handlers(app)
     app.include_router(health_router)
     app.include_router(reference_router, prefix="/api/v1")
+    app.include_router(admin_auth_router, prefix="/api/v1")
+    app.include_router(admin_console_router, prefix="/api/v1")
     app.include_router(auth_router, prefix="/api/v1")
     app.include_router(users_router, prefix="/api/v1")
     app.include_router(files_router, prefix="/api/v1")

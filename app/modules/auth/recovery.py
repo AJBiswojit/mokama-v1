@@ -11,6 +11,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.errors import Conflict, Unauthorized, ValidationFailed
+from app.core.identity_crypto import IdentityCipher
 from app.core.security import constant_time_compare, hmac_sha256, mask_phone
 from app.core.uow import UnitOfWork
 from app.db.models.identity import AuthSession, File, PhoneChangeRequest, RecoveryEvidence, User
@@ -27,6 +28,11 @@ def _safe_recovery_text(value: str) -> bool:
     )
 
 
+def recovery_old_identity(secret: str, user: User) -> str:
+    verified = user.phone_verified_at.isoformat() if user.phone_verified_at else "unverified"
+    return hmac_sha256(secret, f"old-phone:{user.id}:{user.phone_e164}:{verified}")
+
+
 class PhoneChangeService:
     def __init__(
         self,
@@ -35,12 +41,14 @@ class PhoneChangeService:
         secret: str,
         clock: Any,
         settings_service: Any,
+        cipher: IdentityCipher | None = None,
     ):
         self.sessionmaker = sessionmaker
         self.otp = otp
         self.secret = secret
         self.clock = clock
         self.settings_service = settings_service
+        self.cipher = cipher
 
     async def start(
         self,
@@ -83,7 +91,7 @@ class PhoneChangeService:
                 .scalars()
                 .first()
             )
-            if existing:
+            if existing or user.phone_e164 == target:
                 raise Conflict(details={"reason": "phone_change_pending"})
             row = PhoneChangeRequest(
                 id=request_id,
@@ -94,10 +102,16 @@ class PhoneChangeService:
                 expires_at=self.clock.now()
                 + (dt.timedelta(days=7) if lost_old else dt.timedelta(hours=24)),
                 not_before=(self.clock.now() + dt.timedelta(hours=24)) if lost_old else None,
-                # Legacy text is not identity evidence. Retain older records,
-                # but never persist unstructured proof on new requests.
-                reason="lost_old_phone; awaiting_documents" if lost_old else None,
+                recovery_path="lost_phone" if lost_old else None,
+                old_identity_hash=recovery_old_identity(self.secret, user) if lost_old else None,
+                reason="lost_phone_evidence:awaiting_documents" if lost_old else None,
             )
+            if lost_old and self.cipher is not None and evidence is not None:
+                row.encrypted_explanation = self.cipher.encrypt(
+                    evidence.strip(), f"recovery-explanation:{request_id}"
+                )
+                row.reason = "lost_phone_evidence:explanation_recorded"
+
             uow.session.raw.add(row)
             await uow.session.flush()
             current_phone = user.phone_e164
@@ -150,8 +164,7 @@ class PhoneChangeService:
         device: str,
     ) -> dict[str, str]:
         """Create only a pending recovery request; never change identity here."""
-        # Legacy evidence field is never treated as proof. Structured documents
-        # are submitted only after new-phone verification using a scoped capability.
+        # An encrypted explanation is not proof. Structured evidence follows verified OTP.
         if not _safe_recovery_text(evidence):
             raise ValidationFailed(details={"reason": "unsupported_recovery_explanation"})
         account_phone = normalize_phone(account_phone)
@@ -181,6 +194,11 @@ class PhoneChangeService:
                     )
                 ).scalar_one_or_none()
                 if pending is None:
+                    explanation = (
+                        self.cipher.encrypt(evidence.strip(), f"recovery-explanation:{request_id}")
+                        if self.cipher is not None
+                        else None
+                    )
                     uow.session.raw.add(
                         PhoneChangeRequest(
                             id=request_id,
@@ -190,7 +208,12 @@ class PhoneChangeService:
                             state="under_review",
                             expires_at=self.clock.now() + dt.timedelta(days=7),
                             not_before=self.clock.now() + dt.timedelta(hours=24),
-                            reason="lost_phone_evidence:awaiting_documents",
+                            reason="lost_phone_evidence:explanation_recorded"
+                            if explanation
+                            else "lost_phone_evidence:awaiting_documents",
+                            encrypted_explanation=explanation,
+                            recovery_path="lost_phone",
+                            old_identity_hash=recovery_old_identity(self.secret, user),
                         )
                     )
         return {
@@ -250,6 +273,8 @@ class PhoneChangeService:
             ).scalar_one_or_none()
             if row is not None and row.new_phone_verified_at is None:
                 row.new_phone_verified_at = self.clock.now()
+                if self.cipher is not None:
+                    row.encrypted_target = self.cipher.encrypt(target, f"recovery-target:{row.id}")
                 return self._recovery_capability(row)
         return None  # Unknown account: do not disclose account existence.
 
@@ -371,7 +396,14 @@ class PhoneChangeService:
                 raise Unauthorized()
             if row.reason != "lost_phone_evidence:awaiting_documents":
                 raise Conflict(details={"reason": "explanation_already_recorded"})
-            row.reason = "lost_phone_evidence:explanation:" + explanation.strip()
+            if self.cipher is None:
+                from app.core.errors import ServiceUnavailable
+
+                raise ServiceUnavailable()
+            row.encrypted_explanation = self.cipher.encrypt(
+                explanation.strip(), f"recovery-explanation:{row.id}"
+            )
+            row.reason = "lost_phone_evidence:explanation_recorded"
 
     async def confirm_old(
         self,

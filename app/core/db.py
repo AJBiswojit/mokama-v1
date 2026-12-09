@@ -62,6 +62,7 @@ def create_engine(settings: Settings) -> AsyncEngine:
         pool_timeout=settings.db_pool_timeout_seconds,
         pool_pre_ping=True,
         echo=False,
+        hide_parameters=True,
         connect_args={"timeout": settings.db_connect_timeout_seconds},
     )
 
