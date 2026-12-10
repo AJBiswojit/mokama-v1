@@ -268,6 +268,21 @@ class Settings(BaseSettings):
     notification_retry_max_seconds: int = Field(default=900, ge=30, le=900)
     notification_claim_lease_seconds: int = Field(default=120, ge=30, le=900)
 
+    # --- Scheduler (Prompt 09 deadline engine) ----------------------------
+    #: Binding Part E11 cadence: tick every 15 seconds, claim at most 50 due
+    #: rows, hold each claim for 2 minutes, and give up after 6 attempts.
+    #: The maxima are contract bounds: they may be lowered for tests but never
+    #: raised above the approved values.
+    scheduler_poll_seconds: int = Field(default=15, ge=1, le=15)
+    scheduler_batch_size: int = Field(default=50, ge=1, le=50)
+    scheduler_lease_seconds: int = Field(default=120, ge=5, le=120)
+    scheduler_max_attempts: int = Field(default=6, ge=1, le=6)
+    #: ``/readyz`` fails when the scheduler heartbeat is older than 60 seconds
+    #: (binding Part E11 step 7).
+    scheduler_heartbeat_max_age_seconds: int = Field(default=60, ge=10, le=600)
+    #: Heartbeat keys expire so a dead worker cannot look alive forever.
+    scheduler_heartbeat_ttl_seconds: int = Field(default=120, ge=30, le=600)
+
     # --- Pagination (Prompt 01 infrastructure) ----------------------------
     pagination_cursor_ttl_seconds: int = Field(default=24 * 60 * 60, gt=0)
     pagination_default_limit: int = Field(default=20, ge=1, le=100)

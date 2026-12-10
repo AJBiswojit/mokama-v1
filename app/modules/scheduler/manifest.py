@@ -1,0 +1,726 @@
+"""Complete binding timer manifest (Part M2 ``timer_manifest`` code registry).
+
+Every action type from Part E11 and the additional Part M8 registry appears
+here exactly once, with its owner, entity, typed minimal payload, durable
+identity scope, due rule, timezone, prerequisites, outcome, cancellation rule,
+retry contract, notification/audit obligations and current readiness.
+
+Implemented entries have a handler in the production registry
+(:mod:`app.modules.scheduler.handlers`); all other entries are manifest-only
+and can never be scheduled or executed until their owning prompt registers a
+real handler. No placeholder ever returns success for an unavailable business
+operation. Future prompts activate only their own timers.
+
+Durable logical identity formats (Part M8 section 6):
+
+* business actions: ``{ACTION_TYPE}:{entity_type}:{entity_id}:v{generation}``
+* recurring maintenance: ``{ACTION_TYPE}:daily:{IST local date}:v{generation}``
+
+The due-time rules below are the binding business deadlines: a retry moves the
+execution ``run_at`` but never rewrites the original business deadline
+(``original_run_at``).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from pydantic import BaseModel, Field
+
+
+class EmptyPayload(BaseModel):
+    """No payload: the durable identity and entity reference carry all context."""
+
+
+class ApprovalSlaPayload(BaseModel):
+    """Revalidation context for the approval queue SLA handlers."""
+
+    submitted_at: str = Field(description="ISO timestamp of the original submission")
+
+
+@dataclass(frozen=True, slots=True)
+class RecurrenceSpec:
+    """Daily recurrence in Asia/Kolkata with bounded catch-up (decision a)."""
+
+    ist_time: str
+    catch_up: str = "latest_due_occurrence_only"
+
+
+@dataclass(frozen=True, slots=True)
+class TimerSpec:
+    action_type: str
+    owner_prompt: str
+    entity_type: str
+    payload_model: type[BaseModel]
+    identity_scope: str
+    due_rule: str
+    timezone: str
+    prerequisites: str
+    outcome: str
+    cancellation: str
+    retry_contract: str
+    notifications_audit: str
+    readiness: str
+    recurrence: RecurrenceSpec | None = None
+
+
+DEFAULT_RETRY = "6 durable claims; backoff 30s/2m/10m/1h/1h after failures 1-5 (E11)"
+BUSINESS_CANCEL = "cancelled by the superseding business transition while pending"
+UTC_TIME = "UTC (timestamptz); business-local times in Asia/Kolkata"
+
+
+def _business(
+    action_type: str,
+    owner: str,
+    entity: str,
+    due: str,
+    prerequisites: str,
+    outcome: str,
+    notifications: str,
+    *,
+    payload: type[BaseModel] = EmptyPayload,
+    cancellation: str = BUSINESS_CANCEL,
+    readiness: str = "future",
+) -> TimerSpec:
+    return TimerSpec(
+        action_type=action_type,
+        owner_prompt=owner,
+        entity_type=entity,
+        payload_model=payload,
+        identity_scope=f"{action_type}:<entity>:<entity_id>:v<generation>",
+        due_rule=due,
+        timezone=UTC_TIME,
+        prerequisites=prerequisites,
+        outcome=outcome,
+        cancellation=cancellation,
+        retry_contract=DEFAULT_RETRY,
+        notifications_audit=notifications,
+        readiness=readiness,
+    )
+
+
+def _recurring(
+    action_type: str,
+    owner: str,
+    ist_time: str,
+    outcome: str,
+    notifications: str,
+    *,
+    readiness: str = "future",
+    prerequisites: str = "occurrence not already materialized in any lifecycle state",
+) -> TimerSpec:
+    return TimerSpec(
+        action_type=action_type,
+        owner_prompt=owner,
+        entity_type="recurring_occurrence",
+        payload_model=EmptyPayload,
+        identity_scope=f"{action_type}:daily:<IST local date>:v<generation>",
+        due_rule=f"daily {ist_time} Asia/Kolkata; catch-up: latest due occurrence only",
+        timezone="Asia/Kolkata business date; stored UTC",
+        prerequisites=prerequisites,
+        outcome=outcome,
+        cancellation="cancelled when the owning maintenance feature is withdrawn",
+        retry_contract=DEFAULT_RETRY,
+        notifications_audit=notifications,
+        readiness=readiness,
+        recurrence=RecurrenceSpec(ist_time=ist_time),
+    )
+
+
+MANIFEST: tuple[TimerSpec, ...] = (
+    # ---- Part E11 timers -------------------------------------------------
+    _business(
+        "REQUEST_EXPIRE",
+        "12",
+        "job_request",
+        "min(sent_at + 10 minutes, job start) (Part M1)",
+        "request still awaiting response; now >= expires_at means expired even if late",
+        "expire request, honour unchanged, reopen job",
+        "request_expired notification via outbox; job_status audit event",
+    ),
+    _business(
+        "FUNDING_WINDOW_EXPIRE",
+        "14",
+        "funding_obligation",
+        "min(accepted_at + 2 hours, job start - 15 minutes) (Part M1)",
+        "ESCROW payment mode only (never RECORD_ONLY); funding predicate still unmet",
+        "release worker reservation, employer funding_missed (-2), reopen job",
+        "funding_expired notification; honour event via engine; audit",
+    ),
+    _business(
+        "FUNDING_REMINDER",
+        "14",
+        "funding_obligation",
+        "accepted_at + 1 hour",
+        "ESCROW mode; obligation still unfunded",
+        "remind employer",
+        "funding_reminder notification via outbox",
+    ),
+    _business(
+        "ARRIVAL_AUTO_CONFIRM",
+        "15",
+        "work_unit",
+        "arrival_marked_at + 30 minutes",
+        "arrival recorded, employer confirmation still pending; arrival protections apply",
+        "auto-confirm arrival",
+        "arrival_auto_confirmed notification; work event audit",
+    ),
+    _business(
+        "NO_SHOW_REMINDER",
+        "15",
+        "work_unit",
+        "shift_start + 2 hours",
+        "shift started, neither arrival nor no-fault exception recorded",
+        "remind both parties",
+        "no_show_reminder notification via outbox",
+    ),
+    _business(
+        "NO_SHOW_DECLARE",
+        "15",
+        "work_unit",
+        "min(shift_start + 4 hours, shift_end) (binding cutoff)",
+        "no arrival by cutoff; no-fault exceptions (emergency, connectivity, unsafe "
+        "workplace) and arrival protections block declaration; evidence/eligibility "
+        "required before honour effect",
+        "mark no-show, refund day",
+        "no_show_declared notification; honour event only with eligible evidence; audit",
+    ),
+    _business(
+        "APPROVAL_REMINDER_12H",
+        "15",
+        "work_unit",
+        "work_finished_at + 12 hours",
+        "work submitted for review, employer not yet decided",
+        "remind employer",
+        "approval_reminder notification via outbox",
+    ),
+    _business(
+        "APPROVAL_REMINDER_22H",
+        "15",
+        "work_unit",
+        "work_finished_at + 22 hours",
+        "work submitted for review, employer not yet decided",
+        "remind employer",
+        "approval_reminder notification via outbox",
+    ),
+    _business(
+        "AUTO_APPROVE",
+        "15",
+        "work_unit",
+        "work_finished_at + 24 hours",
+        "work submitted for review, employer still silent; uses the module state machine",
+        "approve and release",
+        "work_auto_approved notification; employer_silent_review honour event; audit",
+    ),
+    _business(
+        "WAGE_PROPOSAL_EXPIRE",
+        "15/16",
+        "wage_proposal",
+        "proposal_sent_at + 24 hours",
+        "proposal still pending decision",
+        "expire proposal",
+        "wage_proposal_decided notification (expired)",
+    ),
+    _business(
+        "DISPUTE_RESPONSE_DUE",
+        "17",
+        "dispute",
+        "raised_at + 24 hours",
+        "dispute open, response not yet filed",
+        "mark response overdue",
+        "dispute_response_due notification; dispute audit",
+    ),
+    _business(
+        "DISPUTE_SLA_24H",
+        "17",
+        "dispute",
+        "raised_at + 24 hours",
+        "dispute unresolved",
+        "admin reminder",
+        "dispute_sla_24h admin alert; audit",
+    ),
+    _business(
+        "DISPUTE_SLA_48H",
+        "17",
+        "dispute",
+        "raised_at + 48 hours",
+        "dispute unresolved",
+        "overdue flag, admin reminder",
+        "dispute_sla_48h admin alert; audit",
+    ),
+    _business(
+        "DISPUTE_SLA_72H",
+        "17",
+        "dispute",
+        "raised_at + 72 hours",
+        "dispute unresolved",
+        "escalate",
+        "dispute_overdue admin alert; audit",
+    ),
+    _business(
+        "HOLD_EXPIRY_WARNING",
+        "14",
+        "escrow_tranche",
+        "hold_until - 24 hours",
+        "tranche still held; hold_until set",
+        "warn admin and employer",
+        "hold_expiry_warning notification; admin alert; audit",
+    ),
+    _business(
+        "TRANCHE_FUNDING_EXPIRE",
+        "13",
+        "funding_order",
+        "order_created_at + 30 minutes",
+        "payment order still unpaid",
+        "expire unpaid payment order",
+        "payment_failed_needs_action notification; payment event audit",
+    ),
+    _business(
+        "TRANCHE_STUCK_CHECK",
+        "14",
+        "escrow_tranche",
+        "release/refund started + 30 minutes",
+        "tranche still in RELEASING/REFUNDING",
+        "alert and retry via the payment module state machine",
+        "stuck_payment admin alert; audit",
+    ),
+    _business(
+        "JOB_EXPIRE",
+        "10",
+        "job",
+        "end of the job start date in Asia/Kolkata, or posted + 30 days",
+        "job still open",
+        "expire open job",
+        "job_cancelled notification (expired); job_status audit event",
+    ),
+    _business(
+        "APPROVAL_QUEUE_SLA_20H",
+        "05/06",
+        "approval_request",
+        "submitted_at + 20 hours",
+        "approval request still in 'submitted'; original submission deadline verified",
+        "authorized administrative reminder (approval_overdue class)",
+        "admin-only alert + mandatory audit (approval_sla.reminder)",
+        payload=ApprovalSlaPayload,
+        readiness="implemented",
+    ),
+    _business(
+        "APPROVAL_QUEUE_SLA_24H",
+        "05/06",
+        "approval_request",
+        "submitted_at + 24 hours (= due_at)",
+        "approval request still in 'submitted'; read-time overdue computation preserved",
+        "authorized administrative overdue alert",
+        "admin-only alert + mandatory audit (approval_sla.overdue)",
+        payload=ApprovalSlaPayload,
+        readiness="implemented",
+    ),
+    # ---- Recurring maintenance (Prompt 09 owns engine and current handlers) --
+    _recurring(
+        "OTP_LOG_PURGE",
+        "09",
+        "02:00",
+        "delete otp_events older than 30 days (Part J4); bounded batches; "
+        "authentication state untouched",
+        "audit summary; no plaintext OTP material",
+        readiness="implemented",
+    ),
+    _recurring(
+        "RETENTION_JOBS",
+        "09",
+        "02:00",
+        "12-month notification retention (Part J4) excluding security/receipt "
+        "evidence; broader deletion remains Prompt 20",
+        "audit summary of purged and preserved counts",
+        readiness="implemented",
+    ),
+    _recurring(
+        "LEDGER_VERIFY",
+        "09",
+        "03:00",
+        "read-only F7 items 4-6: ledger invariant check, stuck-tranche detection, "
+        "hold-expiry warnings; never repairs",
+        "deduplicated audit alerts (ledger.verify_mismatch)",
+        readiness="implemented",
+    ),
+    _recurring(
+        "HONOUR_VERIFY",
+        "08",
+        "03:00",
+        "read-only Honour chain verification (Prompt 08 handler); never repairs or mutates scores",
+        "deduplicated audit alerts (honour.verify_mismatch)",
+        readiness="implemented",
+    ),
+    _recurring(
+        "RECONCILE",
+        "14",
+        "03:00",
+        "provider-side F7 items 1-3 (reconciliation_runs/items); requires the "
+        "payment provider interface",
+        "reconciliation_mismatch admin alert; audit",
+        readiness="future",
+    ),
+    # ---- Part M8 additional mandatory timers -----------------------------
+    _business(
+        "WORK_FINISH_REMINDER",
+        "15",
+        "work_unit",
+        "shift_end",
+        "shift ended without a completion submission",
+        "support queue reminder",
+        "work_finished_review_started notification",
+    ),
+    _business(
+        "WORK_COMPLETION_OVERDUE",
+        "15",
+        "work_unit",
+        "shift_end + 24 hours",
+        "completion still missing after reminder",
+        "support queue escalation",
+        "admin alert + audit",
+    ),
+    _business(
+        "HOURLY_CLOCK_OUT_REMINDER",
+        "16",
+        "hourly_session",
+        "shift_end",
+        "hourly session still open at shift end",
+        "support queue reminder",
+        "notification via outbox; audit",
+    ),
+    _business(
+        "HOURLY_CLOCK_OUT_OVERDUE",
+        "16",
+        "hourly_session",
+        "shift_end + 24 hours",
+        "hourly session still open after reminder",
+        "support queue escalation",
+        "admin alert + audit",
+    ),
+    _business(
+        "NEXT_DAY_FUNDING_REMINDER_18",
+        "14",
+        "booking_assignment",
+        "previous day 18:00 Asia/Kolkata, only if unfunded",
+        "next-day assignment exists and is unfunded; ESCROW mode only",
+        "remind employer",
+        "funding_reminder notification via outbox",
+    ),
+    _business(
+        "NEXT_DAY_FUNDING_REMINDER_1930",
+        "14",
+        "booking_assignment",
+        "previous day 19:30 Asia/Kolkata, only if unfunded",
+        "next-day assignment exists and is unfunded; ESCROW mode only",
+        "remind employer",
+        "funding_reminder notification via outbox",
+    ),
+    _business(
+        "NEXT_DAY_FUNDING_EXPIRE",
+        "14",
+        "booking_assignment",
+        "shift_start - 1 hour",
+        "assignment still unfunded at cutoff; ESCROW mode only",
+        "expire funding window",
+        "funding_expired notification; honour event; audit",
+    ),
+    _business(
+        "UNFUNDED_JOB_CANCEL",
+        "14",
+        "booking_assignment",
+        "funding cutoff + 24 hours",
+        "assignment still unfunded after expiry",
+        "cancel unfunded booking and reopen",
+        "job_cancelled notification; audit",
+    ),
+    _business(
+        "NO_SHOW_DECISION_EXPIRE",
+        "15",
+        "work_unit",
+        "no_show_declared_at + 24 hours",
+        "no-show decision window elapsed; future-only reopening; no-fault "
+        "exceptions and appeal rights preserved",
+        "expire no-show decision window",
+        "audit; dispute/appeal paths unchanged",
+    ),
+    _recurring(
+        "DISPUTE_OVERDUE_DIGEST",
+        "17",
+        "17:30",
+        "overdue digest to admins; truncates only after durable digest proof",
+        "dispute_overdue admin alert; audit",
+        prerequisites="dispute overdue and unresolved",
+    ),
+    _business(
+        "EXTERNAL_PAYMENT_REMINDER",
+        "15",
+        "external_payment_record",
+        "agreed due + 24 hours",
+        "external payment still outstanding",
+        "remind responsible party",
+        "notification via outbox; audit",
+    ),
+    _business(
+        "EXTERNAL_PAYMENT_ESCALATE",
+        "16",
+        "external_payment_record",
+        "agreed due + 72 hours",
+        "external payment still outstanding after reminder",
+        "escalate to support",
+        "admin alert + audit",
+    ),
+    _business(
+        "EXTERNAL_DECLARATION_EXPIRE",
+        "13",
+        "external_payment_declaration",
+        "declared_at + 24 hours",
+        "declaration still PENDING; expiry never deems payment",
+        "expire declaration with no deemed payment",
+        "notification via outbox; audit",
+    ),
+    _business(
+        "AVAILABILITY_EXPIRE",
+        "11",
+        "worker_availability",
+        "available_updated_at + 24 hours",
+        "availability not refreshed; read-time expiry checks stay authoritative",
+        "expire availability",
+        "no honour penalty while unavailable; audit",
+    ),
+    _business(
+        "HONOUR_APPEAL_OVERDUE",
+        "18",
+        "honour_appeal",
+        "appeal_submitted_at + 72 hours",
+        "appeal still open after the documented SLA",
+        "support alert only",
+        "admin alert + audit; never an automatic decision",
+    ),
+    # ---- Prompt 09 §28 canonical inventory (binding action-type names) ----
+    # Future workflow types from the owned action-type inventory. They are
+    # governed by this manifest now (identity, cancellation, due rules and
+    # preconditions are pinned); the owning prompts implement the handlers.
+    # Where Part M8 narrative tables use a different descriptive name for the
+    # same timer, the §28 canonical name below is the one future handlers must
+    # use; the narrative entries above remain declared coverage.
+    _business(
+        "SESSION_REMINDER",
+        "12",
+        "work_session",
+        "before every hourly session's scheduled clock-out, at its planned time",
+        "session still active",
+        "reminder for the planned clock-out",
+        "notification; audit",
+    ),
+    _business(
+        "MATCH_AUTOEXPIRE",
+        "11",
+        "job_match",
+        "match response deadline",
+        "match unresolved (no worker response)",
+        "expire the match",
+        "match_expired notification; audit",
+    ),
+    _business(
+        "DAILY_SUMMARY",
+        "12",
+        "user_daily_summary",
+        "daily at configured local time",
+        "user preference enabled; withdrawable before generation",
+        "create the daily summary notification",
+        "daily_summary notification; audit",
+    ),
+    _business(
+        "PAYMENT_ESCALATION",
+        "13",
+        "payment",
+        "after unresolved payment threshold",
+        "payment unresolved",
+        "admin escalation",
+        "admin alert + audit",
+    ),
+    _business(
+        "DISPUTE_DUE_REMINDER",
+        "12",
+        "dispute",
+        "before response SLA deadline",
+        "dispute open",
+        "reminder",
+        "notification; audit",
+    ),
+    _business(
+        "REVIEW_EXPIRE",
+        "12",
+        "document_review",
+        "review deadline",
+        "review still pending",
+        "expire the review",
+        "notification; audit",
+    ),
+    _business(
+        "BOOKING_EXPIRE",
+        "12",
+        "booking",
+        "booking deadline",
+        "booking still pending",
+        "expire the booking",
+        "notification; audit",
+    ),
+    _business(
+        "FUNDING_DEADLINE",
+        "11",
+        "escrow_tranche",
+        "funding_deadline_at",
+        "tranche still unfunded",
+        "mark funding expired",
+        "notification; audit",
+    ),
+    _business(
+        "SCHEDULE_RELEASE",
+        "13",
+        "payment_schedule",
+        "release time",
+        "schedule active",
+        "release the schedule",
+        "audit",
+    ),
+    _business(
+        "JOB_STATUS_REMINDER",
+        "13",
+        "job",
+        "planned transition time + N",
+        "status unchanged",
+        "reminder",
+        "notification; audit",
+    ),
+    _business(
+        "WORKER_RESPONSE_SLA",
+        "13",
+        "job_offer",
+        "offer time + 1 hour",
+        "response still pending",
+        "escalate",
+        "admin alert + audit",
+    ),
+    _business(
+        "CLAIM_REVIEW_SLA",
+        "13",
+        "payment_claim",
+        "claim opened + 3 days",
+        "claim still pending review",
+        "escalate",
+        "admin alert + audit",
+    ),
+    _business(
+        "RECONCILIATION_MISMATCH",
+        "13",
+        "payment",
+        "mismatch found + 24 hours",
+        "mismatch unresolved",
+        "admin alert",
+        "reconciliation_mismatch admin alert + audit",
+    ),
+    _business(
+        "STUCK_PAYMENT",
+        "13",
+        "payment",
+        "provider pending + 4 hours",
+        "payment still pending",
+        "admin alert",
+        "stuck_payment admin alert + audit",
+    ),
+    _business(
+        "REFUND_SLA",
+        "13",
+        "refund",
+        "refund approved + 3 days",
+        "refund still pending",
+        "escalate",
+        "admin alert + audit",
+    ),
+    _business(
+        "WORKER_REVIEW_SLA",
+        "13",
+        "worker_review",
+        "review requested + 24 hours",
+        "review still pending",
+        "reminder",
+        "notification; audit",
+    ),
+    _business(
+        "EMPLOYER_REVIEW_SLA",
+        "13",
+        "employer_review",
+        "review requested + 24 hours",
+        "review still pending",
+        "reminder",
+        "notification; audit",
+    ),
+    _business(
+        "LEDGER_CLOSE",
+        "13",
+        "accounting_period",
+        "month end + 2 days",
+        "period still open",
+        "close the accounting period; truncates only after durable close proof",
+        "audit",
+    ),
+    # Period-based recurring types (monthly/per-settlement): their occurrence
+    # identity is per accrual/accounting period and generation, not per IST day,
+    # so they carry business identities until their owning prompt defines the
+    # period materializer.
+    _business(
+        "PROVIDER_RECONCILE",
+        "14",
+        "provider_settlement",
+        "per settlement period (per prompt 14 cadence)",
+        "settlement data exists for the period; requires the payment provider "
+        "interface (never a fake reconciliation handler)",
+        "creates ledger verification actions; durable reconcile proof",
+        "reconciliation_mismatch admin alert only on proof",
+    ),
+    _business(
+        "INTEREST_PAYOUT",
+        "11",
+        "interest_accrual_run",
+        "monthly, per accrual period and generation",
+        "eligible accruals exist for the period",
+        "create payment actions for eligible accruals",
+        "interest_received notification; audit",
+    ),
+    _business(
+        "INTEREST_RECONCILE",
+        "13",
+        "interest_period",
+        "monthly, after period close",
+        "interest period closed",
+        "reconcile interest accruals",
+        "reconciliation_mismatch admin alert on mismatch; audit",
+    ),
+)
+
+BY_TYPE: dict[str, TimerSpec] = {spec.action_type: spec for spec in MANIFEST}
+RECURRING: tuple[TimerSpec, ...] = tuple(s for s in MANIFEST if s.recurrence is not None)
+IMPLEMENTED: frozenset[str] = frozenset(
+    spec.action_type for spec in MANIFEST if spec.readiness == "implemented"
+)
+
+
+def _assert_manifest_is_consistent() -> None:
+    keys = [spec.action_type for spec in MANIFEST]
+    if len(keys) != len(set(keys)):
+        raise RuntimeError("timer manifest contains duplicate action types")
+    for spec in MANIFEST:
+        if not spec.action_type.isupper() or " " in spec.action_type:
+            raise RuntimeError(f"action type {spec.action_type!r} violates the naming rule")
+        if spec.readiness not in {"implemented", "future"}:
+            raise RuntimeError(f"unknown readiness for {spec.action_type}")
+        if (
+            spec.recurrence is not None
+            and spec.readiness == "future"
+            and spec.action_type not in {"RECONCILE", "DISPUTE_OVERDUE_DIGEST"}
+        ):
+            raise RuntimeError(f"unowned recurrence for {spec.action_type}")
+
+
+_assert_manifest_is_consistent()
