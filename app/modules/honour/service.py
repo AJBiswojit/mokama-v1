@@ -31,7 +31,7 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from sqlalchemy import select
 
@@ -353,9 +353,13 @@ async def _validate_dispute_outcome(
             raise ValidationFailed(details={"reason": "no_explicit_frivolous_finding"})
         return
     # dispute_lost / dispute_won require explicit fault attribution. Fault is
-    # never inferred from payout percentages or from losing alone.
+    # never inferred from payout percentages or from losing alone, and a
+    # neutral or split outcome can never be scored as a win or a loss.
     assert isinstance(evidence, DisputeOutcomeEvidence)
+    winner = _decided_winner(dispute_row)
     if kind is HonourEventType.DISPUTE_LOST:
+        if winner is None or winner == user_id:
+            raise ValidationFailed(details={"reason": "dispute_outcome_mismatch"})
         if evidence.fault_attributed_to != user_id:
             raise ValidationFailed(details={"reason": "fault_not_attributed_to_subject"})
     else:
@@ -364,8 +368,25 @@ async def _validate_dispute_outcome(
             if dispute_row.raised_by == user_id
             else dispute_row.raised_by
         )
+        if winner != user_id:
+            raise ValidationFailed(details={"reason": "dispute_outcome_mismatch"})
         if evidence.fault_attributed_to != counterpart:
             raise ValidationFailed(details={"reason": "fault_not_attributed_to_counterpart"})
+
+
+def _decided_winner(dispute_row: Any) -> uuid.UUID | None:
+    """The explicitly favoured party, or ``None`` for neutral/split outcomes."""
+    if dispute_row.raised_by_role == "worker":
+        worker = cast(uuid.UUID, dispute_row.raised_by)
+        employer = cast(uuid.UUID, dispute_row.against_user_id)
+    else:
+        worker = cast(uuid.UUID, dispute_row.against_user_id)
+        employer = cast(uuid.UUID, dispute_row.raised_by)
+    if dispute_row.decision == "FAVOUR_WORKER":
+        return worker
+    if dispute_row.decision == "FAVOUR_EMPLOYER":
+        return employer
+    return None
 
 
 async def _resolve_assignment_event(
@@ -542,7 +563,10 @@ async def apply_event(
     if kind is not HonourEventType.ADMIN_ADJUST and author_delta is not None:
         raise ValidationFailed(details={"reason": "unexpected_author_delta"})
     clean_reason = _validate_reason(reason)
-    typed = policy.parse_evidence(kind, evidence)
+    try:
+        typed = policy.parse_evidence(kind, evidence)
+    except ValueError as exc:
+        raise ValidationFailed(details={"reason": "invalid_evidence"}) from exc
 
     if role not in policy.EVENT_ROLES[kind]:
         raise ValidationFailed(details={"reason": "role_not_allowed_for_event"})
@@ -898,7 +922,12 @@ async def admin_adjust(
 ) -> AppliedEvent:
     """Bounded exceptional adjustment with a caller-scoped durable identity."""
     await _recheck_admin(session, admin, target_user_id=user_id)
-    typed = policy.parse_evidence(HonourEventType.ADMIN_ADJUST, {"operation_ref": operation_ref})
+    try:
+        typed = policy.parse_evidence(
+            HonourEventType.ADMIN_ADJUST, {"operation_ref": operation_ref}
+        )
+    except ValueError as exc:
+        raise ValidationFailed(details={"reason": "invalid_evidence"}) from exc
     return await apply_event(
         session,
         user_id=user_id,

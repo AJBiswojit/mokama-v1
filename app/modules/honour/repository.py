@@ -316,7 +316,18 @@ async def verification_targets(
             .limit(limit)
         )
     ).all()
-    return [(row[0], row[1]) for row in rows]
+    targets: dict[tuple[uuid.UUID, str], None] = {(row[0], row[1]): None for row in rows}
+    # Profiles without any events are the missing-genesis baseline: they must
+    # be counted honestly instead of being fabricated into findings.
+    for role, model in PROFILE_MODELS.items():
+        if len(targets) >= limit:
+            break
+        profile_rows = (
+            await session.execute(select(model.user_id).order_by(model.user_id).limit(limit))
+        ).all()
+        for (user_id,) in profile_rows:
+            targets.setdefault((user_id, role), None)
+    return list(targets)[:limit]
 
 
 async def chain_rows(
