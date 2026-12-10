@@ -67,10 +67,32 @@ business rows (M8 order: job → assignment → request → work unit →
 `lease_token`, `fencing_token`, unexpired `lease_expires_at`, not
 `cancelled_at`, not `superseded_by`. Any mismatch raises `StaleClaimError` —
 the fence is mandatory before the transition; the engine refuses completions
-from unfenced Mode A handlers. All lock acquisitions use a **5 s** statement
-timeout (`statement_timeout=5000ms`); deadlock/lock-timeout failures map to the
-`transaction_conflict` error contract, and only fully rolled-back operations are
-retried (bounded).
+from unfenced Mode A handlers. Fencing protects **business mutations**, not
+just completion bookkeeping: a stale worker's handler may attempt its business
+write first, but the fence rejects the stale claim and the transaction rolls
+back the write (evidence: `test_stale_worker_cannot_commit_business_mutation`,
+7-step scenario with a synthetic DB-only handler whose committed business
+effect is an observable audit row — exactly one effect ever commits).
+
+Lock discipline facts (no impossibility claims):
+
+* Due-batch claims use `FOR UPDATE SKIP LOCKED`, so a concurrent claim or lease
+  recovery **skips** — never steals — an action row held by an open Mode A
+  mutation transaction (evidence:
+  `test_mode_a_mutation_transaction_blocks_reclaim_until_commit`).
+* Cancellations and executions coordinate through the same action-row lock:
+  a cancel either wins before claim, wins against a running handler (whose
+  fence then rejects the obsolete transition), or observes the completed state
+  and returns `refused_completed` — it can never report a committed effect
+  undone (evidence: `test_cancel_and_execution_concurrency_outcomes`).
+* Lock **inversion remains possible** between producer, cancel, supersession
+  and executor paths. Deadlocks are **not** claimed impossible: PostgreSQL
+  detects them (and lock waits are bounded by a 5 s `statement_timeout`), and
+  the contract is that only fully rolled-back operations are retried, bounded
+  by the per-attempt budget (`test_outer_transaction_rollback_removes_action_intent`
+  covers the all-or-nothing side). Supersession additionally orders its own
+  work deterministically (cancel old + flush, then insert generation+1) to
+  avoid racing the `(action_type, entity_id)` active-state uniqueness.
 
 ## 4. Dispatcher (E11 algorithm)
 
@@ -119,20 +141,53 @@ Period-based recurring types (PROVIDER_RECONCILE, INTEREST_PAYOUT,
 INTEREST_RECONCILE) carry business identities until their owning prompt defines
 period materializers.
 
+Boundary semantics (evidence: `test_recurrence_second_level_ist_boundaries`,
+`test_recurrence_covers_local_dates_and_catches_up_latest_only`):
+
+* At `01:59:59` IST the latest due occurrence is the **prior day's**; the
+  occurrence flips at exactly `02:00:00` (`03:00:00` likewise) and remains the
+  latest at `02:01` — run times are pinned to the IST instant and never drift
+  with the UTC date change (a UTC midnight rollover creates no occurrence).
+* Concurrent materializers produce exactly one occurrence: the unique
+  `logical_key` decides the race (evidence:
+  `test_concurrent_recurrence_materializers_create_one_occurrence`, plus the
+  existing unique-violation path in the recurrence suite).
+* The tick is a **registered ARQ recurring entrypoint**
+  (`cron:run_scheduler_tick`, `:00/:15/:30/:45`, `run_at_startup`) while the
+  Prompt 07 notification outbox polling keeps its own five-second cron entry —
+  nothing was removed from the worker (evidence:
+  `test_scheduler_tick_entrypoint_is_registered_with_arq`,
+  `test_arq_app_registry_contract`).
+
 ## 7. Execution modes
 
 * **Mode A — single owning transaction** (`HandlerContext`): fence + business
   locks + live revalidation + transition + audit + outbox + completion in one
   transaction; any failure rolls back the business effect (the attempt remains
-  consumed). Used by: `APPROVAL_QUEUE_SLA_20H/_24H`, `OTP_LOG_PURGE`,
-  `RETENTION_JOBS`.
+  consumed). If **persisting the completion** itself fails, the entire
+  mutation transaction — business effect and audit included — rolls back and
+  the claim survives as a retry (evidence:
+  `test_completion_persistence_failure_rolls_back_business_effect_and_audit`).
+  Used by: `APPROVAL_QUEUE_SLA_20H/_24H`, `OTP_LOG_PURGE`, `RETENTION_JOBS`.
 * **Mode B — self-managed, replay-safe only** (`SelfManagedContext`):
-  `HONOUR_VERIFY` and `LEDGER_VERIFY`. Handlers commit their own durable
-  effects and use the **replay-stable state map** (persisted in
-  `scheduled_actions.result.state.done_operations`, saved on completion and on
-  every retryable failure): each business operation (one finding, one
-  verification run) is marked done under a deterministic key as it commits, so
-  a crashed run resumes at the first unfinished operation and never duplicates.
+  `HONOUR_VERIFY` and `LEDGER_VERIFY`. **Honest description of progress:**
+  the replay-stable state map (`scheduled_actions.result.state.done_operations`)
+  exists **in process memory while the handler runs** and is persisted only at
+  graceful boundaries — completion and every retryable failure (via
+  `record_failure`). A **hard process crash loses the map entirely**
+  (evidence: `test_mode_b_hard_crash_loses_in_memory_progress_but_durable_dedupe_protects`);
+  the retry then re-invokes the handler for **all** operations. Consequences,
+  stated without exaggeration:
+
+  * handler invocation is **at-least-once**, not exactly-once — no universal
+    exactly-once handler-execution or business-effect claim is made for
+    arbitrary handlers;
+  * the **durable** authority against duplicated logical alerts is the
+    content-keyed audit row (`verify:<sha256 kind|subject|detail>`) — the same
+    replay proof the HONOUR_VERIFY suite establishes — plus the owning module's
+    idempotent effects (e.g. Prompt 08's own idempotency keys);
+  * repeated handler execution after a crash is **not** the same as repeated
+    logical alerts: execution may repeat, alerting does not.
 
 ## 8. Handlers (production registry: exactly these six)
 
@@ -168,7 +223,16 @@ handlers exist in the production registry.
 ## 10. Heartbeat & readiness
 
 * Heartbeat: `mokama:scheduler:heartbeat` (§4), written only after a real tick —
-  a bare heartbeat task cannot mask a dead scheduler.
+  a bare heartbeat task cannot mask a dead scheduler. **Failure matrix**: a
+  tick that raises before its final step writes **no** heartbeat (the key goes
+  stale and `/readyz` fails at 60 s — evidence:
+  `test_failed_tick_does_not_extend_heartbeat`); a Redis outage degrades
+  readiness signalling only — claims, executions and commits continue and the
+  heartbeat write is logged as a warning, never fatal (evidence:
+  `test_redis_unavailable_still_executes_committed_work`); multi-instance
+  safety is last-writer-wins with per-instance payload (`instance`, `tick_at`)
+  and each instance writes only its own operational facts; a 15 s tick lag is
+  tolerated by the 60 s gate (one missed tick plus clock skew).
 * `/readyz` treats the heartbeat as a **required** check: readiness fails when
   the key is missing, unparsable, or `tick_at` older than 60 s
   (`scheduler_heartbeat_max_age_seconds`). `/healthz` liveness stays green
@@ -197,6 +261,43 @@ and TRUNCATE remain denied. No `DELETE`/`TRUNCATE` grants were ever issued,
 workers never run as the migration owner, and no table-level UPDATE grant
 exists.
 
+Evidence (restricted runtime, authenticated `mokama_app` engine — no `SET
+ROLE`, no direct-owner UPDATE shortcuts): `test_outbox_privilege_matrix_is_exactly_ten_lifecycle_columns`
+(asserts the granted column set is exactly the ten, per-column UPDATE works,
+identity/payload columns and DELETE/TRUNCATE stay denied) and
+`test_outbox_publisher_full_lifecycle_via_restricted_runtime` (the Prompt 07
+publisher's full lifecycle riding those columns as `mokama_app`: durable event
+creation, fenced claim + lease (`lease_token`, `fencing_token`, `claimed_at`,
+`lease_expires_at`), notification materialization + ack (`status`,
+`published_at`), transient failure with retry scheduling (`attempts`,
+`next_attempt_at`, `last_error`, `last_attempt_at`), successful reprocessing,
+and a definitive template failure).
+
+### The ten columns and the checklist names
+
+The merge-gate checklist names the ten as `claimed`, `claimed_at`,
+`lease_expires_at`, `attempts`, `last_error`, `status`, `processed_at`,
+`next_retry_at`, `recovery_sent_at`, `updated_at`. The shipped schema (Prompt
+07's `outbox_events`, migration `a7c3f5e82b41`) uses the names shown above;
+five checklist names are paraphrases of what actually exists, and the mapping
+is documented rather than invented columns being added:
+
+| Checklist name | Schema column(s) | Lifecycle state it controls |
+| --- | --- | --- |
+| `claimed` | `claimed_at` + `lease_token` + `fencing_token` | claim ownership: which worker run holds the event and under which fence generation |
+| `claimed_at` | `claimed_at` | when the current claim was taken (lease clock anchor) |
+| `lease_expires_at` | `lease_expires_at` | when the claim lapses and the event becomes reclaimable |
+| `attempts` | `attempts` | attempt budget consumption (exhaustion → `failed`) |
+| `last_error` | `last_error` | last failure's error code for observability/backoff |
+| `status` | `status` | lifecycle state: `pending` → `processed`/`failed` |
+| `processed_at` | `published_at` | acknowledgement timestamp of successful materialization |
+| `next_retry_at` | `next_attempt_at` | when a transient failure becomes claimable again |
+| `recovery_sent_at` | `last_attempt_at` (+ `last_error`) | last processing attempt (failure/recovery evidence); no separate recovery-sent marker exists |
+| `updated_at` | *(no such column)* | `outbox_events` has immutable `created_at` only; lifecycle timing lives in the columns above |
+
+Every row above maps to a column the restricted publisher demonstrably updates
+through `mokama_app` (see the two tests named above).
+
 ## 13. Known limitations (genuine, not hidden)
 
 1. **Admin alert delivery**: terminal scheduler failures and SLA alerts are
@@ -209,15 +310,121 @@ exists.
    delivery surface is expected with Prompt 13's admin dashboard. No user
    delivery path was invented for admin-only alerts.
 2. The manifest is a **superset**: it governs all §28 canonical action-type
-   names (mandatory) alongside the Part M8 narrative timer-table names. Where
-   both exist for one business timer (e.g. `SESSION_REMINDER` vs
-   `HOURLY_CLOCK_OUT_REMINDER`), the §28 name is canonical for future handlers;
-   reconciliation lands with the owning prompts (11–14).
+   names (mandatory) alongside the Part M8 narrative timer-table names. The
+   equivalence policy is now codified in code (`ALIAS_TO_CANONICAL` in
+   `manifest.py`): an alias is never separately executable — the canonical
+   name is the single authoritative future action identity, the alias stays
+   manifest-only, and `production_registry()` refuses to register an alias
+   (tests: `test_alias_policy_aliases_are_never_separately_executable`,
+   manifest consistency checks). The full per-name inventory, including the
+   honest 37-vs-33 count note, is §14.
 3. Period-based recurring types (provider reconcile, interest) are declared
    but not materialized until their owners define period semantics.
-4. `test_ledger_verify` exercises finding handling/dedupe/replay with stable
-   synthetic findings; the F7 SQL itself compiles against the real schema and
-   runs every tick (empty result on empty ledger). Full-chain ledger fixtures
-   arrive with Prompt 11.
+4. `test_ledger_verify_real_persisted_fixture_evidence` runs the F7 checks
+   over **real persisted fixtures** (full identity→job→assignment→work→tranche
+   chain plus real `ledger_groups`/`ledger_entries`): a valid balanced state
+   produces no false discrepancy; each finding class fires against its own
+   fixture; ledger/tranche rows are byte-identical before and after (the
+   checks never repair); repeats dedupe on the durable content key. Provider
+   reconciliation remains Prompt 14's scope.
 5. Odia/Hindi template translations are English strings (existing pattern);
    translation can be a follow-up localization task.
+6. **Retention interval**: "12 months" is implemented as a **fixed 365-day
+   interval** (`NOTIFICATION_RETENTION_DAYS = 365`, strict `created_at <
+   now - 365 days`), not calendar months. The exact boundary row survives.
+   Preserved: recent rows, deliveries with any recorded `outcome`, deliveries
+   with `provider_message_id` receipt evidence, deliveries not in a clean final
+   state, and `MANDATORY_SECURITY_TYPES`/recovery notice types (evidence:
+   `test_retention_preserves_uncertain_evidence_and_recent_rows`). The OTP
+   purge is a strict 30-day cutoff on `otp_events` **only** — challenge,
+   rate-limit, lockout and session security state is untouched (evidence:
+   `test_otp_purge_boundary_and_security_state_preserved`).
+7. **Heartbeat semantics**: a failed tick writes **no** heartbeat (readiness
+   cannot be kept warm by crashing work — evidence:
+   `test_failed_tick_does_not_extend_heartbeat`); a Redis outage degrades
+   readiness signalling only — scheduled work still claims, executes and
+   commits (evidence: `test_redis_unavailable_still_executes_committed_work`).
+   The 60 s staleness gate tolerates one missed 15 s tick plus clock skew.
+
+## 14. Timer-manifest traceability inventory (merge gate)
+
+### Count note (honest)
+
+The recovery of §28 produced **33** canonical action-type names, while the §28
+inventory header says **37** timer rows. Four names from the source rows were
+not recoverable with confidence. They are **not invented here** — no synthetic
+name fills the gap. The manifest therefore holds all 33 recoverable canonical
+names plus the Part M8 narrative timer names (60 entries total); the missing 4
+must be re-supplied by the specification owner before their workflows are
+activated.
+
+### Per-name inventory
+
+`relation` values: **same** = the §28 canonical name and the M8 narrative name
+are one operation; **alias (codified)** = established equivalence, one
+authoritative identity enforced in code; **UNRESOLVED** = the recovered
+evidence cannot decide whether the two names are one operation or two — the
+owning prompt must confirm before either is activated; **distinct** = unique
+operation. Every action identity follows `TYPE:entity:{id}:vN`, and per
+equivalence exactly one name is authoritative.
+
+| §28 canonical name | Declared owner | M8 narrative name(s) | Relation | Authoritative future identity | Status |
+| --- | --- | --- | --- | --- | --- |
+| `HONOUR_VERIFY` | 08 | same | same | `HONOUR_VERIFY:recurring_occurrence:{id}:v1` | **executed** (Prompt 09 registry) |
+| `OTP_LOG_PURGE` | 09 | same | same | `OTP_LOG_PURGE:daily:{date}:v1` | **executed** |
+| `RETENTION_JOBS` | 09 | same | same | `RETENTION_JOBS:daily:{date}:v1` | **executed** |
+| `LEDGER_VERIFY` | 09 | same | same | `LEDGER_VERIFY:daily:{date}:v1` | **executed** |
+| `APPROVAL_QUEUE_SLA_20H` | 05/06 | same | same | `APPROVAL_QUEUE_SLA_20H:approval_request:{id}:v1` | **executed** |
+| `APPROVAL_QUEUE_SLA_24H` | 05/06 | same | same | `APPROVAL_QUEUE_SLA_24H:approval_request:{id}:v1` | **executed** |
+| `SESSION_REMINDER` | 12 | `HOURLY_CLOCK_OUT_REMINDER` | **alias (codified)** | `SESSION_REMINDER:hourly_session:{id}:v1` | manifest-only |
+| `RECONCILE` | 14 | same | same | `RECONCILE:daily:{date}:v1` | manifest-only |
+| `PROVIDER_RECONCILE` | 14 | same | same | `PROVIDER_RECONCILE:provider_settlement:{id}:v1` | manifest-only |
+| `MATCH_AUTOEXPIRE` | 11 | same | same | `MATCH_AUTOEXPIRE:job_match:{id}:v1` | manifest-only |
+| `INTEREST_PAYOUT` | 11 | same | same | `INTEREST_PAYOUT:interest_accrual_run:{id}:v1` | manifest-only |
+| `DAILY_SUMMARY` | 12 | — (none) | distinct | `DAILY_SUMMARY:user_daily_summary:{id}:v1` | manifest-only |
+| `PAYMENT_ESCALATION` | 13 | `EXTERNAL_PAYMENT_ESCALATE` is a different entity (`external_payment_record`) | UNRESOLVED | `PAYMENT_ESCALATION:payment:{id}:v1` | manifest-only |
+| `DISPUTE_DUE_REMINDER` | 12 | `DISPUTE_RESPONSE_DUE` (17) | UNRESOLVED (possibly two phases of one dispute timer) | `DISPUTE_DUE_REMINDER:dispute:{id}:v1` | manifest-only |
+| `DISPUTE_SLA_24H` | 13 | `DISPUTE_SLA_24H` (17) | same | `DISPUTE_SLA_24H:dispute:{id}:v1` | manifest-only |
+| `DISPUTE_SLA_48H` | 13 | `DISPUTE_SLA_48H` (17) | same | `DISPUTE_SLA_48H:dispute:{id}:v1` | manifest-only |
+| `DISPUTE_OVERDUE_DIGEST` | 13 | same (17) | same | `DISPUTE_OVERDUE_DIGEST:daily:{date}:v1` | manifest-only |
+| `JOB_EXPIRE` | 10 | same | same | `JOB_EXPIRE:job:{id}:v1` | manifest-only |
+| `REVIEW_EXPIRE` | 12 | same | same | `REVIEW_EXPIRE:document_review:{id}:v1` | manifest-only |
+| `REQUEST_EXPIRE` | 12 | same name; M8 entity is `job_request` | UNRESOLVED (scope: job request vs pending approval) | `REQUEST_EXPIRE:job_request:{id}:v1` | manifest-only |
+| `BOOKING_EXPIRE` | 12 | same | same | `BOOKING_EXPIRE:booking:{id}:v1` | manifest-only |
+| `FUNDING_DEADLINE` | 11 | same (`escrow_tranche`); distinct from `TRANCHE_FUNDING_EXPIRE` (`funding_order`) and `FUNDING_WINDOW_EXPIRE` (`funding_obligation`) | same (distinct entities ⇒ distinct operations) | `FUNDING_DEADLINE:escrow_tranche:{id}:v1` | manifest-only |
+| `SCHEDULE_RELEASE` | 13 | same | same | `SCHEDULE_RELEASE:payment_schedule:{id}:v1` | manifest-only |
+| `JOB_STATUS_REMINDER` | 13 | same | same | `JOB_STATUS_REMINDER:job:{id}:v1` | manifest-only |
+| `WORKER_RESPONSE_SLA` | 13 | same | same | `WORKER_RESPONSE_SLA:job_offer:{id}:v1` | manifest-only |
+| `CLAIM_REVIEW_SLA` | 13 | same | same | `CLAIM_REVIEW_SLA:payment_claim:{id}:v1` | manifest-only |
+| `RECONCILIATION_MISMATCH` | 13 | same | same (distinct from `STUCK_PAYMENT`) | `RECONCILIATION_MISMATCH:payment:{id}:v1` | manifest-only |
+| `STUCK_PAYMENT` | 13 | same | same | `STUCK_PAYMENT:payment:{id}:v1` | manifest-only |
+| `INTEREST_RECONCILE` | 13 | same | same | `INTEREST_RECONCILE:interest_period:{id}:v1` | manifest-only |
+| `LEDGER_CLOSE` | 13 | same | same | `LEDGER_CLOSE:accounting_period:{id}:v1` | manifest-only |
+| `REFUND_SLA` | 13 | same | same | `REFUND_SLA:refund:{id}:v1` | manifest-only |
+| `WORKER_REVIEW_SLA` | 13 | same | same | `WORKER_REVIEW_SLA:worker_review:{id}:v1` | manifest-only |
+| `EMPLOYER_REVIEW_SLA` | 13 | same | same | `EMPLOYER_REVIEW_SLA:employer_review:{id}:v1` | manifest-only |
+
+The manifest additionally declares the Part M8 narrative timer names not in the
+recoverable §28 set (e.g. `AUTO_APPROVE`, `NO_SHOW_*`, `WORK_FINISH_REMINDER`,
+`NEXT_DAY_FUNDING_*`, `HOLD_EXPIRY_WARNING`, `TRANCHE_STUCK_CHECK`,
+`HONOUR_APPEAL_OVERDUE`, …). They are manifest-only declarations for their
+owning prompts (10–18) and are covered by the same rules: one identity
+pattern, never schedulable without a registered handler, never invented
+workflows.
+
+### Verification facts (asserted in tests)
+
+* Exactly **six** handlers exist in `production_registry()`, matching the six
+  implemented manifest entries
+  (`test_manifest_covers_all_section_28_types_and_implemented_matches_registry`).
+* A manifest-only action type cannot be scheduled: `service.schedule` raises
+  `UnsupportedActionError` for anything outside the registry, and a stray row
+  of an unimplemented type fails observably as `unsupported_handler` — it can
+  never **silently complete**
+  (`test_unsupported_actions_fail_observably`).
+* No synthetic/test handler exists in the production registry (test registries
+  are constructed privately inside tests and never registered anywhere).
+* Established alias `HOURLY_CLOCK_OUT_REMINDER → SESSION_REMINDER`: the alias
+  is manifest-only, shares the entity type, and `production_registry()` raises
+  if an alias is ever registered — equivalent names cannot become separately
+  executable operations with independent dedupe.

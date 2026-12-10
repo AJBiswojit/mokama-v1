@@ -506,7 +506,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
     _business(
         "SESSION_REMINDER",
         "12",
-        "work_session",
+        "hourly_session",
         "before every hourly session's scheduled clock-out, at its planned time",
         "session still active",
         "reminder for the planned clock-out",
@@ -705,6 +705,16 @@ IMPLEMENTED: frozenset[str] = frozenset(
     spec.action_type for spec in MANIFEST if spec.readiness == "implemented"
 )
 
+#: Established name equivalences between §28 canonical action types and Part M8
+#: narrative timer names (see docs/SCHEDULER.md §14 traceability). The canonical
+#: name is the ONLY authoritative future action identity: an alias must never
+#: receive its own handler, its own schedule() calls, or independent business
+#: deduplication. Equivalences not listed here are UNRESOLVED and must be
+#: re-confirmed by the owning prompt before either name is activated.
+ALIAS_TO_CANONICAL: dict[str, str] = {
+    "HOURLY_CLOCK_OUT_REMINDER": "SESSION_REMINDER",
+}
+
 
 def _assert_manifest_is_consistent() -> None:
     keys = [spec.action_type for spec in MANIFEST]
@@ -721,6 +731,15 @@ def _assert_manifest_is_consistent() -> None:
             and spec.action_type not in {"RECONCILE", "DISPUTE_OVERDUE_DIGEST"}
         ):
             raise RuntimeError(f"unowned recurrence for {spec.action_type}")
+    for alias, canonical in ALIAS_TO_CANONICAL.items():
+        if alias not in BY_TYPE or canonical not in BY_TYPE:
+            raise RuntimeError(f"alias mapping {alias}->{canonical} references unknown types")
+        if BY_TYPE[alias].entity_type != BY_TYPE[canonical].entity_type:
+            raise RuntimeError(f"alias {alias} must share the entity of {canonical}")
+        if BY_TYPE[alias].readiness != "future":
+            raise RuntimeError(
+                f"alias {alias} must never be executable; register {canonical} instead"
+            )
 
 
 _assert_manifest_is_consistent()

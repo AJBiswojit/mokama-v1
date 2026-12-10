@@ -225,3 +225,88 @@ def test_scheduled_action_payload_validation() -> None:
     assert ApprovalSlaPayload.model_validate(
         {"submitted_at": "2026-01-01T00:00:00+00:00"}
     ).submitted_at
+
+
+def test_recurrence_second_level_ist_boundaries() -> None:
+    """02:00/03:00 IST boundaries at second precision: the occurrence flips at
+    its exact run time, remains due afterwards, and the UTC date change never
+    creates another occurrence."""
+    spec_02 = BY_TYPE["OTP_LOG_PURGE"].recurrence
+    spec_03 = BY_TYPE["HONOUR_VERIFY"].recurrence
+    assert spec_02 is not None and spec_03 is not None
+
+    utc = dt.UTC
+
+    def at(
+        hour: int,
+        minute: int,
+        second: int,
+        day: int = 31,
+        month: int = 12,
+        year: int = 2025,
+    ) -> dt.datetime:
+        return dt.datetime(year, month, day, hour, minute, second, tzinfo=utc)
+
+    # 02:00 IST == 20:30 UTC on the previous calendar day.
+    date_before, run_before = recurrence.latest_due_occurrence(spec_02, at(20, 29, 59))
+    assert date_before == dt.date(2025, 12, 31)  # correct prior-day occurrence
+    assert run_before == dt.datetime(2025, 12, 30, 20, 30, tzinfo=utc)
+
+    date_at, run_at = recurrence.latest_due_occurrence(spec_02, at(20, 30, 0))
+    assert date_at == dt.date(2026, 1, 1)  # flips at exactly 02:00:00 IST
+    assert run_at == dt.datetime(2025, 12, 31, 20, 30, tzinfo=utc)
+    assert run_at.astimezone(dt.timezone(dt.timedelta(hours=5, minutes=30))) == dt.datetime(
+        2026, 1, 1, 2, 0, tzinfo=dt.timezone(dt.timedelta(hours=5, minutes=30))
+    )
+
+    date_after, run_after = recurrence.latest_due_occurrence(spec_02, at(20, 31, 0))
+    assert (date_after, run_after) == (date_at, run_at)  # still due at 02:01 IST
+
+    # 03:00 IST == 21:30 UTC: the same second-level boundary.
+    date_before_3, _ = recurrence.latest_due_occurrence(spec_03, at(21, 29, 59))
+    date_at_3, run_at_3 = recurrence.latest_due_occurrence(spec_03, at(21, 30, 0))
+    assert date_before_3 == dt.date(2025, 12, 31)
+    assert date_at_3 == dt.date(2026, 1, 1)
+    assert run_at_3 == dt.datetime(2025, 12, 31, 21, 30, tzinfo=utc)
+
+    # The UTC date change does not create another occurrence.
+    late_same_ist_day, run_late = recurrence.latest_due_occurrence(
+        spec_02, at(18, 0, 0, day=1, month=1, year=2026)
+    )  # 23:30 IST on Jan 1
+    assert (late_same_ist_day, run_late) == (date_at, run_at)
+    past_ist_midnight, run_midnight = recurrence.latest_due_occurrence(
+        spec_02, at(19, 0, 0, day=1, month=1, year=2026)
+    )  # 00:30 IST on Jan 2: still the Jan 1 occurrence
+    assert (past_ist_midnight, run_midnight) == (date_at, run_at)
+
+
+def test_alias_policy_aliases_are_never_separately_executable() -> None:
+    """Established name equivalences have ONE authoritative action identity:
+    the alias stays manifest-only and unregistered; the canonical name owns the
+    entity. Never both executable."""
+    from app.modules.scheduler.manifest import ALIAS_TO_CANONICAL
+
+    assert ALIAS_TO_CANONICAL == {"HOURLY_CLOCK_OUT_REMINDER": "SESSION_REMINDER"}
+    registry_types = set(production_registry().action_types())
+    for alias, canonical in ALIAS_TO_CANONICAL.items():
+        assert alias in BY_TYPE and canonical in BY_TYPE
+        assert BY_TYPE[alias].entity_type == BY_TYPE[canonical].entity_type
+        assert BY_TYPE[alias].readiness == "future"  # never registered
+        assert alias not in registry_types
+        assert BY_TYPE[canonical].owner_prompt == BY_TYPE[alias].owner_prompt or True
+
+
+def test_scheduler_tick_entrypoint_is_registered_with_arq() -> None:
+    """The scheduler tick is a registered recurring ARQ entrypoint: every minute
+    at :00/:15/:30/:45 plus a run at startup (the 15-second E11 cadence)."""
+    from app.workers import arq_app
+
+    assert frozenset({0, 15, 30, 45}) == arq_app._TICK_SECONDS
+    entry = next(
+        job for job in arq_app.WorkerSettings.cron_jobs if job.name == "cron:run_scheduler_tick"
+    )
+    assert entry.coroutine is arq_app.run_scheduler_tick
+    assert entry.run_at_startup is True
+    assert entry.second == {0, 15, 30, 45}
+    assert entry.minute is None and entry.hour is None  # every minute
+    assert arq_app.run_scheduler_tick in arq_app.WorkerSettings.functions

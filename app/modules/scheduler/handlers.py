@@ -31,6 +31,7 @@ from app.modules.scheduler.contracts import (
     HandlerMode,
     HandlerRegistry,
     HandlerResult,
+    SchedulerError,
     SelfManagedContext,
     StaleClaimError,
 )
@@ -551,9 +552,18 @@ def production_registry() -> HandlerRegistry:
             action_type="RETENTION_JOBS",
             mode=HandlerMode.TRANSACTIONAL,
             run=retention_jobs,
-            description="Part J4 12-month notification retention (evidence preserved)",
+            description="12-month (fixed 365-day) notification retention (evidence preserved)",
         )
     )
+    from app.modules.scheduler.manifest import ALIAS_TO_CANONICAL
+
+    registered = registry.action_types()
+    for alias, canonical in ALIAS_TO_CANONICAL.items():
+        if alias in registered:
+            raise SchedulerError(
+                f"alias {alias} must never be registered; {canonical} is the "
+                f"single authoritative action identity"
+            )
     return registry
 
 
