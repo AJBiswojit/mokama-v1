@@ -48,17 +48,46 @@ class HonourEvent(UUIDPrimaryKey, CreatedAt, Base):
         UniqueConstraint("idempotency_key"),
         UniqueConstraint("user_id", "role", "sequence_no"),
         UniqueConstraint("id", "user_id"),
+        UniqueConstraint("id", "user_id", "role"),
         CheckConstraint("delta BETWEEN -100 AND 100", name="delta_range"),
         CheckConstraint("effective_delta BETWEEN -100 AND 100", name="effective_delta_range"),
         CheckConstraint("score_before BETWEEN 0 AND 100", name="score_before_range"),
         CheckConstraint("score_after BETWEEN 0 AND 100", name="score_after_range"),
         CheckConstraint("sequence_no > 0", name="sequence_positive"),
-        CheckConstraint("num_nonnulls(job_id, dispute_id) <= 1", name="one_optional_scope"),
+        CheckConstraint(
+            "num_nonnulls(job_id, dispute_id, assignment_id) <= 1", name="one_optional_scope"
+        ),
+        # A correction may reverse only an event recorded for the same user and
+        # role: (id, user_id, role) is the composite target, so an unrelated
+        # subject's event can never be referenced.
+        ForeignKeyConstraint(
+            ["reverses_event_id", "user_id", "role"],
+            ["honour_events.id", "honour_events.user_id", "honour_events.role"],
+            name="reversal_same_subject",
+            ondelete="RESTRICT",
+        ),
+        # A correction carrying an appeal must reverse the very event that
+        # appeal is about: (id, honour_event_id) is unique on honour_appeals.
+        ForeignKeyConstraint(
+            ["appeal_id", "reverses_event_id"],
+            ["honour_appeals.id", "honour_appeals.honour_event_id"],
+            name="appeal_for_reversed_event",
+            ondelete="RESTRICT",
+        ),
+        # Durable one-reversal-per-original protection (V1 contract).
+        Index(
+            "uq_honour_events_reverses_once",
+            "reverses_event_id",
+            unique=True,
+            postgresql_where=text("reverses_event_id IS NOT NULL"),
+        ),
         enum_check(UserRole, column="role", name="role_valid"),
         enum_check(AuditActorType, column="actor_type", name="actor_type_valid"),
         Index("ix_honour_events_user_role_sequence", "user_id", "role", "sequence_no"),
         Index("ix_honour_events_job", "job_id"),
         Index("ix_honour_events_dispute", "dispute_id"),
+        Index("ix_honour_events_assignment", "assignment_id"),
+        Index("ix_honour_events_appeal", "appeal_id"),
     )
 
     user_id: Mapped[uuid.UUID] = mapped_column(
@@ -76,6 +105,15 @@ class HonourEvent(UUIDPrimaryKey, CreatedAt, Base):
     )
     dispute_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("disputes.id", ondelete="RESTRICT"), nullable=True
+    )
+    assignment_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("booking_assignments.id", ondelete="RESTRICT"), nullable=True
+    )
+    reverses_event_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("honour_events.id", ondelete="RESTRICT"), nullable=True
+    )
+    appeal_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("honour_appeals.id", ondelete="RESTRICT"), nullable=True
     )
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     actor_type: Mapped[str] = mapped_column(String(16), nullable=False)

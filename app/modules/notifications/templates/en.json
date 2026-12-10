@@ -1,49 +1,185 @@
 {
-  "version": 1,
   "templates": {
-    "request_received": {"title": "New work request", "body": "You received a new work request."},
-    "request_accepted": {"title": "Request accepted", "body": "Your work request was accepted."},
-    "request_rejected": {"title": "Request declined", "body": "Your work request was declined."},
-    "request_expired": {"title": "Request expired", "body": "A work request expired without a response."},
-    "funding_needed": {"title": "Funding needed", "body": "Complete the required funding step for your booking."},
-    "funding_reminder": {"title": "Funding reminder", "body": "Your booking is waiting for the required funding step."},
-    "funding_expired": {"title": "Funding window expired", "body": "The funding window for this booking has expired."},
-    "booking_funded": {"title": "Booking funded", "body": "The booking funding step is complete."},
-    "worker_arrived": {"title": "Worker arrival reported", "body": "The worker reported arrival for the booking."},
-    "arrival_auto_confirmed": {"title": "Arrival status updated", "body": "The arrival status was updated automatically."},
-    "work_finished_review_started": {"title": "Work review started", "body": "Work was marked finished and is ready for review."},
-    "approval_reminder": {"title": "Work review reminder", "body": "Please review the completed work."},
-    "work_auto_approved": {"title": "Work review completed", "body": "The work review period ended and the status was updated."},
-    "payment_released": {"title": "Payment update", "body": "A payment operation was confirmed."},
-    "payment_failed_needs_action": {"title": "Payment needs attention", "body": "A payment operation needs attention. Please review the app."},
-    "refund_issued": {"title": "Refund update", "body": "A refund operation was confirmed."},
-    "no_show_reminder": {"title": "Attendance reminder", "body": "Please update the booking attendance status."},
-    "no_show_declared": {"title": "Attendance status updated", "body": "The booking attendance status was updated."},
-    "job_cancelled": {"title": "Booking update", "body": "The job or booking was cancelled."},
-    "cancellation_compensation": {"title": "Cancellation update", "body": "There is an update about cancellation compensation."},
-    "wage_proposal_received": {"title": "Wage proposal received", "body": "A wage proposal is waiting for your response."},
-    "wage_proposal_decided": {"title": "Wage proposal update", "body": "A wage proposal decision was recorded."},
-    "dispute_raised": {"title": "Dispute update", "body": "A dispute was raised about a booking."},
-    "dispute_response_due": {"title": "Dispute response requested", "body": "A response is requested for a dispute."},
-    "dispute_decided": {"title": "Dispute decision", "body": "A dispute decision was recorded. Review the app for details."},
-    "hold_expiry_warning": {"title": "Booking funds need attention", "body": "A funding hold needs timely review."},
-    "account_approved": {"title": "Role approved", "body": "Your {role} role review was approved."},
-    "account_rejected": {"title": "Role review update", "body": "Your {role} role review was not approved. Review the app for next steps."},
-    "account_suspended": {"title": "Account status update", "body": "Your account status changed. Review the app or contact support."},
-    "honour_changed": {"title": "Honour Score update", "body": "Your Honour Score history has an update."},
-    "payout_kyc_status": {"title": "Payout verification update", "body": "Your payout verification status has an update."},
-    "match_blast_new_job": {"title": "Work opportunity", "body": "A new work opportunity may be relevant to you."},
-    "interest_received": {"title": "Interest received", "body": "Someone expressed interest in a job."},
-    "approval_overdue": {"title": "Review queue overdue", "body": "An account review is overdue."},
-    "dispute_sla_24h": {"title": "Dispute review reminder", "body": "A dispute has reached its 24-hour review point."},
-    "dispute_sla_48h": {"title": "Dispute review reminder", "body": "A dispute has reached its 48-hour review point."},
-    "dispute_overdue": {"title": "Dispute review overdue", "body": "A dispute review is overdue."},
-    "stuck_payment": {"title": "Payment operation needs review", "body": "A payment operation needs operational review."},
-    "reconciliation_mismatch": {"title": "Reconciliation needs review", "body": "A reconciliation item needs operational review."},
-    "verification_document_decided": {"title": "Document review update", "body": "Your verification document review is complete. Review the app for its status."},
-    "profile_change_decided": {"title": "Profile review update", "body": "Your profile change review is complete. Review the app for its status."},
-    "recovery_review_rejected": {"title": "Recovery review update", "body": "Your account recovery request was not approved. Contact support if you need help."},
-    "recovery_completed": {"title": "Security update", "body": "Your account recovery was completed. If you did not request this, contact support."},
-    "recovery_old_phone_notice": {"title": "Account security notice", "body": "A request was made to change the phone number on your MoKama account. If this was not you, contact support."}
-  }
+    "account_approved": {
+      "body": "Your {role} role review was approved.",
+      "title": "Role approved"
+    },
+    "account_rejected": {
+      "body": "Your {role} role review was not approved. Review the app for next steps.",
+      "title": "Role review update"
+    },
+    "account_suspended": {
+      "body": "Your account status changed. Review the app or contact support.",
+      "title": "Account status update"
+    },
+    "approval_overdue": {
+      "body": "An account review is overdue.",
+      "title": "Review queue overdue"
+    },
+    "approval_reminder": {
+      "body": "Please review the completed work.",
+      "title": "Work review reminder"
+    },
+    "arrival_auto_confirmed": {
+      "body": "The arrival status was updated automatically.",
+      "title": "Arrival status updated"
+    },
+    "booking_funded": {
+      "body": "The booking funding step is complete.",
+      "title": "Booking funded"
+    },
+    "cancellation_compensation": {
+      "body": "There is an update about cancellation compensation.",
+      "title": "Cancellation update"
+    },
+    "dispute_decided": {
+      "body": "A dispute decision was recorded. Review the app for details.",
+      "title": "Dispute decision"
+    },
+    "dispute_overdue": {
+      "body": "A dispute review is overdue.",
+      "title": "Dispute review overdue"
+    },
+    "dispute_raised": {
+      "body": "A dispute was raised about a booking.",
+      "title": "Dispute update"
+    },
+    "dispute_response_due": {
+      "body": "A response is requested for a dispute.",
+      "title": "Dispute response requested"
+    },
+    "dispute_sla_24h": {
+      "body": "A dispute has reached its 24-hour review point.",
+      "title": "Dispute review reminder"
+    },
+    "dispute_sla_48h": {
+      "body": "A dispute has reached its 48-hour review point.",
+      "title": "Dispute review reminder"
+    },
+    "funding_expired": {
+      "body": "The funding window for this booking has expired.",
+      "title": "Funding window expired"
+    },
+    "funding_needed": {
+      "body": "Complete the required funding step for your booking.",
+      "title": "Funding needed"
+    },
+    "funding_reminder": {
+      "body": "Your booking is waiting for the required funding step.",
+      "title": "Funding reminder"
+    },
+    "hold_expiry_warning": {
+      "body": "A funding hold needs timely review.",
+      "title": "Booking funds need attention"
+    },
+    "honour_appeal_decided": {
+      "body": "Your Honour appeal was {state}. Any resulting score correction is recorded in your Honour Score history.",
+      "title": "Honour appeal decided"
+    },
+    "honour_changed": {
+      "body": "Your Honour Score history has an update.",
+      "title": "Honour Score update"
+    },
+    "interest_received": {
+      "body": "Someone expressed interest in a job.",
+      "title": "Interest received"
+    },
+    "job_cancelled": {
+      "body": "The job or booking was cancelled.",
+      "title": "Booking update"
+    },
+    "match_blast_new_job": {
+      "body": "A new work opportunity may be relevant to you.",
+      "title": "Work opportunity"
+    },
+    "no_show_declared": {
+      "body": "The booking attendance status was updated.",
+      "title": "Attendance status updated"
+    },
+    "no_show_reminder": {
+      "body": "Please update the booking attendance status.",
+      "title": "Attendance reminder"
+    },
+    "payment_failed_needs_action": {
+      "body": "A payment operation needs attention. Please review the app.",
+      "title": "Payment needs attention"
+    },
+    "payment_released": {
+      "body": "A payment operation was confirmed.",
+      "title": "Payment update"
+    },
+    "payout_kyc_status": {
+      "body": "Your payout verification status has an update.",
+      "title": "Payout verification update"
+    },
+    "profile_change_decided": {
+      "body": "Your profile change review is complete. Review the app for its status.",
+      "title": "Profile review update"
+    },
+    "reconciliation_mismatch": {
+      "body": "A reconciliation item needs operational review.",
+      "title": "Reconciliation needs review"
+    },
+    "recovery_completed": {
+      "body": "Your account recovery was completed. If you did not request this, contact support.",
+      "title": "Security update"
+    },
+    "recovery_old_phone_notice": {
+      "body": "A request was made to change the phone number on your MoKama account. If this was not you, contact support.",
+      "title": "Account security notice"
+    },
+    "recovery_review_rejected": {
+      "body": "Your account recovery request was not approved. Contact support if you need help.",
+      "title": "Recovery review update"
+    },
+    "refund_issued": {
+      "body": "A refund operation was confirmed.",
+      "title": "Refund update"
+    },
+    "request_accepted": {
+      "body": "Your work request was accepted.",
+      "title": "Request accepted"
+    },
+    "request_expired": {
+      "body": "A work request expired without a response.",
+      "title": "Request expired"
+    },
+    "request_received": {
+      "body": "You received a new work request.",
+      "title": "New work request"
+    },
+    "request_rejected": {
+      "body": "Your work request was declined.",
+      "title": "Request declined"
+    },
+    "stuck_payment": {
+      "body": "A payment operation needs operational review.",
+      "title": "Payment operation needs review"
+    },
+    "verification_document_decided": {
+      "body": "Your verification document review is complete. Review the app for its status.",
+      "title": "Document review update"
+    },
+    "wage_proposal_decided": {
+      "body": "A wage proposal decision was recorded.",
+      "title": "Wage proposal update"
+    },
+    "wage_proposal_received": {
+      "body": "A wage proposal is waiting for your response.",
+      "title": "Wage proposal received"
+    },
+    "work_auto_approved": {
+      "body": "The work review period ended and the status was updated.",
+      "title": "Work review completed"
+    },
+    "work_finished_review_started": {
+      "body": "Work was marked finished and is ready for review.",
+      "title": "Work review started"
+    },
+    "worker_arrived": {
+      "body": "The worker reported arrival for the booking.",
+      "title": "Worker arrival reported"
+    }
+  },
+  "version": 1
 }

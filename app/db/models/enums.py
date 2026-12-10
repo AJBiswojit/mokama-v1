@@ -457,6 +457,33 @@ class MessageAuthorType(TextEnum):
     SYSTEM = "system"
 
 
+class HonourEventType(TextEnum):
+    """Stable Honour event catalogue (binding Part M M6 with the E8 weights).
+
+    One enum so later producer modules cannot misspell an event type. The
+    positive and negative policies behind each value are documented in
+    ``docs/HONOUR.md``; weights resolve from the typed ``HONOUR_*`` settings.
+    """
+
+    COMPLETED_WORK = "completed_work"
+    FAST_ACCEPT = "fast_accept"
+    NO_RESPONSE = "no_response"
+    REJECTED_REQUEST = "rejected_request"
+    WORKER_NO_SHOW = "worker_no_show"
+    WORKER_CANCEL = "worker_cancel"
+    EMPLOYER_ON_TIME = "employer_on_time"
+    FUNDING_MISSED = "funding_missed"
+    EMPLOYER_LATE_CANCEL = "employer_late_cancel"
+    EMPLOYER_SILENT_REVIEW = "employer_silent_review"
+    DISPUTE_RAISED = "dispute_raised"
+    DISPUTE_LOST = "dispute_lost"
+    DISPUTE_WON = "dispute_won"
+    DISPUTE_NEUTRAL = "dispute_neutral"
+    DISPUTE_FRIVOLOUS = "dispute_frivolous"
+    ADMIN_ADJUST = "admin_adjust"
+    CORRECTION = "correction"
+
+
 class HonourAppealStatus(TextEnum):
     OPEN = "open"
     UNDER_REVIEW = "under_review"
@@ -599,6 +626,7 @@ _assert_nonempty(
         DisputeDecision,
         DisputeSettlementStatus,
         MessageAuthorType,
+        HonourEventType,
         HonourAppealStatus,
         NotificationChannel,
         DeliveryStatus,

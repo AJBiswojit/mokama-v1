@@ -904,3 +904,75 @@ Redis Pub/Sub only as wake-up hints. Per-user stream positions serialize under
 the user row lock so sequence order follows commit order; every wake-up is
 followed by PostgreSQL catch-up. Streams are bounded and do not hold a DB
 connection for their lifetime.
+
+## D-08-01 — Durable event identity, not HTTP idempotency, is the replay key (2026-12-10)
+
+Every Honour event carries the Part D7 durable identity
+`event_type:scope_type:scope_id:user_id:role` in `honour_events.idempotency_key`
+(UNIQUE). Replay of the same identity returns the original persisted outcome
+even after settings change; a conflicting reason (or authorised delta) under
+the same identity is rejected. Administrative adjustments add a caller-scoped
+operation reference (`admin_id.operation_ref`) so their identity survives HTTP
+idempotency-key expiry. Random event ids and expiring-HTTP-idempotency-only
+identities are rejected by construction.
+
+## D-08-02 — Reversal is forward compensation of the EFFECTIVE delta (2026-12-10)
+
+Binding approval decision: one full reversal per original event, valued
+−(original effective delta) and clamped; never a reversal of a reversal
+(`uq_honour_events_reverses_once`, composite same-subject FKs). Historical
+requested deltas remain visible: a +5 that clamped to +2 reverses as −2 and
+the original row is never rewritten. Approved appeals always produce a
+correction event even when its effective delta is zero (recorded and notified).
+
+## D-08-03 — Employer `completed_work` is counter-only weight 0 — RESOLVED, APPROVED (2026-12-10)
+
+**Resolution (approved at the Prompt 08 merge gate, 2026-12-10).** For one
+eligible completed-and-paid assignment the engine records two role-scoped
+durable identities on the same domain object:
+
+* worker `completed_work` — requested delta **+5**, the worker `jobs_completed`
+  counter increments once;
+* employer `completed_work` — requested delta **0**, the employer
+  `jobs_completed` counter increments once, the score does not change and no
+  ordinary score-change notification is emitted.
+
+The employer on-time reward remains a separate `employer_on_time` **+3** event
+with its own binding eligibility; the employer is never granted +5 for
+`completed_work`. Each event carries its own distinct durable identity scoped
+to `(event, domain object, user, role)`, so both counters increment at most
+once per role, repeated processing replays the original outcome without
+duplicating counters, and a rollback preserves score, counters, events and
+outbox consistency. No new score weight and no duplicate counter system is
+introduced: the weight table stays as specified (worker +5) and the employer
+requirement is satisfied by the zero-weight counter event.
+
+Evidence: `test_d0803_distinct_identities_counters_and_employer_zero_weight`
+and `test_d0803_outer_failure_rolls_back_score_counters_events_outbox`
+(tests/integration/test_honour_merge_gate.py).
+
+## D-08-04 — Appeal authority, independence and one lifecycle (2026-12-10)
+
+Appeal decisions require moderator or super_admin (support denied) with the
+current session and the Prompt 06 review identity attestation; the in-transaction
+recheck uses the authoritative admin row, and a linked admin can never decide
+their own marketplace record (blocked when independence is unestablishable).
+One review lifecycle per original event; no submission deadline (72 h SLA is a
+review target, no auto-approve), no withdrawal, no automatic reopen.
+
+## D-08-05 — Admin adjustment proof, bounds and non-effects (2026-12-10)
+
+`POST /api/v1/admin/honour/adjust` requires recent password+TOTP proof (5-minute
+Prompt 06 contract), an explicit target user and role, a nonzero |Δ| ≤
+min(`HONOUR_ADMIN_ADJUST_MAX`, 10), a bounded mandatory reason and a durable
+caller-scoped operation id in addition to the HTTP idempotency key. There is no
+set-score endpoint. Adjustments never touch counters and are conflict-of-
+interest blocked and audited in-transaction.
+
+## D-08-06 — Zero-weight fairness keys are unfailable (2026-12-10)
+
+`no_response`, `rejected_request`, `dispute_raised` and `dispute_neutral` are
+weight 0 unconditionally: registry bounds lock the four settings at 0..0 and
+the service forces zero regardless of stored configuration. Historical event
+weights are immutable; config never rewrites history. New HONOUR_* keys are
+registry-only (no HTTP-editable settings added).

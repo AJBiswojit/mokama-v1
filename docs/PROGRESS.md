@@ -1,5 +1,45 @@
 # Implementation progress
 
+## Prompt 08 — Honour Score, event history and appeals (2026-12-10; merge gate complete, PR #10)
+
+Assigned branch: `arena/dc2347d7-mokama-v1`, based on merged main `b9f206f`
+(Prompt 07 PR #9 merged at `7668005`). Migration `e4a17c92d5b8` is the single
+Alembic head and adds no new tables: three nullable honour provenance columns,
+composite same-subject/appeal FKs, one-reversal-per-original uniqueness, the
+widened one-optional-scope CHECK and the deferred assignment-party trigger,
+plus a downgrade guard over populated rows. The engine lives in
+`app/modules/honour/` (events policy catalogue, repository, service, router,
+unscheduled verify handler) and registers six endpoints under `/api/v1`.
+Registry gains the 15 approved `HONOUR_*` keys (zero-weight fairness keys
+locked at 0..0; `HONOUR_ADMIN_ADJUST_MAX` bounded to 10; no HTTP-editable
+settings). The `honour_appeal_decided` notification (en/hi/or) covers both
+outcomes and any correction in one message; corrections never emit separate
+score messages. Full chained `make ci-tests`: 792 passed (453 unit, 339
+integration), zero skips, 87.45% coverage vs the 85% floor on real
+PostgreSQL 16 + Redis 6.2. Strict mypy (app+scripts+tests), ruff, docs-check,
+docker-validate and the dependency audit pass; `alembic check` shows zero
+drift and the migration suite (upgrade from prior state, fresh install,
+guarded downgrade, restricted grants) is green. `HONOUR_VERIFY` is
+UNSCHEDULED — Prompt 09 schedules it; `HONOUR_APPEAL_OVERDUE` is a later
+prompt. Synthetic fixtures exercise future producer contracts only and are
+never described as live integrations.
+
+Merge gate (2026-12-10): D-08-03 resolved and approved (worker `completed_work`
++5 with the worker `jobs_completed` counter; employer `completed_work`
+requested delta 0 with the employer counter only, no score change and no
+score-change notification; the separate +3 `employer_on_time` reward keeps its
+own eligibility; never an employer +5). Three genuine defects corrected: the
+dispute win/loss evidence contract now binds to the decided outcome, malformed
+producer evidence raises the validation envelope, and `HONOUR_VERIFY` counts
+eventless profiles under the missing-genesis baseline. Focused merge-gate
+evidence (25 tests in `tests/integration/test_honour_merge_gate.py`, backup-code
+recent-TOTP denial in `tests/integration/test_admin_security.py`) brings the
+suite to 818 passed (453 unit / 365 integration, zero skips) at 87.75%
+coverage; Honour module 86% separately (events 97%, repository 92%, router
+94%, service 80%, verify 92%). Restricted `mokama_app` execution, DB-boundary
+reversal constraints, Prompt 07 materialization, the verify detection battery
+and confidentiality spot-checks all pass on real PostgreSQL 16 + Redis 6.2.
+
 ## Prompt 07 — notifications, delivery and transactional outbox (PR review)
 
 Assigned branch: `arena/2ad00729-mokama-v1`, based on merged Prompt 06

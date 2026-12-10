@@ -134,7 +134,8 @@ async def test_catalogue_channel_policy_and_inbox_service(
 ) -> None:
     validate_catalogue_completeness()
     assert len(REQUIRED_TYPES) == 39
-    assert len(ALL_TYPES) == 44
+    # 44 Prompt 07 templates plus Prompt 08's honour_appeal_decided.
+    assert len(ALL_TYPES) == 45
     assert render_template("account_approved", "xx", {"role": "worker"}).language == "en"
     assert "worker" in render_template("account_approved", "en", {"role": "worker"}).body
     with pytest.raises(ValueError):
