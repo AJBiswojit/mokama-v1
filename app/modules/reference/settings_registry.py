@@ -443,12 +443,13 @@ REGISTRY: Final[tuple[SettingDef, ...]] = (
         50,
         unit="points",
         description=(
-            "Starting honour score for every user and role. The 0..100 clamp is a Part "
-            "M invariant of the engine, not a setting."
+            "Starting honour score for every user and role. Frozen at the binding "
+            "initial score of 50; the 0..100 clamp is a Part M invariant of the "
+            "engine, not a setting."
         ),
         owner="08",
-        minimum=0,
-        maximum=100,
+        minimum=50,
+        maximum=50,
     ),
     _int(
         "HONOUR_FAST_ACCEPT_DELTA",
@@ -463,10 +464,13 @@ REGISTRY: Final[tuple[SettingDef, ...]] = (
         "HONOUR_FAST_ACCEPT_DAILY_LIMIT",
         1,
         unit="count",
-        description="Fast-acceptance rewards one worker may receive per day.",
+        description=(
+            "Fast-acceptance rewards one worker may receive per local day "
+            "(Asia/Kolkata). Frozen at the binding maximum of one."
+        ),
         owner="08",
         minimum=1,
-        maximum=10,
+        maximum=1,
     ),
     _int(
         "HONOUR_COMPLETED_WORK_DELTA",
@@ -499,19 +503,133 @@ REGISTRY: Final[tuple[SettingDef, ...]] = (
         "HONOUR_NO_RESPONSE_DELTA",
         0,
         unit="points",
-        description="Unanswered or undelivered request. No honour penalty (Part M M6, E9).",
+        description=(
+            "Unanswered or undelivered request. Mandatory zero-weight fairness "
+            "policy (Part M M6): no honour penalty, not configurable."
+        ),
         owner="08",
-        minimum=-100,
-        maximum=100,
+        minimum=0,
+        maximum=0,
     ),
     _int(
         "HONOUR_REJECTED_REQUEST_DELTA",
         0,
         unit="points",
-        description="Rejected request. No honour penalty (owner decision D4).",
+        description=(
+            "Rejected request. Mandatory zero-weight fairness policy (owner "
+            "decision D4): no honour penalty, not configurable."
+        ),
+        owner="08",
+        minimum=0,
+        maximum=0,
+    ),
+    _int(
+        "HONOUR_WORKER_CANCEL_DELTA",
+        -6,
+        unit="points",
+        description="Worker cancels after booking (per cancellation incident).",
         owner="08",
         minimum=-100,
         maximum=100,
+    ),
+    _int(
+        "HONOUR_FUNDING_MISSED_DELTA",
+        -2,
+        unit="points",
+        description=(
+            "Employer misses an applicable funding window, once per distinct "
+            "missed obligation (never double-charged per incident)."
+        ),
+        owner="08",
+        minimum=-100,
+        maximum=100,
+    ),
+    _int(
+        "HONOUR_EMPLOYER_LATE_CANCEL_DELTA",
+        -3,
+        unit="points",
+        description="Employer cancels within 12 hours of start after booking.",
+        owner="08",
+        minimum=-100,
+        maximum=100,
+    ),
+    _int(
+        "HONOUR_EMPLOYER_SILENT_REVIEW_DELTA",
+        -1,
+        unit="points",
+        description="Employer silent past the review window; auto-approve used.",
+        owner="08",
+        minimum=-100,
+        maximum=100,
+    ),
+    _int(
+        "HONOUR_DISPUTE_RAISED_DELTA",
+        0,
+        unit="points",
+        description=(
+            "Raising a dispute. Mandatory zero-weight fairness policy (Part M "
+            "M6): no penalty for raising, not configurable."
+        ),
+        owner="08",
+        minimum=0,
+        maximum=0,
+    ),
+    _int(
+        "HONOUR_DISPUTE_LOST_DELTA",
+        -5,
+        unit="points",
+        description=(
+            "Dispute lost under explicit applicable fault attribution only; "
+            "never inferred from payout splits."
+        ),
+        owner="08",
+        minimum=-100,
+        maximum=100,
+    ),
+    _int(
+        "HONOUR_DISPUTE_WON_DELTA",
+        2,
+        unit="points",
+        description="Dispute won under the approved explicit fault-attribution policy.",
+        owner="08",
+        minimum=-100,
+        maximum=100,
+    ),
+    _int(
+        "HONOUR_DISPUTE_NEUTRAL_DELTA",
+        0,
+        unit="points",
+        description=(
+            "Neutral or near 50/50 split outcome. Mandatory zero-weight fairness "
+            "policy (Part M M6): not configurable."
+        ),
+        owner="08",
+        minimum=0,
+        maximum=0,
+    ),
+    _int(
+        "HONOUR_DISPUTE_FRIVOLOUS_DELTA",
+        -3,
+        unit="points",
+        description=(
+            "Dispute marked frivolous after an explicit supported finding; never "
+            "automatic because a claimant lost."
+        ),
+        owner="08",
+        minimum=-100,
+        maximum=100,
+    ),
+    _int(
+        "HONOUR_ADMIN_ADJUST_MAX",
+        10,
+        unit="points",
+        description=(
+            "Maximum absolute requested delta for one exceptional administrator "
+            "adjustment (binding cap 10; per-operation, not cumulative)."
+        ),
+        owner="08",
+        minimum=1,
+        maximum=10,
     ),
     _int(
         "HONOUR_APPEAL_SLA_SECONDS",
