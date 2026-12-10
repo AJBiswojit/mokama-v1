@@ -20,6 +20,8 @@ ADMIN_ONLY_TYPES: Final[frozenset[str]] = frozenset(
         "dispute_overdue",
         "stuck_payment",
         "reconciliation_mismatch",
+        # Prompt 09: terminal scheduler failure alert (approved decision e).
+        "scheduler_action_failed",
     }
 )
 REQUIRED_TYPES: Final[frozenset[str]] = frozenset(

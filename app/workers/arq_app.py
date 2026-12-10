@@ -14,11 +14,15 @@ from app.core.db import create_engine, create_sessionmaker
 from app.core.logging import get_logger
 from app.modules.notifications.delivery import DeliveryWorker
 from app.modules.reference.settings_service import SettingsService
+from app.modules.scheduler.handlers import production_registry
 from app.workers.outbox_publisher import OutboxPublisher
+from app.workers.scheduler_loop import SchedulerEngine
 
 WORKER_IMPLEMENTED: Final[bool] = True
 DEFAULT_QUEUE_NAME = "arq:queue:mokama"
 _POLL_SECONDS = frozenset(range(0, 60, 5))
+#: Binding Part E11 cadence for the deadline-engine tick.
+_TICK_SECONDS = frozenset(range(0, 60, 15))
 logger = get_logger(__name__)
 
 
@@ -31,12 +35,19 @@ async def poll_notification_work(ctx: dict[str, Any]) -> dict[str, Any]:
     return {"outbox": outbox_result, "deliveries": delivery_result}
 
 
+async def run_scheduler_tick(ctx: dict[str, Any]) -> dict[str, Any]:
+    """One deadline-engine tick: recover, materialize, claim, execute, beat."""
+    engine: SchedulerEngine = ctx["scheduler_engine"]
+    return await engine.tick()
+
+
 class WorkerSettings:
     """ARQ entry point with a five-second durable notification poll cadence."""
 
-    functions: ClassVar[list[WorkerCoroutine]] = [poll_notification_work]
+    functions: ClassVar[list[WorkerCoroutine]] = [poll_notification_work, run_scheduler_tick]
     cron_jobs: ClassVar[list[Any]] = [
-        cron(poll_notification_work, second=set(_POLL_SECONDS), run_at_startup=True)
+        cron(poll_notification_work, second=set(_POLL_SECONDS), run_at_startup=True),
+        cron(run_scheduler_tick, second=set(_TICK_SECONDS), run_at_startup=True),
     ]
     queue_name: ClassVar[str] = DEFAULT_QUEUE_NAME
     max_jobs: ClassVar[int] = 4
@@ -73,9 +84,15 @@ class WorkerSettings:
             settings_service,
             adapters={},
         )
+        ctx["scheduler_engine"] = SchedulerEngine(
+            sessions, settings, ctx["clock"], ctx["redis"], production_registry()
+        )
         logger.info("notification_worker_started", queue_name=self.queue_name)
 
     async def _on_shutdown(self, ctx: dict[str, Any]) -> None:
+        scheduler: SchedulerEngine | None = ctx.get("scheduler_engine")
+        if scheduler is not None:
+            scheduler.request_stop()
         engine = ctx.get("engine")
         if engine is not None:
             await engine.dispose()
@@ -87,7 +104,8 @@ def describe() -> dict[str, Any]:
         "implemented": WORKER_IMPLEMENTED,
         "detail": "Prompt 07 ARQ notification worker exists; API has no worker heartbeat",
         "queue_name": DEFAULT_QUEUE_NAME,
-        "functions": [poll_notification_work.__name__],
+        "functions": [poll_notification_work.__name__, run_scheduler_tick.__name__],
         "cron_poll_seconds": sorted(_POLL_SECONDS),
+        "scheduler_tick_seconds": sorted(_TICK_SECONDS),
         "external_providers_configured": False,
     }
