@@ -27,6 +27,7 @@ from app.db.models.identity import (
 )
 from app.db.models.reference import Block, District, EmployerCategory, State, Trade
 from app.db.models.trust_ops import RiskFlag
+from app.modules.scheduler import service as scheduler_service
 from app.modules.users import repository as repo
 
 _IST = ZoneInfo("Asia/Kolkata")
@@ -713,6 +714,17 @@ class ProfileService:
             if user.status != "active":
                 user.status = "under_review"
             await uow.session.flush()
+            # Prompt 09: the approval queue SLA timers commit atomically with
+            # this submission (durable identity per approval request).
+            for action_type, hours in scheduler_service.APPROVAL_SLA_ACTIONS:
+                await scheduler_service.schedule(
+                    uow.session,
+                    action_type=action_type,
+                    entity_type="approval_request",
+                    entity_id=approval.id,
+                    run_at=now + dt.timedelta(hours=hours),
+                    payload={"submitted_at": now.isoformat()},
+                )
             return {"status": "under_review", "request_id": str(approval.id)}
         raise AssertionError("unit of work suppressed a return")
 

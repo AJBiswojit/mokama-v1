@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import uuid
 from typing import Any
@@ -23,6 +24,8 @@ from app.modules.admin_auth.permissions import RECOVERY, REVIEW
 from app.modules.admin_auth.service import AdminAuth, Principal
 from app.modules.admin_console import repository as repo
 from app.modules.reference.settings_service import SettingsService
+from app.modules.scheduler import service as scheduler_service
+from app.modules.scheduler.service import InvalidActionStateError
 from app.modules.users import repository as profiles
 from app.modules.users.service import ProfileService, profile_change_baseline
 from app.modules.users.storage import make_storage
@@ -353,6 +356,20 @@ class Reviews:
             row.state = "approved" if accept else "rejected"
             row.reviewed_by = actor.id
             row.reason = reason
+        if kind == "approvals":
+            # Prompt 09: a decided review makes the SLA timers pointless, so
+            # they are cancelled in the same transaction (E11 step 6). A timer
+            # that already fired is reported, never retroactively cancelled,
+            # and legacy submissions without timers are simply skipped.
+            for action_type, _hours in scheduler_service.APPROVAL_SLA_ACTIONS:
+                with contextlib.suppress(InvalidActionStateError):
+                    await scheduler_service.cancel(
+                        session,
+                        action_type=action_type,
+                        entity_id=target,
+                        reason="review_decided",
+                        now=now,
+                    )
         after = repo.state_of(row)
         audit_after: dict[str, Any] = {"state": after}
         if explanation and kind != "phone-recoveries":

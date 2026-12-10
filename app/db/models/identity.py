@@ -424,6 +424,8 @@ class OTPEvent(UUIDPrimaryKey, CreatedAt, Base):
     __tablename__ = "otp_events"
     __table_args__ = (
         Index("ix_otp_events_phone_purpose_created", "phone_hash", "purpose", "created_at"),
+        # J4 30-day retention purge (OTP_LOG_PURGE) filters on created_at alone.
+        Index("ix_otp_events_created_at", "created_at"),
     )
 
     phone_hash: Mapped[str] = mapped_column(String(64), nullable=False)

@@ -36,7 +36,7 @@ logger = get_logger(__name__)
 
 #: Prompt 01 remains the ancestor; Prompt 02 owns the current linear head.
 PROMPT_01_REVISION = "0001_idempotency_keys"
-HEAD_REVISION = "e4a17c92d5b8"
+HEAD_REVISION = "a7c3f5e82b41"
 #: Prompt 01 alone owns this infrastructure table. Prompt 02 extends, never recreates it.
 PROMPT_01_TABLES = {"idempotency_keys", "alembic_version"}
 
@@ -422,7 +422,7 @@ def test_scratch_table_detection_separates_leaks_from_schema() -> None:
 def test_prompt_02_extends_prompt_01_without_recreating_its_table(alembic_target: str) -> None:
     """Prompt 01's revision/table ownership stays stable as Prompt 02 advances."""
     assert PROMPT_01_REVISION == "0001_idempotency_keys"
-    assert HEAD_REVISION == "e4a17c92d5b8"
+    assert HEAD_REVISION == "a7c3f5e82b41"
     assert "0006_auth_sessions" in _output(_alembic("history", database_url=alembic_target))
     assert {"idempotency_keys", "alembic_version"} == PROMPT_01_TABLES
 
@@ -1290,10 +1290,16 @@ async def test_scheduler_outbox_and_payment_operation_keys_are_durable(
                 "entity_type": "assignment",
                 "entity_id": data["assignment_id"],
                 "run_at": dt.datetime.now(dt.UTC),
+                "logical_key": f"test-expiry:assignment:{data['assignment_id']}:v1",
             }
             action_sql = text("""
-                INSERT INTO scheduled_actions (action_type, entity_type, entity_id, run_at)
-                VALUES (:action_type, :entity_type, :entity_id, :run_at)
+                INSERT INTO scheduled_actions (
+                    action_type, entity_type, entity_id, run_at,
+                    logical_key, original_run_at, generation
+                ) VALUES (
+                    :action_type, :entity_type, :entity_id, :run_at,
+                    :logical_key, :run_at, 1
+                )
             """)
             await connection.execute(action_sql, action)
             with pytest.raises(Exception, match="uq_scheduled_actions_active_entity"):
@@ -2455,3 +2461,84 @@ async def test_prompt07_upgrade_preserves_legacy_records_without_confirming_deli
         assert HEAD_REVISION in _output(current)
     finally:
         await engine.dispose()
+
+
+async def test_prompt09_upgrade_preserves_legacy_scheduled_action_rows(
+    alembic_target: str,
+) -> None:
+    """Rows created before the Prompt 09 upgrade survive it untouched: they
+    keep their original identity and receive the documented non-conflicting
+    legacy logical identity ``legacy:<row id>`` (no historical occurrence is
+    invented) with ``original_run_at`` pinned to their original deadline."""
+    # alembic 'upgrade' never downgrades: step the shared scratch database back
+    # explicitly. Clearing the table first satisfies the documented downgrade
+    # guard (it refuses to discard populated identity/outcome rows).
+    assert _alembic("upgrade", "head", database_url=alembic_target).returncode == 0
+    setup_engine = _engine(alembic_target)
+    try:
+        async with setup_engine.begin() as connection:
+            await connection.execute(text("DELETE FROM scheduled_actions"))
+    finally:
+        await setup_engine.dispose()
+    downgrade = _alembic("downgrade", "e4a17c92d5b8", database_url=alembic_target)
+    assert downgrade.returncode == 0, downgrade.stdout + downgrade.stderr
+    engine = _engine(alembic_target)
+    legacy_ids = [uuid.uuid4(), uuid.uuid4()]
+    run_at = dt.datetime(2026, 1, 1, 6, 0, tzinfo=dt.UTC)
+    try:
+        async with engine.begin() as connection:
+            # Prompt 02-era column shape only.
+            await connection.execute(
+                text(
+                    "INSERT INTO scheduled_actions "
+                    "(id, action_type, entity_type, entity_id, run_at, status, attempts, payload) "
+                    "VALUES (:id1, 'LEGACY_JOB_EXPIRE', 'job', :e1, :run, 'pending', 1, "
+                    " '{\"legacy\": true}'), "
+                    " (:id2, 'LEGACY_REVIEW_EXPIRE', 'job', :e2, :run, 'done', 2, "
+                    " '{\"legacy\": true}')"
+                ),
+                {
+                    "id1": legacy_ids[0],
+                    "id2": legacy_ids[1],
+                    "e1": uuid.uuid4(),
+                    "e2": uuid.uuid4(),
+                    "run": run_at,
+                },
+            )
+            await connection.execute(
+                text("UPDATE scheduled_actions SET completed_at = :run WHERE id = :id2"),
+                {"run": run_at, "id2": legacy_ids[1]},
+            )
+    finally:
+        await engine.dispose()
+
+    upgrade = _alembic("upgrade", "head", database_url=alembic_target)
+    assert upgrade.returncode == 0, upgrade.stdout + upgrade.stderr
+
+    engine = _engine(alembic_target)
+    try:
+        async with engine.connect() as connection:
+            rows = {
+                row.id: row
+                for row in (
+                    await connection.execute(
+                        text(
+                            "SELECT id, action_type, status, attempts, run_at, "
+                            "logical_key, generation, original_run_at, payload "
+                            "FROM scheduled_actions WHERE id = ANY(:ids)"
+                        ),
+                        {"ids": legacy_ids},
+                    )
+                ).all()
+            }
+    finally:
+        await engine.dispose()
+    assert set(rows) == set(legacy_ids)
+    for row_id in legacy_ids:
+        row = rows[row_id]
+        assert row.logical_key == f"legacy:{row_id}"  # documented legacy identity
+        assert row.generation == 1
+        assert row.original_run_at == run_at  # original deadline provenance kept
+    assert rows[legacy_ids[0]].status == "pending" and rows[legacy_ids[0]].attempts == 1
+    assert rows[legacy_ids[1]].status == "done" and rows[legacy_ids[1]].attempts == 2
+    assert rows[legacy_ids[0]].payload == {"legacy": True}

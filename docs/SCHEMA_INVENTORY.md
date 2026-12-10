@@ -16,8 +16,9 @@ approved overrides and exact policy wording are in `docs/DECISIONS.md`.
 | `0004_schema_integrity` | `0003_runtime_permissions` | Immutable accepted-assignment and escrow-tranche terms; use persisted employment timezone rather than constraining every job to one timezone. |
 
 At the end of Prompt 02 the linear head was `0004_schema_integrity`; Prompt 06
-advanced it to `0008_admin_security`, Prompt 07 to `1bd7c0ba45f3`, and the
-current sole head is `e4a17c92d5b8` (Prompt 08 below). Historical
+advanced it to `0008_admin_security`, Prompt 07 to `1bd7c0ba45f3`, Prompt 08 to
+`e4a17c92d5b8`, and the current sole head is `a7c3f5e82b41` (Prompt 09 below,
+66 tables). Historical
 revisions contain literal DDL and do not import mutable application models or
 enums. Downgrading Prompt 02 drops only Prompt 02 tables and database-scoped
 objects; `0001` remains independently reversible. The extension downgrade is a
@@ -254,3 +255,35 @@ still cannot UPDATE/DELETE/TRUNCATE business rows. No tables, grants or
 protected runtime permissions are broadened by this revision. The models keep
 one `Base` and the migration is literal DDL: `alembic check` reports zero drift
 against the single head.
+
+## Prompt 09 — scheduled actions and outbox column grants (`a7c3f5e82b41`)
+
+The sole head extends `e4a17c92d5b8`. The table inventory is unchanged at
+66: `scheduled_actions` (created by Prompt 02) is extended in place with the
+durable scheduler identity and outcome columns, plus the
+`ix_otp_events_created_at` purge index. Columns: `logical_key` VARCHAR(200) UNIQUE NOT NULL (backfilled
+`'legacy:'||id` for pre-existing rows — no fabricated history),
+`action_type`/`entity_type`/`entity_id`/`generation` (CHECK ≥ 1),
+`run_at` + `original_run_at` due provenance (backfilled from `run_at`),
+`status`, `attempts`, `lease_token`/`lease_expires_at`/`fencing_token`/
+`claimed_at`/`last_attempt_at`, `payload`/`result` JSONB, `completed_at`,
+`last_error`, `error_class`, `cancelled_at`/`cancel_reason`, and
+`superseded_by` (self FK ON DELETE RESTRICT). CHECKs pin coherent states:
+`cancelled_state_coherent`, `failed_has_error_class`, `done_has_completed_at`,
+`superseded_not_self`; `uq_scheduled_actions_logical_key` gives the durable
+all-state identity and `uq_scheduled_actions_active_entity` (partial, on
+`status IN ('pending','running')`) bounds the active generation per
+`(action_type, entity_id)`. Indexes: `status/run_at` claim, `status/
+lease_expires_at` recovery.
+
+The migration also fixes the outbox privilege defect (§24), reproduced first
+with the real `mokama_app` role: `UPDATE outbox_events` failed with
+InsufficientPrivilegeError under the previous INSERT/SELECT-only grants. The
+fix grants column-level UPDATE on exactly
+`status, published_at, attempts, next_attempt_at, lease_token, lease_expires_at,
+fencing_token, claimed_at, last_attempt_at, last_error` (ten columns), keeping
+table-level INSERT/SELECT only; DELETE, TRUNCATE, and UPDATE of `payload`/
+`event_key` remain denied (verified after on `mokama_outbox_repro`). Workers
+never run as the migration owner. Downgrade revokes the ten column grants and
+drops only the Prompt 09 table and index (guarded). One `Base`, literal DDL,
+`alembic check` clean against the single head.

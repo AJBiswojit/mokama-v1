@@ -1,5 +1,25 @@
 # Implementation progress
 
+## Prompt 09 — Durable scheduler (2026-12-10)
+
+Built and tested on `arena/f011bcdc-mokama-v1`. Prompt 08 is **MERGED**
+(PR #10); its `run_verification` is the `HONOUR_VERIFY` scheduler handler and
+`HONOUR_VERIFY` is now scheduled (03:00 IST) instead of unscheduled.
+`HONOUR_APPEAL_OVERDUE` remains a future Prompt 18 timer (manifest entry only).
+
+Delivered: `scheduled_actions` schema + outbox column-grant fix (migration
+`a7c3f5e82b41`, evidence on `mokama_outbox_repro`), scheduler lifecycle
+service/contracts/manifest/recurrence, six production handlers with the
+Mode A/B execution contracts and replay-stable state map, the E11 dispatcher
+with heartbeat → `/readyz` required check, SLA timer producers and
+cancellation hooks, `scheduler_action_failed` admin alert type, and the §28
+test matrix. Full contract and limitations: `docs/SCHEDULER.md`.
+
+Known gaps recorded there: no admin-recipient notification delivery channel
+exists yet (audit + templates are the alert surface until Prompt 13); manifest
+name reconciliation (§28 canonical vs Part M8 narrative names) lands with
+Prompts 11–14; period-based recurring types are declared but not materialized.
+
 ## Prompt 08 — Honour Score, event history and appeals (2026-12-10; merge gate complete, PR #10)
 
 Assigned branch: `arena/dc2347d7-mokama-v1`, based on merged main `b9f206f`

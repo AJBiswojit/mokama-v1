@@ -133,9 +133,10 @@ async def test_catalogue_channel_policy_and_inbox_service(
     frozen_clock: FrozenClock,
 ) -> None:
     validate_catalogue_completeness()
-    assert len(REQUIRED_TYPES) == 39
-    # 44 Prompt 07 templates plus Prompt 08's honour_appeal_decided.
-    assert len(ALL_TYPES) == 45
+    # Prompt 09 adds the admin-only scheduler_action_failed alert type.
+    assert len(REQUIRED_TYPES) == 40
+    # 44 Prompt 07 templates + honour_appeal_decided (08) + scheduler_action_failed (09).
+    assert len(ALL_TYPES) == 46
     assert render_template("account_approved", "xx", {"role": "worker"}).language == "en"
     assert "worker" in render_template("account_approved", "en", {"role": "worker"}).body
     with pytest.raises(ValueError):

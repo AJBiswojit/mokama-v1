@@ -1,24 +1,41 @@
 # Session handover
 
-## Current task — Prompt 08 Honour Score, history and appeals (merge gate complete; PR #10)
+## Current task — Prompt 09 durable scheduler (implementation complete)
 
-Work is on assigned branch `arena/dc2347d7-mokama-v1`, based on merged main
+Work is on assigned branch `arena/f011bcdc-mokama-v1`, based on merged main
+`404e113` (Prompt 08 PR #10 **MERGED**). Prompt 09 migration `a7c3f5e82b41`
+is the single Alembic head: the Prompt 02 `scheduled_actions` table
+extended in place with durable all-state `logical_key` identity plus the `otp_events(created_at)`
+index, and the §24 outbox **column-level** UPDATE grant (defect reproduced and
+fixed on scratch DB `mokama_outbox_repro`; evidence in `docs/SCHEDULER.md`).
+The scheduler engine, six production handlers, SLA timer producers/cancel
+hooks, heartbeat → `/readyz` required check, `scheduler_action_failed` admin
+alert type and the §28 test matrix all land on this branch. Read
+`docs/SCHEDULER.md` for the full contracts (identity, lock order, dispatcher,
+retry, modes, handlers, heartbeat) and the honest limitations (no
+admin-recipient notification delivery channel yet; manifest §28-vs-M8 name
+reconciliation deferred to Prompts 11–14). Do not switch branches, push to
+`main`, merge the PR, or start Prompt 10. `HONOUR_VERIFY` is now scheduled
+(03:00 IST) via Prompt 08's `run_verification`; `HONOUR_APPEAL_OVERDUE` and
+all other future workflow types are manifest-declared only and fail
+observably if ever reached. All Prompt 02..08 capabilities are preserved.
+
+## Prompt 08 — Honour Score, event history and appeals (historical; PR #10 MERGED)
+
+Work was on assigned branch `arena/dc2347d7-mokama-v1`, based on merged main
 `b9f206f` (Prompt 07 PR #9 merged at `7668005`). Prompt 08 migration
-`e4a17c92d5b8` is the single Alembic head and adds no new tables (honour
+`e4a17c92d5b8` added no new tables (honour
 provenance columns, composite FKs, reversal uniqueness, assignment-party
-trigger). The merge gate is complete: D-08-03 is RESOLVED and approved (worker
+trigger). The merge gate completed: D-08-03 is RESOLVED and approved (worker
 +5 with the worker counter; employer requested delta 0 with the employer
 counter only; +3 `employer_on_time` separate) and recorded in
-`docs/DECISIONS.md`. Do not switch branches, push to `main`, merge PR #10, or
-start Prompt 09. Read `docs/HONOUR.md` for the event matrix, calculation,
+`docs/DECISIONS.md`. PR #10 is merged into `main`. Read `docs/HONOUR.md` for the event matrix, calculation,
 durable identity, transaction/lock ownership, counters, appeals and
 forward-compensation limits, admin proof, notifications, `HONOUR_VERIFY` and
 producer responsibilities; `docs/PROGRESS.md` records local and GitHub
-verification. The full chained suite passes 818 tests (365 integration,
+verification. The full chained suite passed 818 tests (365 integration,
 453 unit), zero skips, 87.75% coverage against the 85% floor, including the
-focused merge-gate evidence suite. `HONOUR_VERIFY` is implemented but
-UNSCHEDULED (Prompt 09 schedules it); `HONOUR_APPEAL_OVERDUE` belongs to a
-later prompt. All existing Prompt 02..07 capabilities are preserved.
+focused merge-gate evidence suite.
 
 ## Prompt 07 — notifications, delivery and outbox (historical; PR #9 MERGED)
 

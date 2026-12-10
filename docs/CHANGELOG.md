@@ -1,5 +1,55 @@
 # Changelog
 
+## Prompt 09 — Durable scheduler (2026-12-10)
+
+- Added the `a7c3f5e82b41` additive migration after `e4a17c92d5b8` (one head):
+  the existing Prompt 02 `scheduled_actions` table extended in place (66-table
+  inventory unchanged) with durable all-state `logical_key`
+  identity, `generation`/`original_run_at` due provenance, `result` JSONB,
+  cancel/supersede columns with coherence CHECKs, `error_class`, claim/lease
+  indexes and the `otp_events(created_at)` purge index. Legacy rows get the
+  documented `'legacy:'||id` identity; no fabricated history. Downgrade drops
+  only Prompt 09 objects (guarded).
+- Reproduced and fixed the outbox privilege defect (§24): with the real
+  `mokama_app` role, `UPDATE outbox_events` failed (`InsufficientPrivilegeError`)
+  on scratch DB `mokama_outbox_repro`; the migration grants **column-level**
+  UPDATE on exactly the 10 publisher columns (INSERT/SELECT table-level only;
+  DELETE/TRUNCATE and payload UPDATE remain denied — verified after).
+- Implemented the scheduler infrastructure (`app/modules/scheduler/`):
+  idempotent `schedule`/`cancel`/`reschedule`/`supersede` inside the caller's
+  transaction, exact-identity logical keys unique across all lifecycle states,
+  payload-conflict rejection, generation supersession, business-locks-first
+  fence contract (5 s lock timeout), and the E11 dispatcher
+  (`workers/scheduler_loop.py`): 15 s tick, ≤ 50 `FOR UPDATE SKIP LOCKED`
+  claims, 120 s leases, durable claim-time attempts, expired-lease reclaim,
+  exact no-jitter backoff 30/120/600/3600/3600 s with terminal `exhausted`
+  failure + `scheduler.action_failed` audit + admin alert, and the
+  `mokama:scheduler:heartbeat` readiness contract (`/readyz` fails when the
+  heartbeat is missing or > 60 s old; lag = now − oldest due run_at).
+- Six production handlers (no synthetic handlers, unimplemented types fail
+  observably): `HONOUR_VERIFY` (Prompt 08 `run_verification`), `LEDGER_VERIFY`
+  (F7 items 4–6 read-only DB checks with content-deduplicated
+  `ledger.verify_mismatch` findings), `APPROVAL_QUEUE_SLA_20H/_24H` (live
+  revalidation, admin-only reminders, never auto approve/reject),
+  `OTP_LOG_PURGE` (J4 30-day hashed-only), `RETENTION_JOBS` (12-month
+  notification retention preserving provider evidence and protected types).
+  Mode B handlers use a persisted replay-stable state map (per-operation
+  completion keys) so crashes resume without duplication.
+- Wired producers: approval submissions schedule both SLA timers in the same
+  transaction (`users/service.py`), review decisions cancel them
+  (`admin_console/reviews.py`, tolerating already-fired timers), and a bounded
+  idempotent reconciliation covers pre-Prompt 09 submissions without
+  fabricating historical alerts. Recurring IST maintenance occurrences use
+  per-type/per-local-date identity with latest-due-only catch-up.
+- Added the `scheduler_action_failed` catalogue type (en/hi/or; admin-only) and
+  the timer manifest covering all §28 canonical action types (superset with the
+  Part M8 narrative timer names; see `docs/SCHEDULER.md`).
+- Tests: §28 matrix + identity/claim-fencing/cancel-supersede/atomicity/
+  retry-crash/recurrence/HONOUR_VERIFY/SLA-maintenance/restricted-runtime/
+  heartbeat evidence sets (`tests/integration/test_scheduler.py`,
+  `tests/unit/test_scheduler_contracts.py`); preserved the 818-test baseline
+  with the thread/greenlet isolation and ≥ 85 % coverage floor.
+
 ## Prompt 08 — Honour Score, event history and appeals (2026-12-10; merge gate complete, PR #10)
 
 - Added the `e4a17c92d5b8` additive migration (single Alembic head; no new

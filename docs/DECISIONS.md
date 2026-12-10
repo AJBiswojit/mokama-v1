@@ -976,3 +976,55 @@ weight 0 unconditionally: registry bounds lock the four settings at 0..0 and
 the service forces zero regardless of stored configuration. Historical event
 weights are immutable; config never rewrites history. New HONOUR_* keys are
 registry-only (no HTTP-editable settings added).
+
+## D-09-01 — Durable all-state logical identity (2026-12-10)
+
+`scheduled_actions.logical_key` (`{TYPE}:{entity_type}:{id}:v{gen}` /
+`{TYPE}:daily:{IST date}:v{gen}`) is UNIQUE across ALL lifecycle states, not
+just pending/running. Replay after done/cancelled/failed/superseded returns the
+existing row untouched; a conflicting payload raises ActionConflictError;
+supersession is the only way to a new generation (`generation + 1`,
+`superseded_by` FK RESTRICT). The pending/running partial unique index on
+`(action_type, entity_id)` remains valid and complementary: it bounds the
+active set while the logical key bounds identity.
+
+## D-09-02 — Lock order: business rows first, then the action row (2026-12-10)
+
+Scheduled-action-first ordering is NOT automatically safe (binding correction).
+Every Mode A handler locks business rows in the M8 order (job → assignment →
+request → work unit → capture/tranche → operation → dispute) first, then the
+`scheduled_actions` row via the mandatory fence. Lock timeouts are 5 s
+(statement_timeout), and only fully rolled-back operations are retried.
+
+## D-09-03 — Retry timing has no jitter (2026-12-10)
+
+Backoff is exactly 30/120/600/3600/3600 seconds after failures 1–5; the 6th
+durable claim is terminal (`error_class='exhausted'`) with the
+`scheduler.action_failed` audit and admin alert. `run_at` moves; the original
+due provenance (`original_run_at`) is never rewritten.
+
+## D-09-04 — Outbox privileges are column-level only (2026-12-10)
+
+The §24 permission defect was reproduced first with the real `mokama_app` role
+(`UPDATE outbox_events` → InsufficientPrivilegeError on
+`mokama_outbox_repro`). The fix grants UPDATE on exactly ten publisher columns;
+table-level UPDATE, DELETE and TRUNCATE grants are never issued and workers
+never run as the migration owner.
+
+## D-09-05 — Admin alert delivery gap is explicit (2026-12-10)
+
+Terminal scheduler failures and SLA alerts are recorded as mandatory audit
+events with `catalogue_type` metadata plus structured logs and localized
+templates (`scheduler_action_failed`, `approval_overdue`). The codebase has no
+admin-recipient notification delivery channel (notifications FK to users; the
+admin-only catalogue types have no producers until Prompt 13). No user-facing
+delivery path was invented for admin-only alerts; this is a recorded
+limitation, not silent behavior.
+
+## D-09-06 — Manifest is a superset with §28 canonical names (2026-12-10)
+
+The timer manifest governs every §28 canonical action type (mandatory) plus
+the Part M8 narrative timer-table names. Where both names describe one timer,
+§28 is canonical for future handlers; reconciliation lands with the owning
+prompts (11–14). Unimplemented types cannot be scheduled and fail observably
+if present; no synthetic handlers exist in the production registry.

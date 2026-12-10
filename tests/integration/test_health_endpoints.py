@@ -6,6 +6,9 @@ Owner brief STEP 4:
      timeouts and returns 503 when either required dependency is unavailable.
   3. Background health is not claimed without an API-visible worker heartbeat.
 
+Since Prompt 09 the scheduler heartbeat is a required readiness check: readiness
+fails when the heartbeat is missing or stale, while liveness stays green.
+
 Owner brief STEP 5 requires *failure* cases, so the suite deliberately breaks
 each dependency: a wrong port for the engine, a closed socket for Redis, and a
 database reachable but missing required extensions.
@@ -13,6 +16,8 @@ database reachable but missing required extensions.
 
 from __future__ import annotations
 
+import datetime as dt
+import json
 import socket
 
 import pytest
@@ -20,6 +25,7 @@ from app.core.config import Settings
 from app.core.db import REQUIRED_EXTENSIONS, DependencyStatus, check_database
 from app.core.redis import MIN_SUPPORTED_REDIS, check_redis, parse_redis_version
 from app.main import create_app
+from app.workers.scheduler_loop import PLANNED_HEARTBEAT_KEY
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from tests.support import bare_client, lifespan_client
@@ -34,6 +40,19 @@ def _closed_port() -> int:
     port: int = sock.getsockname()[1]
     sock.close()
     return port
+
+
+async def _plant_heartbeat(app: object, *, age_seconds: float = 0.0) -> None:
+    """Write a scheduler heartbeat as the engine would after a real tick."""
+    redis = app.state.redis  # type: ignore[attr-defined]
+    payload = {
+        "tick_at": (dt.datetime.now(dt.UTC) - dt.timedelta(seconds=age_seconds)).isoformat(),
+        "instance": "test-instance",
+        "lag_seconds": 0.0,
+        "claimed": 0,
+        "status": "ok",
+    }
+    await redis.set(PLANNED_HEARTBEAT_KEY, json.dumps(payload))
 
 
 async def test_healthz_is_200_and_ignores_database_outage(test_settings: Settings) -> None:
@@ -54,20 +73,51 @@ async def test_healthz_is_200_and_ignores_database_outage(test_settings: Setting
         assert response.headers["X-Request-ID"]
 
 
-async def test_readyz_is_200_when_both_dependencies_are_healthy(
+async def test_readyz_is_200_when_all_requirements_are_met(
     test_settings: Settings,
 ) -> None:
     app = create_app(test_settings)
     async with lifespan_client(app) as client:
+        await _plant_heartbeat(app)
         response = await client.get("/readyz")
         assert response.status_code == 200, response.text
         body = response.json()
         assert body["status"] == "ok"
         assert body["checks"]["database"]["status"] == "ok"
         assert body["checks"]["redis"]["status"] == "ok"
+        assert body["checks"]["scheduler"]["status"] == "ok"
         assert "PostgreSQL 16" in body["checks"]["database"]["detail"]
         assert "Redis" in body["checks"]["redis"]["detail"]
         assert len(REQUIRED_EXTENSIONS) == 4
+
+
+async def test_readyz_is_503_when_scheduler_heartbeat_is_missing(
+    test_settings: Settings,
+) -> None:
+    """Prompt 09: readiness requires a real scheduler heartbeat (E11 step 7)."""
+    app = create_app(test_settings)
+    async with lifespan_client(app) as client:
+        await app.state.redis.delete(PLANNED_HEARTBEAT_KEY)
+        response = await client.get("/readyz")
+    assert response.status_code == 503, response.text
+    body = response.json()
+    assert body["checks"]["database"]["status"] == "ok"
+    assert body["checks"]["redis"]["status"] == "ok"
+    scheduler = body["checks"]["scheduler"]
+    assert scheduler["status"] == "unavailable"
+    assert scheduler["detail"] == "scheduler heartbeat missing"
+    assert scheduler["required"] is True
+
+
+async def test_readyz_is_503_when_scheduler_heartbeat_is_stale(
+    test_settings: Settings,
+) -> None:
+    app = create_app(test_settings)
+    async with lifespan_client(app) as client:
+        await _plant_heartbeat(app, age_seconds=120.0)
+        response = await client.get("/readyz")
+    assert response.status_code == 503, response.text
+    assert response.json()["checks"]["scheduler"]["detail"] == "scheduler heartbeat stale"
 
 
 async def test_readyz_does_not_claim_unobserved_background_health(
@@ -76,17 +126,18 @@ async def test_readyz_does_not_claim_unobserved_background_health(
     """Worker code exists, but readiness waits for an API-visible heartbeat."""
     app = create_app(test_settings)
     async with lifespan_client(app) as client:
+        await _plant_heartbeat(app)
         body = (await client.get("/readyz")).json()
 
     background = body["background"]
-    assert set(background) == {"worker", "scheduler", "outbox_publisher"}
+    assert set(background) == {"worker", "outbox_publisher"}
     for name, component in background.items():
         assert component["status"] == "not_implemented", name
         assert component["required"] is False
         assert component["detail"]
     notes = " ".join(body["notes"])
     assert "not_implemented" in notes
-    assert "Prompt 09" in notes
+    assert "heartbeat" in notes
 
 
 async def test_readyz_is_503_when_database_is_unreachable(test_settings: Settings) -> None:

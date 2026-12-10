@@ -152,6 +152,10 @@
       "body": "Your work request was declined.",
       "title": "Request declined"
     },
+    "scheduler_action_failed": {
+      "title": "Scheduled action failed",
+      "body": "A scheduled action failed after exhausting its retries and needs operator attention."
+    },
     "stuck_payment": {
       "body": "A payment operation needs operational review.",
       "title": "Payment operation needs review"
