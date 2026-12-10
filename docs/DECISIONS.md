@@ -1028,3 +1028,94 @@ the Part M8 narrative timer-table names. Where both names describe one timer,
 §28 is canonical for future handlers; reconciliation lands with the owning
 prompts (11–14). Unimplemented types cannot be scheduled and fail observably
 if present; no synthetic handlers exist in the production registry.
+
+## D-10-01 — No `job_created` outbox event in Prompt 10 (2026-12-11)
+
+Prompt 10's brief lists "emit `job_created` outbox event" while the notification
+catalogue has no such type. Emitting an unknown event type makes the outbox
+publisher fail permanently, so creation emits **nothing** on the outbox and no
+silent-drop route was invented. The job feed/notification that would consume
+`job.created` belongs to Prompt 11, which will register the type and its
+consumer together. Recorded rather than faked.
+
+## D-10-02 — `expiry_at` is the earlier of two exact instants (2026-12-11)
+
+`expiry_deadline = min(local midnight after start_date, (last_activity_at or
+created_at) + JOB_IDLE_EXPIRY_DAYS)`. `MAX_JOB_SPAN_DAYS` bounds work duration
+only and is never an expiry bound. Both bounds are exact instants (Asia/Kolkata
+midnight, not "sometime that day"), the idle interval is its own registered
+setting, and the action payload carries deadline provenance so a superseded
+generation cannot expire a job.
+
+## D-10-03 — Qualifying activity is creation plus substantive edits only
+(2026-12-11)
+
+Only an authorized edit that actually changes a term refreshes
+`last_activity_at`. Reads, listings, scheduler ticks, retries, failed operations
+and idempotent replays never do — otherwise the "30 days idle" rule would be
+satisfiable by traffic the employer did not initiate. Legacy rows keep
+`NULL` and fall back to `created_at`; no historical activity is fabricated.
+
+## D-10-04 — Job codes are identifiers, not authorisation (2026-12-11)
+
+`jobs_code_seq` is global and monotonic with no yearly reset and no truncation
+(`JOB-2026-000123`; beyond six digits the full value is rendered, and
+`jobs.code` is `String(32)`). Gaps from rolled-back transactions are acceptable.
+The year comes from Asia/Kolkata at creation time. A code is never an
+authenticator and never a primary key surrogate.
+
+## D-10-05 — Editing never rewrites an accepted snapshot (2026-12-11)
+
+`PATCH /jobs/{id}` requires ownership, `OPEN`, `expected_version` and the absence
+of any request/assignment/reservation/tranche/work row, rechecked under the job
+row lock. `job_type` is not editable at all, because switching between daily and
+hourly terms would rewrite the shape of an advertisement others may already have
+read. Accepted terms live in the immutable `booking_assignments.terms_snapshot`
+and are never touched here.
+
+## D-10-06 — `cancel_with_settlement` refuses until Prompt 14 (2026-12-11)
+
+Prompt 10 has no ledger, no fee policy and no refund capability, so
+`cancel_with_settlement(job, actor)` **refuses** any job that carries an escrow
+tranche, recorded work, an assignment, an active reservation or a pending
+request, returning a structured `409` naming the owning prompt. The settlement
+deferral was not waived. Money is checked before the assignment that carries it,
+so `cancellation_requires_settlement` is reachable rather than shadowed by
+`job_has_assignment`.
+
+## D-10-07 — Worker cancellation is an explicit gap, not a silent employer path
+(2026-12-11)
+
+A worker-only caller on `POST /jobs/{id}/cancel` receives
+`409 worker_cancellation_not_supported` with `owner_prompt: "12"`. Worker
+cancellation needs the authoritative assignment and its obligation record; until
+then, pretending to succeed would create history without an obligation.
+
+## D-10-08 — Non-owner job views never carry an address, a phone or a moderation
+field (2026-12-11)
+
+Masking projects explicit allowlists (never ORM serialization). Non-owners get
+the advertised terms plus a block-level `area` (`precision: "block"`). The exact
+address and pincode are owner-only in Prompt 10; post-booking disclosure requires
+the authoritative assignment owned by Prompts 12/14 and is never inferred from a
+status string or a client assertion. Booked-party status is derived from the
+`booking_assignments` row. `is_hidden` jobs are owner-only; the admin toggle is
+Prompt 18's.
+
+## D-10-09 — A claimed expiry generation is cancelled and re-scheduled
+(2026-12-11)
+
+Only a *pending* action can be superseded, so when a substantive edit arrives
+while `JOB_EXPIRE` is already claimed by a worker, the service cancels that
+generation and schedules the next one in the same transaction. The stale worker's
+fence then rejects it before any business write. Returning early instead (the
+first implementation) left an `OPEN` job with no expiry timer at all — a real
+defect the new tests caught.
+
+## D-10-10 — Expiry is never described as employer cancellation (2026-12-11)
+
+Automatic expiry emits `job.expired` with `origin = "expiry"`; genuine employer
+cancellation emits `job.cancelled` with `origin = "employer"`. Both templates are
+localized in en/hi/or and are reason-aware, so a worker or employer never reads
+an automatic expiry as a choice the employer made. No Honour event and no worker
+penalty is produced by either path.

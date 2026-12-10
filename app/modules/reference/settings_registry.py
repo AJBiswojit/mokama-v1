@@ -752,10 +752,26 @@ REGISTRY: Final[tuple[SettingDef, ...]] = (
         "MAX_JOB_SPAN_DAYS",
         30,
         unit="days",
-        description="Maximum number of days in one job.",
+        description=(
+            "Maximum inclusive work-date span of one job (work duration only; this is "
+            "not a booking horizon or an idle timeout)."
+        ),
         owner="10",
         minimum=1,
         maximum=366,
+    ),
+    _int(
+        "JOB_IDLE_EXPIRY_DAYS",
+        30,
+        unit="days",
+        description=(
+            "Part E2 inactivity interval: an OPEN job expires this long after its last "
+            "qualifying activity, whichever is earlier than the end of its start date. "
+            "Distinct from MAX_JOB_SPAN_DAYS (work duration)."
+        ),
+        owner="10",
+        minimum=1,
+        maximum=365,
     ),
     SettingDef(
         key="REQUIRE_PAYOUT_BEFORE_ACCEPT",

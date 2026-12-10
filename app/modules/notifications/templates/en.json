@@ -85,8 +85,12 @@
       "title": "Interest received"
     },
     "job_cancelled": {
-      "body": "The job or booking was cancelled.",
-      "title": "Booking update"
+      "body": "Your job posting was {origin}. It is no longer visible to workers.",
+      "title": "Job cancelled"
+    },
+    "job_expired": {
+      "body": "Your job posting was {origin} because its work dates passed without a confirmed booking.",
+      "title": "Job expired"
     },
     "match_blast_new_job": {
       "body": "A new work opportunity may be relevant to you.",

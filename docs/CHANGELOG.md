@@ -1,5 +1,42 @@
 # Changelog
 
+## Prompt 10 — Job management (2026-12-11)
+
+- Added the `b4d19c73ae62` additive migration after `a7c3f5e82b41` (one head,
+  66 tables unchanged): global `jobs_code_seq` (no yearly reset, no truncation,
+  `USAGE` to `mokama_app` only), `job_status_events.occurrence_key` with a
+  partial unique index as durable transition identity, `jobs.last_activity_at`
+  for the idle rule, `ix_jobs_employer_created` for the listing keyset, and
+  `ck_jobs_days_count_matches_span` (existing rows inspected first; the
+  migration refuses and names the count rather than rewriting historical terms).
+  Downgrade refuses while any Prompt 10 durable information would be lost.
+- Implemented `app/modules/jobs/`: five routes (`POST /jobs`,
+  `GET /jobs/{id}`, `PATCH /jobs/{id}`, `POST /jobs/{id}/cancel`,
+  `GET /me/jobs`) over a router → service → repository layering, one state
+  machine (`jobs/state.py`) owning exactly the four Prompt 10 edges and
+  explicitly refusing every later prompt's edge, allowlist-only role/state
+  masking (no phone, no exact address, no moderation field for non-owners), and
+  creation that allocates a durable `JOB-YYYY-NNNNNN` code, writes immutable
+  history and schedules `JOB_EXPIRE` in the same transaction.
+- Implemented the real `JOB_EXPIRE` Mode A handler with typed deadline
+  provenance, business-lock-then-fence ordering, live revalidation, and safe
+  no-ops (`job_missing`, `state_moved_on`, `deadline_superseded`,
+  `deadline_not_reached`, `outstanding_commitment`). Deadline changes supersede a
+  pending generation, and cancel-plus-reschedule handles an already-claimed one
+  so a job is never left without an expiry timer.
+- Added `JOB_IDLE_EXPIRY_DAYS` (registered, distinct from `MAX_JOB_SPAN_DAYS`)
+  and the `job_expired` notification in en/hi/or with an `origin` parameter;
+  `job_cancelled` is now origin-aware. Catalogue counts move to 41 required / 47
+  total.
+- Fixed four real defects the new suites exposed: the unreachable escrow guard
+  (`escrow_tranches` has no `job_id`), the state-machine edge derived from an
+  already-mutated row, the superseded-while-claimed expiry generation, and the
+  double-prefixed `days_count` CHECK name.
+- Tests: `tests/integration/test_jobs_lifecycle.py` (31),
+  `test_jobs_masking.py` (5), `test_jobs_expiry.py` (8), `test_jobs_grants.py`
+  (4), `tests/unit/test_jobs_state_machine.py` (18) and five Prompt 10
+  migration cases. Full suite: **947 passed, 0 skipped**, 88.11% coverage.
+
 ## Prompt 09 — Durable scheduler (2026-12-10)
 
 - Added the `a7c3f5e82b41` additive migration after `e4a17c92d5b8` (one head):

@@ -133,10 +133,12 @@ async def test_catalogue_channel_policy_and_inbox_service(
     frozen_clock: FrozenClock,
 ) -> None:
     validate_catalogue_completeness()
-    # Prompt 09 adds the admin-only scheduler_action_failed alert type.
-    assert len(REQUIRED_TYPES) == 40
-    # 44 Prompt 07 templates + honour_appeal_decided (08) + scheduler_action_failed (09).
-    assert len(ALL_TYPES) == 46
+    # Prompt 09 adds the admin-only scheduler_action_failed alert type; Prompt 10
+    # adds job_expired (job_cancelled already existed and is now reason-aware).
+    assert len(REQUIRED_TYPES) == 41
+    # 44 Prompt 07 templates + honour_appeal_decided (08) +
+    # scheduler_action_failed (09) + job_expired (10).
+    assert len(ALL_TYPES) == 47
     assert render_template("account_approved", "xx", {"role": "worker"}).language == "en"
     assert "worker" in render_template("account_approved", "en", {"role": "worker"}).body
     with pytest.raises(ValueError):

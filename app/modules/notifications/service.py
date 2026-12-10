@@ -45,6 +45,11 @@ EVENT_NOTIFICATION_TYPES: dict[str, str] = {
     "recovery.completed": "recovery_completed",
     "honour.score_changed": "honour_changed",
     "honour.appeal_decided": "honour_appeal_decided",
+    # Prompt 10 job lifecycle. Cancellation and expiry are separate event types
+    # with separate durable identities, so an automatic expiry can never be
+    # delivered as an employer-initiated cancellation.
+    "job.cancelled": "job_cancelled",
+    "job.expired": "job_expired",
 }
 EVENT_FIELDS: dict[str, frozenset[str]] = {
     "account_approved": frozenset({"user_id", "role", "state", "language"}),
@@ -56,6 +61,8 @@ EVENT_FIELDS: dict[str, frozenset[str]] = {
     "recovery.completed": frozenset({"request_id", "user_id", "language"}),
     "honour.score_changed": frozenset({"user_id", "role", "language"}),
     "honour.appeal_decided": frozenset({"user_id", "role", "state", "language"}),
+    "job.cancelled": frozenset({"user_id", "job_id", "origin"}),
+    "job.expired": frozenset({"user_id", "job_id", "origin"}),
 }
 
 

@@ -1,9 +1,56 @@
 # Implementation progress
 
-## Prompt 09 — Durable scheduler (2026-12-10)
+## Prompt 10 — Job management (2026-12-11)
 
-Built and tested on `arena/f011bcdc-mokama-v1`. Prompt 08 is **MERGED**
-(PR #10); its `run_verification` is the `HONOUR_VERIFY` scheduler handler and
+Built and tested on `arena/14e08770-mokama-v1`, based on merged main `5572243`
+(Prompt 09 PR #11 **MERGED**). Migration `b4d19c73ae62` is the single Alembic
+head after `a7c3f5e82b41` and adds **no tables** (66 unchanged): the global
+`jobs_code_seq` allocator, `job_status_events.occurrence_key` with a partial
+unique index, `jobs.last_activity_at`, `ix_jobs_employer_created` and
+`ck_jobs_days_count_matches_span`, plus `USAGE` on the sequence for `mokama_app`
+and nothing else.
+
+Delivered: five routes (`POST /jobs`, `GET /jobs/{id}`, `PATCH /jobs/{id}`,
+`POST /jobs/{id}/cancel`, `GET /me/jobs`); the one job state machine
+(`jobs/state.py`, four owned edges plus declared-and-refused future edges);
+allowlist-only role/state masking; durable `JOB-YYYY-NNNNNN` codes; a real
+`JOB_EXPIRE` Mode A handler with deadline provenance and safe no-ops;
+`JOB_IDLE_EXPIRY_DAYS`; `job_expired` in all three locales (and `job_cancelled`
+made origin-aware). Full contract, matrices and limitations: `docs/JOBS.md`.
+
+Measured (real PostgreSQL 16 + Redis 6.2, `make ci-tests` shape):
+**947 passed, 0 skipped** (484 unit, 463 integration), **88.11%** total coverage
+against the 85% floor. Job module coverage reported without an arbitrary
+threshold: `state.py` 100%, `router.py` 96%, `masking.py` 96%,
+`schemas.py` 92%, `service.py` 91%, `repository.py` 88%, `expiry.py` 77%.
+Strict mypy (app), ruff lint+format and `alembic check` are clean.
+
+Four real defects were found by the new tests and fixed, not worked around:
+
+1. `escrow_tranches` has no `job_id` column — the "money exists" guard was
+   unreachable; it now joins through `booking_assignments`, and money is checked
+   **before** the assignment so `cancellation_requires_settlement` is reachable.
+2. `_record_transition` derived the edge from the already-updated ORM object, so
+   cancellation asked for `CANCELLED -> CANCELLED` and was refused by the state
+   machine; the leaving state is now passed explicitly.
+3. `_supersede_expiry` raised `ActionConflictError` when the current generation
+   was already claimed by a worker, and returning early would have left the job
+   with **no** expiry timer; it now cancels that generation and schedules the
+   next one in the same transaction.
+4. The migration's `ck_jobs_days_count_matches_span` literal was double-prefixed
+   by the shared naming convention (`ck_jobs_ck_jobs_...`), so it did not match
+   the model and `alembic check`/downgrade broke.
+
+Known gaps recorded in `docs/JOBS.md` §12: no matching/feed/request/booking/
+funding/work/dispute/moderation endpoints; `cancel_with_settlement` refuses until
+Prompt 14; post-booking contact and address disclosure belongs to Prompts 12/14;
+`POST /jobs/{id}/cancel` from a worker is an explicit `409`.
+
+## Prompt 09 — Durable scheduler (2026-12-10; **MERGED**, PR #11)
+
+Built and tested on `arena/f011bcdc-mokama-v1`, merged to `main` at
+`557224328d500cd138c3ca2f3c87ca7f74c61de8` (PR #11, reviewed head `318022e`).
+Prompt 08 is **MERGED** (PR #10); its `run_verification` is the `HONOUR_VERIFY` scheduler handler and
 `HONOUR_VERIFY` is now scheduled (03:00 IST) instead of unscheduled.
 `HONOUR_APPEAL_OVERDUE` remains a future Prompt 18 timer (manifest entry only).
 

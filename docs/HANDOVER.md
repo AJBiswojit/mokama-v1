@@ -1,10 +1,43 @@
 # Session handover
 
-## Current task — Prompt 09 durable scheduler (implementation complete)
+## Current task — Prompt 10 job management (implementation complete)
 
-Work is on assigned branch `arena/f011bcdc-mokama-v1`, based on merged main
-`404e113` (Prompt 08 PR #10 **MERGED**). Prompt 09 migration `a7c3f5e82b41`
-is the single Alembic head: the Prompt 02 `scheduled_actions` table
+Work is on assigned branch `arena/14e08770-mokama-v1`, based on merged main
+`557224328d500cd138c3ca2f3c87ca7f74c61de8` (Prompt 09 PR #11 **MERGED** at
+`318022e` reviewed). Prompt 10 migration `b4d19c73ae62` is the single Alembic
+head after `a7c3f5e82b41` and adds no tables (66 unchanged): the global
+`jobs_code_seq` allocator, `job_status_events.occurrence_key` (partial unique),
+`jobs.last_activity_at`, `ix_jobs_employer_created`,
+`ck_jobs_days_count_matches_span`, and `USAGE` on the sequence for `mokama_app`.
+
+The jobs module lives in `app/modules/jobs/` (`router`, `service`, `state`,
+`repository`, `schemas`, `masking`, `expiry`) and reuses the Prompt 01/02/05/07/09
+machinery unchanged: UoW, HTTP idempotency, auth/eligibility, typed settings,
+reference data, cursor pagination, transactional outbox, notification catalogue
+and the durable scheduler. Read `docs/JOBS.md` for the full contract (routes,
+validation matrix, the four state edges, edit/cancel refusal table, expiry
+provenance and no-ops, masking, durable-identity boundary, database objects,
+evidence and limitations).
+
+Measured on this branch: **947 passed, 0 skipped** (484 unit, 463 integration),
+**88.11%** coverage vs the 85% floor on real PostgreSQL 16 + Redis 6.2; strict
+mypy, ruff, `alembic check` clean. Report job-module coverage separately, as
+required (state 100%, router 96%, masking 96%, schemas 92%, service 91%,
+repository 88%, expiry 77%).
+
+Do not switch branches, push to `main`, merge the PR, or start Prompt 11.
+Prompt 11 (discovery/feed/matching) owns everything job *discovery*; Prompt 12
+owns requests/booking; Prompt 14 completes `cancel_with_settlement`; Prompt 18
+owns the moderation endpoints that flip `is_hidden` (Prompt 10 already respects
+the flag). No fee, penalty, refund or payment exists anywhere in Prompt 10.
+
+## Prompt 09 — durable scheduler (historical; PR #11 MERGED)
+
+Prompt 09 shipped from branch `arena/f011bcdc-mokama-v1` (based on merged main
+`404e113`, Prompt 08 PR #10 **MERGED**) and is now **MERGED** to main at
+`557224328d500cd138c3ca2f3c87ca7f74c61de8` via PR #11 (reviewed head `318022e`).
+Its migration `a7c3f5e82b41` was the single Alembic head at merge: the Prompt 02
+`scheduled_actions` table
 extended in place with durable all-state `logical_key` identity plus the `otp_events(created_at)`
 index, and the §24 outbox **column-level** UPDATE grant (defect reproduced and
 fixed on scratch DB `mokama_outbox_repro`; evidence in `docs/SCHEDULER.md`).

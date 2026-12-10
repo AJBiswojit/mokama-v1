@@ -69,12 +69,17 @@ class SchedulerEngine:
         clock: Clock,
         redis: redis_asyncio.Redis,
         registry: HandlerRegistry,
+        settings_reader: Any = None,
     ) -> None:
         self.sessions = sessions
         self.settings = settings
         self.clock = clock
         self.redis = redis
         self.registry = registry
+        #: Typed business settings for handlers whose policy bounds are
+        #: operator-tunable (Prompt 10 ``JOB_EXPIRE``). ``None`` keeps every
+        #: pre-existing handler working from registry defaults.
+        self.settings_reader = settings_reader
         self.instance_id = f"{socket.gethostname()}:{uuid.uuid4().hex[:12]}"
         self._stopping = False
 
@@ -216,7 +221,12 @@ class SchedulerEngine:
         from app.modules.scheduler.contracts import HandlerContext
 
         async with UnitOfWork(self.sessions) as uow:
-            ctx = HandlerContext(session=uow.session, claim=claim, clock=self.clock)
+            ctx = HandlerContext(
+                session=uow.session,
+                claim=claim,
+                clock=self.clock,
+                settings=self.settings_reader,
+            )
             result = await handler.run(ctx)
             if not ctx.fenced or ctx.fenced_row is None:
                 raise RetryableInfraError("handler returned without fence validation")

@@ -39,6 +39,29 @@ _NOTICES = {
 }
 
 
+def consent_is_current(row: Consent | None, notice_type: str) -> bool:
+    """Whether one consent row satisfies the current notice for its type.
+
+    The single implementation of the Prompt 05 consent gate: granted, not
+    withdrawn, the expected notice version, and the stored digest equal to the
+    digest of the notice text that gate would have served. Later modules that
+    require the same consent (Prompt 10 employer job creation) call this instead
+    of re-deriving the rule, so the two gates cannot drift apart.
+    """
+    expected = _NOTICES.get(notice_type)
+    if expected is None:
+        raise KeyError(f"unknown notice type: {notice_type}")
+    version, content = expected
+    if row is None:
+        return False
+    return bool(
+        row.granted
+        and not row.withdrawn_at
+        and row.version == version
+        and row.content_sha256 == hashlib.sha256(content.encode()).hexdigest()
+    )
+
+
 def notice_catalogue(environment: str) -> list[dict[str, str]]:
     if environment == "prod":
         return []
@@ -640,7 +663,7 @@ class ProfileService:
             ).scalar_one_or_none()
             if cat is None:
                 raise ValidationFailed(details={"reason": "inactive_category"})
-        for notice, (version, content) in _NOTICES.items():
+        for notice in _NOTICES:
             recent = (
                 await session.execute(
                     select(Consent)
@@ -653,13 +676,7 @@ class ProfileService:
                     .limit(1)
                 )
             ).scalar_one_or_none()
-            if (
-                not recent
-                or not recent.granted
-                or recent.withdrawn_at
-                or recent.version != version
-                or recent.content_sha256 != hashlib.sha256(content.encode()).hexdigest()
-            ):
+            if not consent_is_current(recent, notice):
                 raise Forbidden(details={"reason": "CONSENT_REQUIRED"})
 
     async def submit(self, user_id: uuid.UUID, kind: str) -> dict[str, str]:

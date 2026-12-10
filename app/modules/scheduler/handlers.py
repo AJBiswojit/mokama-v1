@@ -547,6 +547,19 @@ def production_registry() -> HandlerRegistry:
             description="Part J4 30-day OTP event retention",
         )
     )
+    from app.modules.jobs.expiry import job_expire
+
+    registry.register(
+        Handler(
+            action_type="JOB_EXPIRE",
+            mode=HandlerMode.TRANSACTIONAL,
+            run=job_expire,
+            description=(
+                "Prompt 10: expire an OPEN job at the earlier of the following local "
+                "midnight after its start date and last qualifying activity + idle days"
+            ),
+        )
+    )
     registry.register(
         Handler(
             action_type="RETENTION_JOBS",
