@@ -16,8 +16,8 @@ approved overrides and exact policy wording are in `docs/DECISIONS.md`.
 | `0004_schema_integrity` | `0003_runtime_permissions` | Immutable accepted-assignment and escrow-tranche terms; use persisted employment timezone rather than constraining every job to one timezone. |
 
 At the end of Prompt 02 the linear head was `0004_schema_integrity`; Prompt 06
-advanced it to `0008_admin_security`, and the current sole head is
-`1bd7c0ba45f3` (Prompt 07 below). Historical
+advanced it to `0008_admin_security`, Prompt 07 to `1bd7c0ba45f3`, and the
+current sole head is `e4a17c92d5b8` (Prompt 08 below). Historical
 revisions contain literal DDL and do not import mutable application models or
 enums. Downgrading Prompt 02 drops only Prompt 02 tables and database-scoped
 objects; `0001` remains independently reversible. The extension downgrade is a
@@ -222,3 +222,35 @@ are broadened by this revision.
 identity/message ID and a verified receipt time is the only provider-delivery
 state consumed by Prompt 06's database evidence reader. Provider acceptance,
 `sent_at`, outbox status and recovery `notice_sent_at` remain insufficient.
+
+## Prompt 08 — honour provenance, corrections and appeal binding (`e4a17c92d5b8`)
+
+The sole head extends `1bd7c0ba45f3`; the 66-table inventory is unchanged. The
+migration widens `honour_events` with three nullable columns — `assignment_id`
+(FK `booking_assignments`), `reverses_event_id` and `appeal_id` — plus the
+`fk_honour_events_assignment_id_booking_assignments`,
+`fk_honour_events_reverses_event_id_honour_events` and
+`fk_honour_events_appeal_id_honour_appeals` foreign keys, all ON DELETE
+RESTRICT. Corrections bind to their original subject and role through the
+composite FK `reversal_same_subject (reverses_event_id, user_id, role) →
+honour_events (id, user_id, role)` backed by the new UNIQUE
+`uq_honour_events_id_user_id_role`, and appeal-bound corrections bind to the
+appeal record through `appeal_for_reversed_event (appeal_id, reverses_event_id)
+→ honour_appeals (id, honour_event_id)`. The partial unique index
+`uq_honour_events_reverses_once (reverses_event_id) WHERE reverses_event_id IS
+NOT NULL` enforces one reversal per original event. The one-optional-scope
+CHECK is widened to `num_nonnulls(job_id, dispute_id, assignment_id) <= 1`, so
+each event stores exactly one typed business reference. New indexes
+`ix_honour_events_assignment` and `ix_honour_events_appeal` support provenance
+lookups.
+
+A deferred INSERT trigger (`honour_event_assignment_party`) validates at
+commit that an assignment-scoped event's subject is the assignment's worker or
+employer per role, so a producer may insert its assignment and its honour event
+in one transaction. The downgrade drops only the Prompt 08 columns, FKs,
+indexes and trigger and refuses while any populated provenance/correction row
+would be lost. Runtime grants remain SELECT/INSERT-only; the application role
+still cannot UPDATE/DELETE/TRUNCATE business rows. No tables, grants or
+protected runtime permissions are broadened by this revision. The models keep
+one `Base` and the migration is literal DDL: `alembic check` reports zero drift
+against the single head.

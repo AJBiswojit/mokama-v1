@@ -1,5 +1,36 @@
 # Changelog
 
+## Prompt 08 — Honour Score, event history and appeals (2026-12-10; submitted for review)
+
+- Added the `e4a17c92d5b8` additive migration (single Alembic head; no new
+  tables): honour provenance columns `assignment_id`/`reverses_event_id`/
+  `appeal_id`, composite same-subject and appeal-binding FKs, one-reversal-per-
+  original uniqueness, widened one-optional-scope CHECK and the deferred
+  assignment-party trigger, with a downgrade guard over populated evidence.
+- Implemented the Honour engine (`app/modules/honour/`): settings-backed
+  weights with the fixed 0..100 clamp, request+effective persistence, durable
+  Part D7 replay identity, profile-row-first locking with in-transaction
+  eligibility recheck (atomic fast-accept daily cap), typed allowlisted
+  evidence, zero-weight fairness invariants, binding counters with floor 0,
+  owner history with signed caller-bound cursors, the appeal lifecycle with
+  forward compensation (−effective, clamped, one reversal, no reversal of a
+  reversal), bounded administrator adjustment with recent password+TOTP proof,
+  and the unscheduled `HONOUR_VERIFY` handler with deduplicated alerts and no
+  auto-repair.
+- Added the `honour_appeal_decided` notification (en/hi/or) covering both
+  outcomes plus any correction in one immutable message; `honour.score_changed`
+  is emitted only when the effective delta is nonzero and never for
+  corrections or zero-weight request events. 22 `honour.*` i18n message keys.
+- New endpoints: `GET /api/v1/me/honour`,
+  `POST /api/v1/me/honour/events/{id}/appeals`, `GET/POST
+  /api/v1/admin/honour/appeals…` and `POST /api/v1/admin/honour/adjust`
+  (moderator + super_admin; support denied).
+- Tests: 792 passing (453 unit / 339 integration, zero skips) at 87.45%
+  coverage against the 85% floor on real PostgreSQL 16 + Redis 6.2, including
+  concurrency (independent sessions), replay/conflict identity, fairness
+  boundaries and exemptions, clamped reversal and counter rollback, admin
+  proof/limits/audit, notification dedupe and verify snapshot behaviour.
+
 ## Prompt 07 — notifications, delivery and transactional outbox (2026-12-09; submitted for review)
 
 - Added the `1bd7c0ba45f3` additive migration, reusing existing tables and

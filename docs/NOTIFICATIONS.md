@@ -13,7 +13,9 @@ through notifications.
 
 The catalogue contains the 39 approved notification codes in each of `en`,
 `hi`, and `or`, plus five integrations for existing verification/profile/
-recovery events. Catalogue JSON ships as package data. Every materialized row
+recovery events and one Prompt 08 integration (`honour_appeal_decided`,
+covering both appeal outcomes and any resulting correction in a single
+message). Catalogue JSON ships as package data. Every materialized row
 stores the language, stable template version and rendered title/body snapshot;
 old rows are never re-rendered against a changed catalogue. The current
 catalogues have no user-controlled HTML or expression evaluation. Hindi and

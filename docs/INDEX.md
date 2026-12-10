@@ -8,6 +8,7 @@
 - `docs/SCHEMA_INVENTORY.md` : schema, migration, constraint and policy traceability
 - `docs/PROFILE_FILE_VERIFICATION.md` : Prompt 05 profile, consent, storage, recovery and launch gates
 - `docs/NOTIFICATIONS.md` : Prompt 07 inbox, outbox, delivery, receipts and production gates
+- `docs/HONOUR.md` : Prompt 08 honour policy, appeals, counters, verification and integration
 
 ## Guide parts
 - `docs/guide/APPENDICES.md`
