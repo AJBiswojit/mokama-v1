@@ -45,6 +45,7 @@ REQUIRED_TYPES: Final[frozenset[str]] = frozenset(
         "no_show_reminder",
         "no_show_declared",
         "job_cancelled",
+        "job_expired",
         "cancellation_compensation",
         "wage_proposal_received",
         "wage_proposal_decided",
@@ -81,6 +82,17 @@ APPEAL_DECISION_STATES: Final[frozenset[str]] = frozenset({"approved", "rejected
 PARAMETER_SCHEMAS: Final[dict[str, dict[str, type[str] | type[int]]]] = {
     notification_type: {} for notification_type in ALL_TYPES
 }
+#: Prompt 10 distinguishes an employer cancellation from a system expiry. Both
+#: carry the origin so one message can never describe an automatic expiry as an
+#: employer-initiated cancellation (or the reverse).
+for _type in ("job_cancelled", "job_expired"):
+    PARAMETER_SCHEMAS[_type] = {"origin": str}
+ORIGIN_LABELS: Final[dict[str, dict[str, str]]] = {
+    "en": {"employer": "cancelled by you", "expiry": "expired automatically"},
+    "hi": {"employer": "आपके द्वारा रद्द", "expiry": "स्वतः समाप्त"},
+    "or": {"employer": "ଆପଣଙ୍କ ଦ୍ୱାରା ବାତିଲ", "expiry": "ସ୍ୱୟଂ ଅବସାନ"},
+}
+ORIGIN_VALUES: Final[frozenset[str]] = frozenset(ORIGIN_LABELS["en"])
 for _type in ("account_approved", "account_rejected"):
     PARAMETER_SCHEMAS[_type] = {"role": str}
 PARAMETER_SCHEMAS["honour_appeal_decided"] = {"state": str}
@@ -154,6 +166,8 @@ def render_template(
             raise TemplateProcessingError("notification role parameter is not allowlisted")
         if key == "state" and value not in APPEAL_DECISION_STATES:
             raise TemplateProcessingError("notification state parameter is not allowlisted")
+        if key == "origin" and value not in ORIGIN_VALUES:
+            raise TemplateProcessingError("notification origin parameter is not allowlisted")
 
     resolved_language = normalise_language(language)
     catalog = catalogues()
@@ -173,7 +187,11 @@ def render_template(
         key: (
             ROLE_LABELS[resolved_language][value]
             if key == "role"
-            else (STATE_LABELS[resolved_language][value] if key == "state" else str(value))
+            else (
+                STATE_LABELS[resolved_language][value]
+                if key == "state"
+                else (ORIGIN_LABELS[resolved_language][value] if key == "origin" else str(value))
+            )
         )
         for key, value in supplied.items()
     }
@@ -202,7 +220,7 @@ def render_template(
 
 def validate_catalogue_completeness() -> None:
     """Build gate: all 39 contract entries and integration entries in all locales."""
-    sample_values = {"role": "worker", "state": "approved"}
+    sample_values = {"role": "worker", "state": "approved", "origin": "employer"}
     for language, templates in catalogues().items():
         missing = ALL_TYPES - templates.keys()
         if missing:

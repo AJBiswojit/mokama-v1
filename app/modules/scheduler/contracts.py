@@ -172,6 +172,11 @@ class HandlerContext:
     session: TransactionSession
     claim: Claim
     clock: Clock
+    #: Optional typed business-settings reader for handlers whose policy bounds
+    #: are operator-tunable (Prompt 10 ``JOB_EXPIRE`` idle interval). Handlers
+    #: must tolerate ``None`` by falling back to the registry default, so the
+    #: Prompt 09 behaviour of every existing handler is unchanged.
+    settings: Any = None
     _fenced: bool = field(default=False, init=False, repr=False)
     _fenced_row: ScheduledAction | None = field(default=None, init=False, repr=False)
 

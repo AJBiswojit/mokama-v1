@@ -85,7 +85,12 @@ class WorkerSettings:
             adapters={},
         )
         ctx["scheduler_engine"] = SchedulerEngine(
-            sessions, settings, ctx["clock"], ctx["redis"], production_registry()
+            sessions,
+            settings,
+            ctx["clock"],
+            ctx["redis"],
+            production_registry(),
+            settings_reader=settings_service,
         )
         logger.info("notification_worker_started", queue_name=self.queue_name)
 

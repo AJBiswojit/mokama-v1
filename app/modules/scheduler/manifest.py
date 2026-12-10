@@ -38,6 +38,25 @@ class ApprovalSlaPayload(BaseModel):
     submitted_at: str = Field(description="ISO timestamp of the original submission")
 
 
+class JobExpiryPayload(BaseModel):
+    """Deadline provenance for ``JOB_EXPIRE`` (Prompt 10).
+
+    The start date alone is *not* sufficient provenance: an edit to the shift
+    dates, or a qualifying activity that moves the idle deadline, can change the
+    authoritative expiry instant while ``start_date`` stays identical. The
+    payload therefore carries the deadline this generation was scheduled for, so
+    the handler can prove it is acting on the current deadline rather than on a
+    superseded one.
+    """
+
+    job_id: str = Field(description="Job UUID (must equal the action entity id)")
+    start_date: str = Field(description="ISO local start date the deadline derives from")
+    deadline: str = Field(description="ISO UTC authoritative expiry instant for this generation")
+    activity_anchor: str = Field(
+        description="ISO UTC timestamp the idle deadline derives from (activity or creation)"
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class RecurrenceSpec:
     """Daily recurrence in Asia/Kolkata with bounded catch-up (decision a)."""
@@ -288,10 +307,14 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "JOB_EXPIRE",
         "10",
         "job",
-        "end of the job start date in Asia/Kolkata, or posted + 30 days",
-        "job still open",
-        "expire open job",
-        "job_cancelled notification (expired); job_status audit event",
+        "earlier of (following local midnight after start_date, "
+        "last qualifying activity + JOB_IDLE_EXPIRY_DAYS)",
+        "job still OPEN; authoritative deadline unchanged; handler revalidates both "
+        "the state and the current deadline under the action fence",
+        "expire open job (OPEN -> EXPIRED)",
+        "job_expired notification to the employer via outbox; job_status history row",
+        payload=JobExpiryPayload,
+        readiness="implemented",
     ),
     _business(
         "APPROVAL_QUEUE_SLA_20H",
