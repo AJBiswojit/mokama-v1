@@ -1050,8 +1050,8 @@ async def test_every_protected_route_checks_current_permission(admin_env: Enviro
 
     permissions = {
         "support": {"auth"},
-        "moderator": {"auth", *(set(QUEUES) - {"phone-recoveries"})},
-        "super_admin": {"auth", "admin-users", "settings", *QUEUES},
+        "moderator": {"auth", "honour", *(set(QUEUES) - {"phone-recoveries"})},
+        "super_admin": {"auth", "admin-users", "settings", "honour", *QUEUES},
     }
     random_id = str(uuid.uuid4())
     for role, allowed in permissions.items():
@@ -1065,7 +1065,7 @@ async def test_every_protected_route_checks_current_permission(admin_env: Enviro
                 continue
             path = template.replace("{key}", "REQUEST_TTL_SECONDS").replace("{action}", "approve")
             path = path.replace("{decision}", "approve")
-            for name in ["target", "evidence_id", "approval_id", "sid"]:
+            for name in ["target", "evidence_id", "approval_id", "sid", "appeal_id"]:
                 path = path.replace("{" + name + "}", random_id)
             for method in methods:
                 # Use a fresh session for the logout operations.
