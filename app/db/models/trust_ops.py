@@ -35,6 +35,7 @@ from app.db.models.enums import (
     NotificationChannel,
     RiskFlagStatus,
     RiskFlagType,
+    ScheduledActionErrorClass,
     ScheduledActionStatus,
     UserReportStatus,
     UserRole,
@@ -260,11 +261,35 @@ class NotificationPreference(UUIDPrimaryKey, Timestamped, Base):
 
 
 class ScheduledAction(UUIDPrimaryKey, Timestamped, Base):
+    """One durable scheduled action (Prompt 09 deadline engine, Part D7/M8).
+
+    ``logical_key`` is the durable identity across *every* lifecycle state: a
+    replayed schedule after completion, cancellation or terminal failure finds
+    the same row instead of creating new work. Supersession never edits that
+    identity; it cancels this row and links the authorized new generation.
+    """
+
     __tablename__ = "scheduled_actions"
     __table_args__ = (
         CheckConstraint("attempts >= 0", name="attempts_nonnegative"),
         CheckConstraint("fencing_token >= 0", name="fencing_token_nonnegative"),
+        CheckConstraint("generation >= 1", name="generation_positive"),
+        CheckConstraint("superseded_by <> id", name="superseded_not_self"),
+        CheckConstraint(
+            "(status = 'cancelled') = (cancelled_at IS NOT NULL)",
+            name="cancelled_state_coherent",
+        ),
+        CheckConstraint(
+            "status <> 'failed' OR error_class IS NOT NULL",
+            name="failed_has_error_class",
+        ),
+        CheckConstraint(
+            "status <> 'done' OR completed_at IS NOT NULL",
+            name="done_has_completed_at",
+        ),
         enum_check(ScheduledActionStatus, column="status", name="status_valid"),
+        enum_check(ScheduledActionErrorClass, column="error_class", name="error_class_valid"),
+        UniqueConstraint("logical_key", name="uq_scheduled_actions_logical_key"),
         Index(
             "uq_scheduled_actions_active_entity",
             "action_type",
@@ -279,7 +304,10 @@ class ScheduledAction(UUIDPrimaryKey, Timestamped, Base):
     action_type: Mapped[str] = mapped_column(String(80), nullable=False)
     entity_type: Mapped[str] = mapped_column(String(64), nullable=False)
     entity_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    logical_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    generation: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default=text("1"))
     run_at: Mapped[dt.datetime] = mapped_column(nullable=False)
+    original_run_at: Mapped[dt.datetime] = mapped_column(nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="pending")
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     lease_token: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
@@ -288,7 +316,14 @@ class ScheduledAction(UUIDPrimaryKey, Timestamped, Base):
     claimed_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     last_attempt_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     completed_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    cancelled_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    cancel_reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    superseded_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("scheduled_actions.id", ondelete="RESTRICT"), nullable=True
+    )
     payload: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    error_class: Mapped[str | None] = mapped_column(String(32), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 

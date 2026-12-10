@@ -515,6 +515,22 @@ class ScheduledActionStatus(TextEnum):
     FAILED = "failed"
 
 
+class ScheduledActionErrorClass(TextEnum):
+    """Terminal failure classification (Prompt 09, Part E11 step 4).
+
+    Retryable infrastructure failures are not terminal classes: they stay in
+    ``pending`` with a backoff and only become ``exhausted`` when the attempt
+    budget is spent. An obsolete action is never an error: it completes as an
+    explicit safe no-op.
+    """
+
+    INVALID_PAYLOAD = "invalid_payload"
+    UNSUPPORTED_HANDLER = "unsupported_handler"
+    DEFINITIVE_REJECTION = "definitive_rejection"
+    UNCERTAIN_EXTERNAL = "uncertain_external"
+    EXHAUSTED = "exhausted"
+
+
 class AuditActorType(TextEnum):
     ADMIN = "admin"
     SYSTEM = "system"
@@ -631,6 +647,7 @@ _assert_nonempty(
         NotificationChannel,
         DeliveryStatus,
         ScheduledActionStatus,
+        ScheduledActionErrorClass,
         AuditActorType,
         RiskFlagType,
         RiskFlagStatus,
