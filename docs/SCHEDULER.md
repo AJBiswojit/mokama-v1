@@ -1,10 +1,13 @@
 # Scheduler (Prompt 09) — design, contracts, and evidence
 
-> **Status:** Prompt 09 implements the durable scheduler infrastructure per
-> **Part M8** (binding) and **Part E11** (algorithm), plus the owner's binding
-> approval corrections. This document describes the shipped code. Prompt 08
-> (Honour chain verification) is **MERGED** and its `run_verification` is the
-> `HONOUR_VERIFY` handler.
+> **Status:** Prompt 09 is **MERGED** (PR #11, merged to main at
+> `557224328d500cd138c3ca2f3c87ca7f74c61de8`, reviewed head `318022e`). It
+> implements the durable scheduler infrastructure per **Part M8** (binding) and
+> **Part E11** (algorithm), plus the owner's binding approval corrections. This
+> document describes the shipped code. Prompt 08 (Honour chain verification) is
+> **MERGED** and its `run_verification` is the `HONOUR_VERIFY` handler. Prompt 10
+> consumes the scheduler unchanged and adds the `JOB_EXPIRE` handler
+> (`docs/JOBS.md`).
 
 ## 1. What shipped
 

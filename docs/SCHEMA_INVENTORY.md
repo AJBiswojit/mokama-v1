@@ -17,8 +17,8 @@ approved overrides and exact policy wording are in `docs/DECISIONS.md`.
 
 At the end of Prompt 02 the linear head was `0004_schema_integrity`; Prompt 06
 advanced it to `0008_admin_security`, Prompt 07 to `1bd7c0ba45f3`, Prompt 08 to
-`e4a17c92d5b8`, and the current sole head is `a7c3f5e82b41` (Prompt 09 below,
-66 tables). Historical
+`e4a17c92d5b8`, Prompt 09 to `a7c3f5e82b41`, and the current sole head is
+`b4d19c73ae62` (Prompt 10 below, 66 tables — Prompt 10 adds no table). Historical
 revisions contain literal DDL and do not import mutable application models or
 enums. Downgrading Prompt 02 drops only Prompt 02 tables and database-scoped
 objects; `0001` remains independently reversible. The extension downgrade is a
@@ -287,3 +287,27 @@ table-level INSERT/SELECT only; DELETE, TRUNCATE, and UPDATE of `payload`/
 never run as the migration owner. Downgrade revokes the ten column grants and
 drops only the Prompt 09 table and index (guarded). One `Base`, literal DDL,
 `alembic check` clean against the single head.
+
+## Prompt 10 — job identity, durable transition identity and expiry provenance
+(`b4d19c73ae62`)
+
+The sole head extends `a7c3f5e82b41`. The table inventory is unchanged at 66:
+Prompt 10 reuses the Prompt 02 `jobs` and `job_status_events` tables and adds
+only what the binding contracts require.
+
+| Object | Kind | Purpose |
+| --- | --- | --- |
+| `jobs_code_seq` | sequence (bigint, start 1) | Global monotonic `JOB-YYYY-NNNNNN` allocator, seeded past any pre-existing `JOB-...` code. No yearly reset, no truncation, gaps acceptable. `GRANT USAGE` to `mokama_app` only. |
+| `job_status_events.occurrence_key` | column `VARCHAR(200) NULL` | Durable occurrence identity of one authorized business transition (`job:{id}:{transition}:v{version}`). |
+| `uq_job_status_events_occurrence_key` | partial unique index (`occurrence_key IS NOT NULL`) | Rejects a second history row for the same logical operation; replay cannot manufacture history. |
+| `jobs.last_activity_at` | column `timestamptz NULL` | Qualifying-activity provenance for the Part E2 idle rule. Legacy rows stay `NULL`; the rule falls back to `created_at`. |
+| `ix_jobs_employer_created` | index `(employer_id, created_at, id)` | Keyset support for `GET /me/jobs` ordered `(created_at DESC, id DESC)` within one employer. |
+| `ck_jobs_days_count_matches_span` | CHECK | `job_type <> 'per_day' OR days_count = (end_date - start_date + 1)`. Existing rows are inspected first; the migration refuses (naming the count) rather than rewriting historical terms. The literal is unprefixed because the shared naming convention adds `ck_jobs_`. |
+
+Downgrade revokes the sequence grant, drops the CHECK, the index, the two
+columns and the sequence, and refuses while any Prompt 10 durable information
+would be discarded (generated codes, occurrence keys, activity provenance). No
+table-level grant changes; append-only protection for `job_status_events`
+remains `SELECT, INSERT` for `mokama_app` (UPDATE/DELETE/TRUNCATE denied, proven
+by `tests/integration/test_jobs_grants.py`). One `Base`, one head, `alembic check`
+clean.

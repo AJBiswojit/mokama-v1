@@ -9,6 +9,8 @@
 - `docs/PROFILE_FILE_VERIFICATION.md` : Prompt 05 profile, consent, storage, recovery and launch gates
 - `docs/NOTIFICATIONS.md` : Prompt 07 inbox, outbox, delivery, receipts and production gates
 - `docs/HONOUR.md` : Prompt 08 honour policy, appeals, counters, verification and integration
+- `docs/SCHEDULER.md` : Prompt 09 durable scheduler, handlers, fencing and evidence
+- `docs/JOBS.md` : Prompt 10 job creation, editing, cancellation, expiry and visibility
 
 ## Guide parts
 - `docs/guide/APPENDICES.md`
