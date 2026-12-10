@@ -89,6 +89,10 @@ class Job(UUIDPrimaryKey, Timestamped, Base):
         ),
         CheckConstraint("version > 0", name="version_positive"),
         CheckConstraint(
+            "job_type <> 'per_day' OR days_count = (end_date - start_date + 1)",
+            name="days_count_matches_span",
+        ),
+        CheckConstraint(
             "cancelled_by IS NULL OR cancelled_by IN ('worker', 'employer', 'admin', 'system')",
             name="cancelled_by_valid",
         ),
@@ -99,6 +103,7 @@ class Job(UUIDPrimaryKey, Timestamped, Base):
         Index("ix_jobs_employer_status", "employer_id", "status"),
         Index("ix_jobs_start_date", "start_date"),
         Index("ix_jobs_visibility_expiry", "visibility_expires_at"),
+        Index("ix_jobs_employer_created", "employer_id", "created_at", "id"),
     )
 
     code: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -138,6 +143,9 @@ class Job(UUIDPrimaryKey, Timestamped, Base):
     funding_plan: Mapped[str] = mapped_column(
         String(24), nullable=False, server_default="full_upfront"
     )
+    #: Authoritative *qualifying* activity instant (Part E2 idle expiry).
+    #: Only substantive authorized employer edits refresh it.
+    last_activity_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     is_hidden: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     visibility_expires_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     version: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
@@ -151,6 +159,12 @@ class JobStatusEvent(UUIDPrimaryKey, CreatedAt, Base):
         enum_check(WorkActor, column="actor_type", name="actor_type_valid"),
         Index("ix_job_status_events_job_created", "job_id", "created_at"),
         Index("ix_job_status_events_actor", "actor_type", "actor_id"),
+        Index(
+            "uq_job_status_events_occurrence_key",
+            "occurrence_key",
+            unique=True,
+            postgresql_where=text("occurrence_key IS NOT NULL"),
+        ),
     )
 
     job_id: Mapped[uuid.UUID] = mapped_column(
@@ -161,7 +175,9 @@ class JobStatusEvent(UUIDPrimaryKey, CreatedAt, Base):
     actor_type: Mapped[str] = mapped_column(String(16), nullable=False)
     actor_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: Durable occurrence identity of the authorized business operation.
     meta: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    occurrence_key: Mapped[str | None] = mapped_column(String(200), nullable=True)
 
 
 class JobRequest(UUIDPrimaryKey, Timestamped, Base):

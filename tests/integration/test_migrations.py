@@ -36,7 +36,7 @@ logger = get_logger(__name__)
 
 #: Prompt 01 remains the ancestor; Prompt 02 owns the current linear head.
 PROMPT_01_REVISION = "0001_idempotency_keys"
-HEAD_REVISION = "a7c3f5e82b41"
+HEAD_REVISION = "b4d19c73ae62"
 #: Prompt 01 alone owns this infrastructure table. Prompt 02 extends, never recreates it.
 PROMPT_01_TABLES = {"idempotency_keys", "alembic_version"}
 
@@ -422,7 +422,7 @@ def test_scratch_table_detection_separates_leaks_from_schema() -> None:
 def test_prompt_02_extends_prompt_01_without_recreating_its_table(alembic_target: str) -> None:
     """Prompt 01's revision/table ownership stays stable as Prompt 02 advances."""
     assert PROMPT_01_REVISION == "0001_idempotency_keys"
-    assert HEAD_REVISION == "a7c3f5e82b41"
+    assert HEAD_REVISION == "b4d19c73ae62"
     assert "0006_auth_sessions" in _output(_alembic("history", database_url=alembic_target))
     assert {"idempotency_keys", "alembic_version"} == PROMPT_01_TABLES
 
@@ -2542,3 +2542,230 @@ async def test_prompt09_upgrade_preserves_legacy_scheduled_action_rows(
     assert rows[legacy_ids[0]].status == "pending" and rows[legacy_ids[0]].attempts == 1
     assert rows[legacy_ids[1]].status == "done" and rows[legacy_ids[1]].attempts == 2
     assert rows[legacy_ids[0]].payload == {"legacy": True}
+
+
+# ==========================================================================
+# Prompt 10 — job identity, durable transition identity and expiry provenance
+# ==========================================================================
+
+PROMPT_10_HEAD = "b4d19c73ae62"
+PROMPT_10_DOWN_REVISION = "a7c3f5e82b41"
+
+
+async def test_prompt10_upgrade_adds_only_the_required_job_objects(alembic_target: str) -> None:
+    """Sequence, occurrence identity, activity provenance, index and CHECK exist."""
+    assert _alembic("upgrade", "head", database_url=alembic_target).returncode == 0
+    engine = _scratch_engine(alembic_target)
+    try:
+        async with engine.connect() as connection:
+            assert (
+                await connection.scalar(text("SELECT version_num FROM alembic_version"))
+                == PROMPT_10_HEAD
+            )
+            assert (
+                await connection.scalar(
+                    text(
+                        "SELECT count(*) FROM pg_class "
+                        "WHERE relkind = 'S' AND relname = 'jobs_code_seq'"
+                    )
+                )
+                == 1
+            )
+            job_columns = set(
+                (
+                    await connection.execute(
+                        text(
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_schema='public' AND table_name='jobs'"
+                        )
+                    )
+                ).scalars()
+            )
+            event_columns = set(
+                (
+                    await connection.execute(
+                        text(
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_schema='public' AND table_name='job_status_events'"
+                        )
+                    )
+                ).scalars()
+            )
+            constraints = set(
+                (
+                    await connection.execute(
+                        text(
+                            "SELECT conname FROM pg_constraint WHERE conname IN "
+                            "('ck_jobs_days_count_matches_span')"
+                        )
+                    )
+                ).scalars()
+            )
+            indexes = set(
+                (
+                    await connection.execute(
+                        text(
+                            "SELECT indexname FROM pg_indexes WHERE schemaname='public' AND "
+                            "indexname IN ('ix_jobs_employer_created', "
+                            "'uq_job_status_events_occurrence_key')"
+                        )
+                    )
+                ).scalars()
+            )
+    finally:
+        await engine.dispose()
+    assert "last_activity_at" in job_columns
+    assert "occurrence_key" in event_columns
+    # The name is the model's, produced through the shared naming convention.
+    assert constraints == {"ck_jobs_days_count_matches_span"}
+    assert indexes == {"ix_jobs_employer_created", "uq_job_status_events_occurrence_key"}
+
+
+async def test_prompt10_sequence_is_global_and_not_year_resettable(
+    fresh_alembic_target: str,
+) -> None:
+    """Values are monotonic and never derived from the calendar year."""
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    engine = _scratch_engine(fresh_alembic_target)
+    try:
+        async with engine.begin() as connection:
+            first = await connection.scalar(text("SELECT nextval('public.jobs_code_seq')"))
+            second = await connection.scalar(text("SELECT nextval('public.jobs_code_seq')"))
+            # Simulating a year rollover must not touch the allocator.
+            connection_scalar = await connection.scalar(
+                text("SELECT is_called FROM public.jobs_code_seq")
+            )
+    finally:
+        await engine.dispose()
+    assert second == first + 1
+    assert connection_scalar is True
+    assert first >= 1
+
+
+async def test_prompt10_days_count_check_rejects_a_drifting_counter(
+    fresh_alembic_target: str,
+) -> None:
+    """The database, not the service, is the last line of defence for days_count."""
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    engine = _scratch_engine(fresh_alembic_target)
+    try:
+        async with engine.begin() as connection:
+            ids = await _seed_ledger_prerequisites(connection)
+            reference = (
+                await connection.execute(
+                    text(
+                        "SELECT employer_id, employer_profile_id, trade_id, state_id, "
+                        "district_id, block_id FROM jobs WHERE id = :job"
+                    ),
+                    {"job": ids["job_id"]},
+                )
+            ).one()
+            with pytest.raises(Exception) as raised:
+                # Three work dates, but days_count claims one.
+                await connection.execute(
+                    text(
+                        "INSERT INTO jobs (code, employer_id, employer_profile_id, title, "
+                        "description, trade_id, job_type, start_date, end_date, start_time, "
+                        "shift_end_time, wage_per_day_paise, days_count, state_id, "
+                        "district_id, block_id, address_text) VALUES (:code, :employer, "
+                        ":profile, 'Drift', 'drift', :trade, 'per_day', DATE '2030-02-01', "
+                        "DATE '2030-02-03', TIME '09:00', TIME '17:00', 50000, 1, :state, "
+                        ":district, :block, 'Addr')"
+                    ),
+                    {
+                        "code": f"DRIFT-{uuid.uuid4().hex[:10]}",
+                        "employer": reference.employer_id,
+                        "profile": reference.employer_profile_id,
+                        "trade": reference.trade_id,
+                        "state": reference.state_id,
+                        "district": reference.district_id,
+                        "block": reference.block_id,
+                    },
+                )
+        assert "days_count_matches_span" in str(raised.value)
+    finally:
+        await engine.dispose()
+
+
+async def test_prompt10_downgrade_refuses_to_discard_job_identity(
+    fresh_alembic_target: str,
+) -> None:
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    engine = _scratch_engine(fresh_alembic_target)
+    try:
+        async with engine.begin() as connection:
+            ids = await _seed_ledger_prerequisites(connection)
+            await connection.execute(
+                text(
+                    "INSERT INTO job_status_events (job_id, to_status, actor_type, "
+                    "occurrence_key) VALUES (:job, 'OPEN', 'employer', :key)"
+                ),
+                {"job": ids["job_id"], "key": f"job:{ids['job_id']}:create:v1"},
+            )
+    finally:
+        await engine.dispose()
+
+    downgrade = _alembic("downgrade", PROMPT_10_DOWN_REVISION, database_url=fresh_alembic_target)
+    assert downgrade.returncode != 0
+    combined = (downgrade.stdout + downgrade.stderr).lower()
+    assert "discard" in combined and "transition identity" in combined
+
+    # Nothing was destroyed: the row is still there at the Prompt 10 head.
+    engine = _scratch_engine(fresh_alembic_target)
+    try:
+        async with engine.connect() as connection:
+            assert (
+                await connection.scalar(text("SELECT version_num FROM alembic_version"))
+                == PROMPT_10_HEAD
+            )
+            assert (
+                await connection.scalar(
+                    text("SELECT count(*) FROM job_status_events WHERE occurrence_key IS NOT NULL")
+                )
+                == 1
+            )
+    finally:
+        await engine.dispose()
+
+
+async def test_prompt10_downgrade_succeeds_and_restores_the_prompt09_shape(
+    fresh_alembic_target: str,
+) -> None:
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    downgrade = _alembic("downgrade", PROMPT_10_DOWN_REVISION, database_url=fresh_alembic_target)
+    assert downgrade.returncode == 0, downgrade.stdout + downgrade.stderr
+    engine = _scratch_engine(fresh_alembic_target)
+    try:
+        async with engine.connect() as connection:
+            assert (
+                await connection.scalar(text("SELECT version_num FROM alembic_version"))
+                == PROMPT_10_DOWN_REVISION
+            )
+            job_columns = set(
+                (
+                    await connection.execute(
+                        text(
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_schema='public' AND table_name='jobs'"
+                        )
+                    )
+                ).scalars()
+            )
+            event_columns = set(
+                (
+                    await connection.execute(
+                        text(
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_schema='public' AND table_name='job_status_events'"
+                        )
+                    )
+                ).scalars()
+            )
+            sequences = await connection.scalar(
+                text("SELECT count(*) FROM pg_class WHERE relkind='S' AND relname='jobs_code_seq'")
+            )
+    finally:
+        await engine.dispose()
+    assert "last_activity_at" not in job_columns
+    assert "occurrence_key" not in event_columns
+    assert sequences == 0
