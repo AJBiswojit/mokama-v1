@@ -36,7 +36,7 @@ logger = get_logger(__name__)
 
 #: Prompt 01 remains the ancestor; Prompt 02 owns the current linear head.
 PROMPT_01_REVISION = "0001_idempotency_keys"
-HEAD_REVISION = "e4a17c92d5b8"
+HEAD_REVISION = "a7c3f5e82b41"
 #: Prompt 01 alone owns this infrastructure table. Prompt 02 extends, never recreates it.
 PROMPT_01_TABLES = {"idempotency_keys", "alembic_version"}
 
@@ -422,7 +422,7 @@ def test_scratch_table_detection_separates_leaks_from_schema() -> None:
 def test_prompt_02_extends_prompt_01_without_recreating_its_table(alembic_target: str) -> None:
     """Prompt 01's revision/table ownership stays stable as Prompt 02 advances."""
     assert PROMPT_01_REVISION == "0001_idempotency_keys"
-    assert HEAD_REVISION == "e4a17c92d5b8"
+    assert HEAD_REVISION == "a7c3f5e82b41"
     assert "0006_auth_sessions" in _output(_alembic("history", database_url=alembic_target))
     assert {"idempotency_keys", "alembic_version"} == PROMPT_01_TABLES
 
@@ -1290,10 +1290,16 @@ async def test_scheduler_outbox_and_payment_operation_keys_are_durable(
                 "entity_type": "assignment",
                 "entity_id": data["assignment_id"],
                 "run_at": dt.datetime.now(dt.UTC),
+                "logical_key": f"test-expiry:assignment:{data['assignment_id']}:v1",
             }
             action_sql = text("""
-                INSERT INTO scheduled_actions (action_type, entity_type, entity_id, run_at)
-                VALUES (:action_type, :entity_type, :entity_id, :run_at)
+                INSERT INTO scheduled_actions (
+                    action_type, entity_type, entity_id, run_at,
+                    logical_key, original_run_at, generation
+                ) VALUES (
+                    :action_type, :entity_type, :entity_id, :run_at,
+                    :logical_key, :run_at, 1
+                )
             """)
             await connection.execute(action_sql, action)
             with pytest.raises(Exception, match="uq_scheduled_actions_active_entity"):
