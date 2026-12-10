@@ -1608,3 +1608,67 @@ async def test_review_producer_commits_events_atomically_and_preserves_distinct_
     assert len(deliveries) == 2 and {item.operation_key for item in deliveries} == {
         f"notification:{item.id}:in_app" for item in notifications
     }
+
+
+async def test_backup_code_session_cannot_satisfy_recent_totp_for_honour_adjust(
+    admin_env: Environment,
+) -> None:
+    """A backup-code login session has no recent TOTP state and must be denied
+    the recent-proof admin adjustment; the identical adjustment succeeds with
+    real recent TOTP state."""
+    from app.db.models.identity import UserRoleAssignment, WorkerProfile
+    from app.modules.reference.seed import run_seed
+
+    env = admin_env
+    await run_seed(env.sessions)
+    left = env.clients[0]
+    admin_id, email, _ = await env.admin()
+    challenge = await initiate(left, email)
+    pair, _ = await enroll(env, challenge)
+    backup_challenge = await initiate(left, email)
+    backup_login = await left.post(
+        f"{PREFIX}/2fa",
+        json={"challenge_id": backup_challenge, "code": pair["backup_codes"][0], "backup": True},
+    )
+    assert backup_login.status_code == 200, backup_login.text
+    backup_pair = dict(backup_login.json())
+
+    user_id = uuid.uuid4()
+    async with UnitOfWork(env.sessions) as uow:
+        uow.session.raw.add(
+            User(
+                id=user_id,
+                phone_e164="+916000000123",
+                phone_verified_at=env.clock.now(),
+                language="en",
+            )
+        )
+        await uow.session.flush()
+        uow.session.raw.add(UserRoleAssignment(user_id=user_id, role="worker"))
+        uow.session.raw.add(WorkerProfile(user_id=user_id, honour_score=50, honour_label="Average"))
+    body = {
+        "user_id": str(user_id),
+        "role": "worker",
+        "delta": 5,
+        "reason": "backup code proof check",
+        "operation_ref": "backupproof01",
+    }
+
+    backup_headers = {**headers(backup_pair), "idempotency-key": "backup-key-1"}
+    denied = await left.post("/api/v1/admin/honour/adjust", json=body, headers=backup_headers)
+    assert denied.status_code == 403, denied.text
+    assert denied.json()["error"]["details"] == {"reason": "recent_totp_required"}
+
+    fresh_headers = {
+        **await env.direct_session(admin_id, recent=True),
+        "idempotency-key": "backup-key-2",
+    }
+    allowed = await left.post("/api/v1/admin/honour/adjust", json=body, headers=fresh_headers)
+    assert allowed.status_code == 201, allowed.text
+    async with UnitOfWork(env.sessions) as uow:
+        profile = (
+            await uow.session.raw.execute(
+                select(WorkerProfile).where(WorkerProfile.user_id == user_id)
+            )
+        ).scalar_one()
+        assert profile.honour_score == 55

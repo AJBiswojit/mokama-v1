@@ -1,6 +1,6 @@
 # Changelog
 
-## Prompt 08 — Honour Score, event history and appeals (2026-12-10; submitted for review)
+## Prompt 08 — Honour Score, event history and appeals (2026-12-10; merge gate complete, PR #10)
 
 - Added the `e4a17c92d5b8` additive migration (single Alembic head; no new
   tables): honour provenance columns `assignment_id`/`reverses_event_id`/
@@ -25,11 +25,21 @@
   `POST /api/v1/me/honour/events/{id}/appeals`, `GET/POST
   /api/v1/admin/honour/appeals…` and `POST /api/v1/admin/honour/adjust`
   (moderator + super_admin; support denied).
-- Tests: 792 passing (453 unit / 339 integration, zero skips) at 87.45%
+- Tests: 818 passing (453 unit / 365 integration, zero skips) at 87.75%
   coverage against the 85% floor on real PostgreSQL 16 + Redis 6.2, including
   concurrency (independent sessions), replay/conflict identity, fairness
   boundaries and exemptions, clamped reversal and counter rollback, admin
   proof/limits/audit, notification dedupe and verify snapshot behaviour.
+- Merge gate (2026-12-10): D-08-03 resolved and approved (worker +5 with the
+  worker counter, employer requested delta 0 with the employer counter only,
+  the separate +3 `employer_on_time` reward keeps its own eligibility). Three
+  genuine defects corrected: dispute win/loss events are now bound to the
+  decided outcome (a split or neutral decision can never be scored as a win or
+  loss), malformed producer evidence raises the validation envelope instead of
+  an unhandled error, and HONOUR_VERIFY now counts eventless profiles under
+  the missing-genesis baseline as documented. Focused merge-gate evidence in
+  tests/integration/test_honour_merge_gate.py (25 tests) plus the backup-code
+  recent-TOTP denial in tests/integration/test_admin_security.py.
 
 ## Prompt 07 — notifications, delivery and transactional outbox (2026-12-09; submitted for review)
 

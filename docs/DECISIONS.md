@@ -925,15 +925,31 @@ requested deltas remain visible: a +5 that clamped to +2 reverses as −2 and
 the original row is never rewritten. Approved appeals always produce a
 correction event even when its effective delta is zero (recorded and notified).
 
-## D-08-03 — Employer `completed_work` is counter-only weight 0 (2026-12-10; material ambiguity named)
+## D-08-03 — Employer `completed_work` is counter-only weight 0 — RESOLVED, APPROVED (2026-12-10)
 
-E8's event matrix gives `completed_work` the `Who = Worker` reward (+5), while
-the §15/Part M counter contract requires the employer `jobs_completed` counter
-to reflect completed jobs. The build records the employer-side occurrence with
-requested/effective delta 0 (counter `jobs_completed` incremented, no score
-change, no score notification) and grants the binding +5 only to the worker.
-This preserves both statements without inventing a second reward; if product
-intends an employer score reward as well, it is an explicit future decision.
+**Resolution (approved at the Prompt 08 merge gate, 2026-12-10).** For one
+eligible completed-and-paid assignment the engine records two role-scoped
+durable identities on the same domain object:
+
+* worker `completed_work` — requested delta **+5**, the worker `jobs_completed`
+  counter increments once;
+* employer `completed_work` — requested delta **0**, the employer
+  `jobs_completed` counter increments once, the score does not change and no
+  ordinary score-change notification is emitted.
+
+The employer on-time reward remains a separate `employer_on_time` **+3** event
+with its own binding eligibility; the employer is never granted +5 for
+`completed_work`. Each event carries its own distinct durable identity scoped
+to `(event, domain object, user, role)`, so both counters increment at most
+once per role, repeated processing replays the original outcome without
+duplicating counters, and a rollback preserves score, counters, events and
+outbox consistency. No new score weight and no duplicate counter system is
+introduced: the weight table stays as specified (worker +5) and the employer
+requirement is satisfied by the zero-weight counter event.
+
+Evidence: `test_d0803_distinct_identities_counters_and_employer_zero_weight`
+and `test_d0803_outer_failure_rolls_back_score_counters_events_outbox`
+(tests/integration/test_honour_merge_gate.py).
 
 ## D-08-04 — Appeal authority, independence and one lifecycle (2026-12-10)
 

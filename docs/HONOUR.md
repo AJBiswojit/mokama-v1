@@ -191,9 +191,10 @@ Producers must supply the typed evidence, the authoritative occurrence id as
 scope and the classification; they must call the engine inside their own
 transaction and must not duplicate the arithmetic. Limitations: no live
 workflow producer exists yet (Prompt 02+); the employer `completed_work`
-dual-role policy follows the E8 worker reward with the employer counter
-requirement, recorded as weight 0 for the employer and named explicitly in
-DECISIONS; forward compensation cannot rewrite history (clamped reversals
+policy is RESOLVED per D-08-03 (worker +5 with the worker counter, employer
+requested delta 0 with the employer counter only, the separate +3
+`employer_on_time` reward keeping its own eligibility — never an employer +5);
+forward compensation cannot rewrite history (clamped reversals
 restore only the effective delta and the original requested value stays
 visible); counters are derived summaries, not the event log; appeal review
 quality (SLA, evidence beyond the bounded statement) is out of scope for V1.
@@ -210,10 +211,21 @@ HTTP-editable. Historical weights are immutable.
 ## Verification evidence
 
 `make ci-tests` (integration must execute → unit → full with coverage floor)
-passes with 792 tests (453 unit / 339 integration, zero skips) at 87.45%
+passes with 818 tests (453 unit / 365 integration, zero skips) at 87.75%
 coverage against the 85% floor on real PostgreSQL 16 and Redis 6.2 with
-independent sessions and clients. Strict mypy over `app`, `scripts`, `tests`
-and ruff checks pass; `docs-check`, `docker-validate` and the dependency audit
-pass. Migration tests cover prior-state upgrade, fresh install, guarded
+independent sessions and clients; the Honour module itself reports 86%
+separately (events 97%, repository 92%, router 94%, service 80%, verify 92%).
+Strict mypy over `app`, `scripts`, `tests` and ruff checks pass; `docs-check`,
+`docker-validate`, CI-workflow validation, lockfile check and the dependency
+audit pass. Migration tests cover prior-state upgrade, fresh install, guarded
 downgrade, restricted runtime grants and zero autogenerate drift against the
-single head `e4a17c92d5b8`.
+single head `e4a17c92d5b8`. The Prompt 08 merge-gate suite
+(tests/integration/test_honour_merge_gate.py) adds focused evidence for the
+D-08-03 resolution matrix, outer/mandatory-outbox/audit rollback, durable
+admin operation identity across HTTP idempotency expiry, forward compensation
+and zero-effective corrections, single-final-decision contention, restricted
+`mokama_app` execution with append-only denial, DB-boundary reversal
+constraints, Prompt 07 outbox materialization, the HONOUR_VERIFY detection
+battery with alert dedupe and REPEATABLE READ snapshots, and confidentiality
+spot-checks; tests/integration/test_admin_security.py proves a backup-code
+session can never satisfy recent-TOTP proof.

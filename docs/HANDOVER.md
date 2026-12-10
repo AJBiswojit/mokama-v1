@@ -1,22 +1,24 @@
 # Session handover
 
-## Current task — Prompt 08 Honour Score, history and appeals (PR review)
+## Current task — Prompt 08 Honour Score, history and appeals (merge gate complete; PR #10)
 
 Work is on assigned branch `arena/dc2347d7-mokama-v1`, based on merged main
 `b9f206f` (Prompt 07 PR #9 merged at `7668005`). Prompt 08 migration
 `e4a17c92d5b8` is the single Alembic head and adds no new tables (honour
 provenance columns, composite FKs, reversal uniqueness, assignment-party
-trigger). Do not switch branches, push to `main`, or start Prompt 09. Read
-`docs/HONOUR.md` for the event matrix, calculation, durable identity,
-transaction/lock ownership, counters, appeals and forward-compensation
-limits, admin proof, notifications, `HONOUR_VERIFY` and producer
-responsibilities; `docs/DECISIONS.md` records D-08-01..06 (including the named
-employer `completed_work` ambiguity); `docs/PROGRESS.md` records local and
-GitHub verification. The full chained suite passes 792 tests (339 integration,
-453 unit), zero skips, 87.45% coverage against the 85% floor. `HONOUR_VERIFY`
-is implemented but UNSCHEDULED (Prompt 09 schedules it);
-`HONOUR_APPEAL_OVERDUE` belongs to a later prompt. All existing Prompt 02..07
-capabilities are preserved.
+trigger). The merge gate is complete: D-08-03 is RESOLVED and approved (worker
++5 with the worker counter; employer requested delta 0 with the employer
+counter only; +3 `employer_on_time` separate) and recorded in
+`docs/DECISIONS.md`. Do not switch branches, push to `main`, merge PR #10, or
+start Prompt 09. Read `docs/HONOUR.md` for the event matrix, calculation,
+durable identity, transaction/lock ownership, counters, appeals and
+forward-compensation limits, admin proof, notifications, `HONOUR_VERIFY` and
+producer responsibilities; `docs/PROGRESS.md` records local and GitHub
+verification. The full chained suite passes 818 tests (365 integration,
+453 unit), zero skips, 87.75% coverage against the 85% floor, including the
+focused merge-gate evidence suite. `HONOUR_VERIFY` is implemented but
+UNSCHEDULED (Prompt 09 schedules it); `HONOUR_APPEAL_OVERDUE` belongs to a
+later prompt. All existing Prompt 02..07 capabilities are preserved.
 
 ## Prompt 07 — notifications, delivery and outbox (historical; PR #9 MERGED)
 
