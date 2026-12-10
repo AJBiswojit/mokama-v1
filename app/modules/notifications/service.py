@@ -43,6 +43,8 @@ EVENT_NOTIFICATION_TYPES: dict[str, str] = {
     "recovery.review_rejected": "recovery_review_rejected",
     "recovery.old_phone_notice_requested": "recovery_old_phone_notice",
     "recovery.completed": "recovery_completed",
+    "honour.score_changed": "honour_changed",
+    "honour.appeal_decided": "honour_appeal_decided",
 }
 EVENT_FIELDS: dict[str, frozenset[str]] = {
     "account_approved": frozenset({"user_id", "role", "state", "language"}),
@@ -52,6 +54,8 @@ EVENT_FIELDS: dict[str, frozenset[str]] = {
     "recovery.review_rejected": frozenset({"request_id", "user_id", "language"}),
     "recovery.old_phone_notice_requested": frozenset({"request_id"}),
     "recovery.completed": frozenset({"request_id", "user_id", "language"}),
+    "honour.score_changed": frozenset({"user_id", "role", "language"}),
+    "honour.appeal_decided": frozenset({"user_id", "role", "state", "language"}),
 }
 
 
@@ -275,9 +279,11 @@ class NotificationService:
         if existing is not None:
             return existing.id, existing.user_id, existing.stream_seq
 
-        render_params = (
-            {"role": role_context} if "role" in PARAMETER_SCHEMAS[notification_type] else {}
-        )
+        render_params = {
+            key: (role_context if key == "role" else payload[key])
+            for key in PARAMETER_SCHEMAS[notification_type]
+            if (key == "role" and role_context is not None) or key in payload
+        }
         rendered = render_template(notification_type, user.language, render_params)
         sequence = await repository.increment_stream_sequence(session, user)
         notification = Notification(

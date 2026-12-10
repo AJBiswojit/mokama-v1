@@ -60,8 +60,9 @@ REQUIRED_TYPES: Final[frozenset[str]] = frozenset(
     }
     | ADMIN_ONLY_TYPES
 )
-# These types correspond only to existing recovery/profile review events. They
-# are not workflow producers and intentionally accept no private parameters.
+# These types correspond to existing recovery/profile review events and the
+# Prompt 08 honour appeal decision. They are not general workflow producers and
+# intentionally accept only typed, allowlisted parameters.
 INTEGRATION_TYPES: Final[frozenset[str]] = frozenset(
     {
         "verification_document_decided",
@@ -69,18 +70,27 @@ INTEGRATION_TYPES: Final[frozenset[str]] = frozenset(
         "recovery_review_rejected",
         "recovery_completed",
         "recovery_old_phone_notice",
+        "honour_appeal_decided",
     }
 )
 ALL_TYPES: Final[frozenset[str]] = REQUIRED_TYPES | INTEGRATION_TYPES
+#: One message communicates both the appeal outcome and any score correction.
+APPEAL_DECISION_STATES: Final[frozenset[str]] = frozenset({"approved", "rejected"})
 PARAMETER_SCHEMAS: Final[dict[str, dict[str, type[str] | type[int]]]] = {
     notification_type: {} for notification_type in ALL_TYPES
 }
 for _type in ("account_approved", "account_rejected"):
     PARAMETER_SCHEMAS[_type] = {"role": str}
+PARAMETER_SCHEMAS["honour_appeal_decided"] = {"state": str}
 ROLE_LABELS: Final[dict[str, dict[str, str]]] = {
     "en": {"worker": "worker", "employer": "employer"},
     "hi": {"worker": "कर्मचारी", "employer": "नियोक्ता"},
     "or": {"worker": "କର୍ମୀ", "employer": "ନିଯୁକ୍ତିଦାତା"},
+}
+STATE_LABELS: Final[dict[str, dict[str, str]]] = {
+    "en": {"approved": "approved", "rejected": "rejected"},
+    "hi": {"approved": "स्वीकृत", "rejected": "अस्वीकृत"},
+    "or": {"approved": "ଅନୁମୋଦିତ", "rejected": "ନାକଚ ହୋଇଛି"},
 }
 
 
@@ -140,6 +150,8 @@ def render_template(
             raise TemplateProcessingError(f"invalid notification parameter: {key}")
         if key == "role" and value not in {"worker", "employer"}:
             raise TemplateProcessingError("notification role parameter is not allowlisted")
+        if key == "state" and value not in APPEAL_DECISION_STATES:
+            raise TemplateProcessingError("notification state parameter is not allowlisted")
 
     resolved_language = normalise_language(language)
     catalog = catalogues()
@@ -156,7 +168,11 @@ def render_template(
     if placeholders != set(schema):
         raise TemplateProcessingError("template placeholders do not match parameter allowlist")
     safe_values = {
-        key: ROLE_LABELS[resolved_language][value] if key == "role" else str(value)
+        key: (
+            ROLE_LABELS[resolved_language][value]
+            if key == "role"
+            else (STATE_LABELS[resolved_language][value] if key == "state" else str(value))
+        )
         for key, value in supplied.items()
     }
 
@@ -184,6 +200,7 @@ def render_template(
 
 def validate_catalogue_completeness() -> None:
     """Build gate: all 39 contract entries and integration entries in all locales."""
+    sample_values = {"role": "worker", "state": "approved"}
     for language, templates in catalogues().items():
         missing = ALL_TYPES - templates.keys()
         if missing:
@@ -191,5 +208,5 @@ def validate_catalogue_completeness() -> None:
                 f"notification catalogue {language} missing {sorted(missing)}"
             )
         for notification_type in ALL_TYPES:
-            params = {"role": "worker"} if "role" in PARAMETER_SCHEMAS[notification_type] else {}
+            params = {key: sample_values[key] for key in PARAMETER_SCHEMAS[notification_type]}
             render_template(notification_type, language, params)
