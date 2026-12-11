@@ -150,7 +150,7 @@ async def worker_search(
     block_id: uuid.UUID | None = Query(default=None),
     pincode: str | None = Query(default=None, min_length=6, max_length=6),
     min_honour: int | None = Query(default=None, ge=0, le=100),
-    available_only: bool = Query(default=False),
+    available_only: bool = Query(default=True),
     cursor: str | None = Query(default=None),
     limit: int = Query(default=20, ge=1, le=50),
 ) -> JSONResponse:
