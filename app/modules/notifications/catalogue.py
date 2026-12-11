@@ -60,6 +60,9 @@ REQUIRED_TYPES: Final[frozenset[str]] = frozenset(
         "payout_kyc_status",
         "match_blast_new_job",
         "interest_received",
+        # Prompt 11: the delayed batched summary for interest occurrences beyond
+        # the first three inside one ten-minute job window (U-10).
+        "interest_batch_summary",
     }
     | ADMIN_ONLY_TYPES
 )
@@ -96,6 +99,8 @@ ORIGIN_VALUES: Final[frozenset[str]] = frozenset(ORIGIN_LABELS["en"])
 for _type in ("account_approved", "account_rejected"):
     PARAMETER_SCHEMAS[_type] = {"role": str}
 PARAMETER_SCHEMAS["honour_appeal_decided"] = {"state": str}
+#: Prompt 11 batch summary carries only the count of additional occurrences.
+PARAMETER_SCHEMAS["interest_batch_summary"] = {"count": int}
 ROLE_LABELS: Final[dict[str, dict[str, str]]] = {
     "en": {"worker": "worker", "employer": "employer"},
     "hi": {"worker": "कर्मचारी", "employer": "नियोक्ता"},
@@ -220,7 +225,12 @@ def render_template(
 
 def validate_catalogue_completeness() -> None:
     """Build gate: all 39 contract entries and integration entries in all locales."""
-    sample_values = {"role": "worker", "state": "approved", "origin": "employer"}
+    sample_values = {
+        "role": "worker",
+        "state": "approved",
+        "origin": "employer",
+        "count": 1,
+    }
     for language, templates in catalogues().items():
         missing = ALL_TYPES - templates.keys()
         if missing:

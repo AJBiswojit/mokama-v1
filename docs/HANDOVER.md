@@ -1,44 +1,48 @@
 # Session handover
 
-## Current task — Prompt 10 acceptance-evidence closure (PR open, awaiting owner review)
+## Current task — Prompt 11: Discovery and Matching (PR open, awaiting owner review)
 
-Branch `arena/3ed77c52-mokama-v1`, based on merged main `eb70e5f` (V3.1 hotfix
-PR #13 **MERGED**). This is a **test-only** follow-up — 20 targeted regression
-tests closing the Prompt 10 acceptance evidence gaps identified after the
-unauthorized self-merge of Prompt 10 PR #12 (the incident is recorded on that PR
-and is not re-narrated here). No runtime feature, business rule, dependency or
-schema change; not Prompt 11.
+Branch `arena/e962828e-mokama-v1`, based on merged main `5f604e4` (merged
+PR #14, the Prompt 10 acceptance-evidence closure). This is the full
+**Discovery and Matching** feature: exactly six endpoints (`GET
+/workers/search`, `GET /admin/workers/search`, `GET /jobs/feed`,
+`POST/DELETE /jobs/{id}/interest`, `GET /jobs/{id}/interests`) plus the
+atomic `MATCH_BLAST` trigger inside the externally unchanged `POST /api/v1/jobs`.
+Binding rules are U-1..U-12 (docs/DECISIONS.md D-11-01..D-11-14) and Part M
+precedence over legacy (M6 fairness correction to E12; M6 blast tiers
+block > district > pincode; pinned 0.7 pincode proximity).
 
-Evidence closed per gap, in order: (1) real 2-connection concurrency, both
-authority-change interleavings, documented lock order `users → user_roles →
-employer_profiles`; (2) job-code identity at sequence 1,000,000 through the
-real create path plus the permanent legacy-collision migration regression
-(legacy codes preserved, `last_activity_at` NULL, sequence seeded above
-existing suffixes); (3) HTTP idempotency expiry on the real store with durable
-event ids independent of it; (4) activity-provenance non-refresh on reads,
-failures, no-ops and replays; (5) the start-date boundary staying
-authoritative after an anchor refresh at exact FrozenClock borders; (6) the
-`job_missing` / `deadline_superseded` (×3) / `state_moved_on` safe no-ops
-through the registered handler (stale-generation supersession reused, not
-duplicated); (7) all-or-nothing transactions at the completion-persistence and
-notification-intent boundaries; (8) real OutboxPublisher materialization of
-`job_cancelled` / `job_expired` with correct recipients, typed parameters,
-localized rendering, dedupe, no false provider delivery and no `job.created`;
-(9) the whole `JOB_EXPIRE` lifecycle via the restricted `mokama_app` runtime
-engine, ten outbox lifecycle grants re-verified unchanged; (10) history
-UPDATE/DELETE/TRUNCATE denied with originals surviving; (11) log/diagnostic/
-response confidentiality with synthetic markers and no real PII.
+Implemented: E12 ranking with SQL↔Python parity and deterministic ordering;
+three real Mode A handlers (`MATCH_BLAST` with identity
+`MATCH_BLAST:job:{job_id}:v1`, `AVAILABILITY_EXPIRE`, `INTEREST_BATCH_SUMMARY`)
+routed through the declarative `refresh_visibility_registry` path; append-only
+`job_interest_events` accounting with IST-day activation quotas (withdrawals
+never refund) and U-10 10-minute batching (first three distinct firsts alert,
+one summary per window, count = distinct − 3); availability TTL 86400 s with
+supersede/cancel semantics and stale-anchor no-ops; candidate privacy
+allowlist (`photo` = `photo_file_id` only) with bidirectional user blocks;
+breakdowns only on the admin mirror; legacy reconciliation schedules ≤ 20
+eligible jobs oldest-first per authorized run, never fabricating history.
 
-Measured (`make ci-tests`, real PostgreSQL 16 + Redis 6.2): **974 passed,
-0 skipped** (491 unit, 483 integration), **88.16%** coverage (floor 85%).
-Strict mypy, ruff, docs, Docker, workflow, lockfile and all dependency audits
-clean; `alembic check` clean at head `b4d19c73ae62`, 66 tables, `orjson` absent.
-No new runtime defects — every injected failure behaved per the approved
-failure contract. Exact test names per gap live in the PR description and in
-`docs/JOBS.md` §11.
+Schema: migration `20261211_e91f4d0a72c3` (+1 table `job_interest_events`,
++4 indexes incl. `ix_honour_events_reliability_window`; 67 application
+tables; single head; downgrade refuses when populated). Five settings
+(`WORKER_BROWSE_ENABLED` default **false**). Two genuine defects were found by
+the §34 tests and fixed: `latest_consent` hardcoded the employer role
+(D-11-13) and the booking-overlap predicate crashed on shift-less jobs
+(D-11-14).
+
+Evidence (`make ci-tests`, real PostgreSQL 16 + Redis 6.2): **1003 passed,
+0 skipped** (974 baseline preserved + 29 new §34 tests in four files:
+ranking/eligibility, blasts/availability, interests/quota/batching,
+auth/privacy/deployment), coverage **87.47%** (floor 85%), discovery-module
+coverage **80%** (reported separately). ruff, ruff format, strict mypy (132
+files) clean. Docs: MATCHING.md, PERFORMANCE.md, DECISIONS.md D-11-xx,
+SCHEMA_INVENTORY, CHANGELOG, PROGRESS. EXPLAIN index evidence runs in the
+deployment suite.
 
 Do not merge the PR (owner review required), do not push to `main`, and do not
-start Prompt 11 from this branch.
+start Prompt 12 from this branch.
 
 ## Previous task — V3.1 security hotfix: `orjson` removed (MERGED, PR #13)
 

@@ -399,10 +399,17 @@ REGISTRY: Final[tuple[SettingDef, ...]] = (
         "AVAILABILITY_TTL_SECONDS",
         86400,
         unit="seconds",
-        description="Availability expires this long after the last refresh.",
+        description=(
+            "Availability expires this long after the last refresh. Frozen at the "
+            "approved fixed 24-hour contract (owner decision 8 of the ten approved "
+            "V3 policies, Prompt 11 U-2): runtime configuration cannot silently "
+            "extend or shorten the approved availability window. The shared "
+            "read-time effective-availability rule and the AVAILABILITY_EXPIRE "
+            "scheduler due rule both read this key."
+        ),
         owner="11",
-        minimum=3600,
-        maximum=7 * 24 * 3600,
+        minimum=86400,
+        maximum=86400,
     ),
     _bool(
         "WORKER_BROWSE_ENABLED",

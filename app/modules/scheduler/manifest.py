@@ -57,6 +57,55 @@ class JobExpiryPayload(BaseModel):
     )
 
 
+class MatchBlastPayload(BaseModel):
+    """Creation provenance for the automatic ``MATCH_BLAST`` (Prompt 11).
+
+    One automatic logical generation per job under the current no-rematch
+    contract. The creation instant is the provenance anchor: the handler
+    revalidates every live business fact (state, deadline, work start) from the
+    authoritative rows and treats any anchor mismatch as an obsolete action.
+    """
+
+    job_id: str = Field(description="Job UUID (must equal the action entity id)")
+    job_created_at: str = Field(description="ISO UTC job creation instant this blast belongs to")
+
+
+class AvailabilityExpirePayload(BaseModel):
+    """Refresh-generation provenance for ``AVAILABILITY_EXPIRE`` (Prompt 11).
+
+    ``refresh_anchor`` is the ``available_updated_at`` value the generation was
+    scheduled for. A refresh establishes a new generation (a new anchor and a
+    superseding action), so an obsolete action can never clear refreshed
+    availability: the handler expires the flag only when the current anchor
+    still equals this payload's anchor and its approved 24-hour window has
+    elapsed. Read-time effective availability stays authoritative regardless.
+    """
+
+    worker_user_id: str = Field(description="Worker user UUID (must match the profile owner)")
+    worker_profile_id: str = Field(
+        description="Worker profile UUID (must equal the action entity id)"
+    )
+    refresh_anchor: str = Field(
+        description="ISO UTC available_updated_at this generation was scheduled for"
+    )
+    deadline: str = Field(description="ISO UTC anchor + the approved availability TTL")
+
+
+class InterestBatchPayload(BaseModel):
+    """Durable window provenance for ``INTEREST_BATCH_SUMMARY`` (Prompt 11).
+
+    The half-open window ``[window_start, window_end)`` is anchored to the first
+    qualifying interest occurrence of the window. The handler counts the actual
+    additional occurrences from the durable ``job_interest_events`` history at
+    window end, so replays never increase counts and a premature summary is
+    never emitted at the fourth occurrence.
+    """
+
+    job_id: str = Field(description="Job UUID the window belongs to")
+    window_start: str = Field(description="ISO UTC window anchor (first qualifying occurrence)")
+    window_end: str = Field(description="ISO UTC exclusive end of the ten-minute window")
+
+
 @dataclass(frozen=True, slots=True)
 class RecurrenceSpec:
     """Daily recurrence in Asia/Kolkata with bounded catch-up (decision a)."""
@@ -505,10 +554,14 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "AVAILABILITY_EXPIRE",
         "11",
         "worker_availability",
-        "available_updated_at + 24 hours",
-        "availability not refreshed; read-time expiry checks stay authoritative",
-        "expire availability",
+        "available_updated_at + 24 hours (the fixed approved AVAILABILITY_TTL_SECONDS)",
+        "availability generation not refreshed (payload refresh anchor still equals "
+        "the live available_updated_at) and the approved window has elapsed; "
+        "read-time expiry checks stay authoritative",
+        "expire only the stale availability flag; preserve unrelated profile fields",
         "no honour penalty while unavailable; audit",
+        payload=AvailabilityExpirePayload,
+        readiness="implemented",
     ),
     _business(
         "HONOUR_APPEAL_OVERDUE",
@@ -543,6 +596,32 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "match unresolved (no worker response)",
         "expire the match",
         "match_expired notification; audit",
+    ),
+    # ---- Prompt 11 automatic matching (owner-approved canonical identity) ----
+    _business(
+        "MATCH_BLAST",
+        "11",
+        "job",
+        "immediate at job publication (scheduled inside the creation transaction)",
+        "job still OPEN, visible and unexpired at execution; current employer "
+        "eligibility; current candidate eligibility and daily blast quotas",
+        "select the top eligible workers by tier precedence and within-tier score, "
+        "record durable match_blasts recipients and enqueue per-recipient intents",
+        "match_blast_new_job notifications via outbox; no provider call in-transaction",
+        payload=MatchBlastPayload,
+        readiness="implemented",
+    ),
+    _business(
+        "INTEREST_BATCH_SUMMARY",
+        "11",
+        "interest_window",
+        "window_start + 10 minutes (half-open window end)",
+        "the durable window recorded additional qualifying interest occurrences "
+        "beyond the first three; the job is still eligible for new-interest alerts",
+        "emit one batch summary covering the additional occurrences",
+        "interest_batch_summary notification via outbox; audit",
+        payload=InterestBatchPayload,
+        readiness="implemented",
     ),
     _business(
         "DAILY_SUMMARY",

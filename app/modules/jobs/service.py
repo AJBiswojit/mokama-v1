@@ -30,6 +30,7 @@ race an authorized-looking job write.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import uuid
 from dataclasses import dataclass
@@ -190,40 +191,19 @@ class JobService:
     async def _authorize_employer(self, session: TransactionSession, user_id: uuid.UUID) -> Any:
         """Re-read and lock live employer authority inside the transaction.
 
-        Lock order: ``users`` -> ``user_roles`` -> ``employer_profiles``. That is
-        the same order the profile/role mutation paths use, so a concurrent
-        suspension or profile review serializes behind (or ahead of) this
-        mutation instead of interleaving with it.
+        Delegates to the module-level :func:`authorize_employer`, the single
+        implementation shared with the Prompt 11 discovery module (there is no
+        second employer verification system).
         """
-        user = await repo.lock_user(session, user_id)
-        if user is None or user.deleted_at is not None:
-            raise EmployerNotEligible(details={"reason": "account_unavailable"})
-        if user.status in {"suspended", "deleted", "rejected"}:
-            raise EmployerNotEligible(details={"reason": "account_unavailable"})
-        role = await repo.lock_employer_role(session, user_id)
-        if role is None or role.role_status != "active":
-            raise EmployerNotEligible(details={"reason": "employer_role_not_active"})
-        if user.adult_eligibility_status not in {"self_declared", "independently_verified"}:
-            raise EmployerNotEligible(details={"reason": "adult_eligibility_required"})
-        profile = await repo.lock_employer_profile(session, user_id)
-        if profile is None or not _profile_complete(profile):
-            raise EmployerNotEligible(details={"reason": "employer_profile_incomplete"})
-        await self._require_consents(session, user_id)
-        return profile
+        return await authorize_employer(session, user_id)
 
     async def _require_consents(self, session: TransactionSession, user_id: uuid.UUID) -> None:
         """Require current consent for the notice versions the review gate used.
 
-        Reuses the Prompt 05 rule verbatim (:func:`consent_is_current`, which
-        owns the version + content-digest comparison) rather than defining a
-        second consent system or a second copy of that policy.
+        Delegates to the module-level :func:`require_consents` (Prompt 05 rule
+        verbatim via :func:`consent_is_current`), shared with discovery.
         """
-        from app.modules.users.service import consent_is_current
-
-        for notice_type in REQUIRED_NOTICE_TYPES:
-            row = await repo.latest_consent(session, user_id=user_id, consent_type=notice_type)
-            if not consent_is_current(row, notice_type):
-                raise EmployerNotEligible(details={"reason": "consent_required"})
+        await require_consents(session, user_id)
 
     # -- validation -------------------------------------------------------
     async def _validate_terms(
@@ -560,6 +540,13 @@ class JobService:
         )
         profile.jobs_posted = int(profile.jobs_posted) + 1
         due = await self._schedule_expiry(session, job=job, idle_days=idle_days, now=now)
+        # Prompt 11: the atomic match-blast trigger. Same transaction as the
+        # job, its history, the counter and JOB_EXPIRE; the canonical durable
+        # identity MATCH_BLAST:job:{job_id}:v1 makes a duplicated create signal
+        # idempotent. External contract of POST /jobs is otherwise unchanged.
+        from app.modules.discovery.service import trigger_match_blast
+
+        await trigger_match_blast(session, job=job, now=now)
         return {
             "job": masking.project(job, audience=masking.Audience.OWNER, now=now),
             "expires_at": due.isoformat(),
@@ -760,27 +747,36 @@ class JobService:
             now=now,
             from_status=previous_status,
         )
-        await self._cancel_expiry(session, job=job, now=now)
+        await self._cancel_scheduled_actions(session, job=job, now=now)
         _enqueue_cancellation(session, job=job, now=now, origin="employer")
         return {"job": masking.project(job, audience=masking.Audience.OWNER, now=now)}
 
-    async def _cancel_expiry(
+    async def _cancel_scheduled_actions(
         self, session: TransactionSession, *, job: Job, now: dt.datetime
     ) -> None:
+        """Retire the job's pending scheduler work on cancellation.
+
+        ``JOB_EXPIRE`` is cancelled exactly as Prompt 10 established; the
+        Prompt 11 ``MATCH_BLAST`` trigger is cancelled the same way so a
+        cancelled job leaves nothing claimable (the blast handler would only
+        complete as an obsolete no-op). A generation already claimed is
+        cancelled too: its fence then rejects the stale worker.
+        """
+        from app.modules.discovery.service import MATCH_BLAST
         from app.modules.scheduler import service as scheduler
 
-        try:
-            await scheduler.cancel(
-                session,
-                action_type=JOB_EXPIRE,
-                entity_id=job.id,
-                reason="job_cancelled",
-                now=now,
-            )
-        except scheduler.InvalidActionStateError:
-            # Nothing pending to cancel: either it already fired (and the state
-            # check above would have refused) or it was superseded away.
-            return
+        for action_type in (JOB_EXPIRE, MATCH_BLAST):
+            # Nothing pending to cancel is not an error: the action either
+            # already fired (the state check above would have refused) or was
+            # superseded away. Suppression is the documented contract.
+            with contextlib.suppress(scheduler.InvalidActionStateError):
+                await scheduler.cancel(
+                    session,
+                    action_type=action_type,
+                    entity_id=job.id,
+                    reason="job_cancelled",
+                    now=now,
+                )
 
     # -- shared helpers ---------------------------------------------------
     async def _owned_job(
@@ -828,6 +824,47 @@ class JobService:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+async def require_consents(session: TransactionSession, user_id: uuid.UUID) -> None:
+    """Require current consent for the notice versions the review gate used.
+
+    Reuses the Prompt 05 rule verbatim (:func:`consent_is_current`, which owns
+    the version + content-digest comparison) rather than defining a second
+    consent system or a second copy of that policy.
+    """
+    from app.modules.users.service import consent_is_current
+
+    for notice_type in REQUIRED_NOTICE_TYPES:
+        row = await repo.latest_consent(session, user_id=user_id, consent_type=notice_type)
+        if not consent_is_current(row, notice_type):
+            raise EmployerNotEligible(details={"reason": "consent_required"})
+
+
+async def authorize_employer(session: TransactionSession, user_id: uuid.UUID) -> Any:
+    """Re-read and lock live employer authority inside the transaction.
+
+    The single employer-verification implementation (Prompt 10), reused by the
+    Prompt 11 discovery module. Lock order: ``users`` -> ``user_roles`` ->
+    ``employer_profiles``, the same order the profile/role mutation paths use,
+    so a concurrent suspension or profile review serializes behind (or ahead of)
+    this check instead of interleaving with it.
+    """
+    user = await repo.lock_user(session, user_id)
+    if user is None or user.deleted_at is not None:
+        raise EmployerNotEligible(details={"reason": "account_unavailable"})
+    if user.status in {"suspended", "deleted", "rejected"}:
+        raise EmployerNotEligible(details={"reason": "account_unavailable"})
+    role = await repo.lock_employer_role(session, user_id)
+    if role is None or role.role_status != "active":
+        raise EmployerNotEligible(details={"reason": "employer_role_not_active"})
+    if user.adult_eligibility_status not in {"self_declared", "independently_verified"}:
+        raise EmployerNotEligible(details={"reason": "adult_eligibility_required"})
+    profile = await repo.lock_employer_profile(session, user_id)
+    if profile is None or not _profile_complete(profile):
+        raise EmployerNotEligible(details={"reason": "employer_profile_incomplete"})
+    await require_consents(session, user_id)
+    return profile
 
 
 def _profile_complete(profile: Any) -> bool:

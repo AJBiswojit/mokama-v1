@@ -560,6 +560,45 @@ def production_registry() -> HandlerRegistry:
             ),
         )
     )
+    from app.modules.discovery.handlers import (
+        availability_expire,
+        interest_batch_summary,
+        match_blast,
+    )
+
+    registry.register(
+        Handler(
+            action_type="MATCH_BLAST",
+            mode=HandlerMode.TRANSACTIONAL,
+            run=match_blast,
+            description=(
+                "Prompt 11: notify one generation of eligible candidates for a "
+                "newly published job (tier precedence, then binding score order)"
+            ),
+        )
+    )
+    registry.register(
+        Handler(
+            action_type="INTEREST_BATCH_SUMMARY",
+            mode=HandlerMode.TRANSACTIONAL,
+            run=interest_batch_summary,
+            description=(
+                "Prompt 11: one batched employer summary per closed ten-minute "
+                "interest window (beyond the individually alerted first three)"
+            ),
+        )
+    )
+    registry.register(
+        Handler(
+            action_type="AVAILABILITY_EXPIRE",
+            mode=HandlerMode.TRANSACTIONAL,
+            run=availability_expire,
+            description=(
+                "Prompt 11: clear one stale worker-availability generation at its "
+                "TTL deadline (anchor-validated, never a Honour penalty)"
+            ),
+        )
+    )
     registry.register(
         Handler(
             action_type="RETENTION_JOBS",

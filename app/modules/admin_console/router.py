@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Header, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import Field, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,7 +18,7 @@ from app.core.idempotency import (
 from app.core.security import hmac_sha256
 from app.core.uow import TransactionSession, UnitOfWork
 from app.modules.admin_auth.audit import audit
-from app.modules.admin_auth.permissions import ACCOUNTS, SETTINGS
+from app.modules.admin_auth.permissions import ACCOUNTS, REVIEW, SETTINGS
 from app.modules.admin_auth.router import Service, Strict, authorized
 from app.modules.admin_auth.service import Principal
 from app.modules.admin_console import repository, settings
@@ -199,6 +200,110 @@ async def update_setting(
     request.app.state.settings_service.invalidate()
     await publish_invalidation(request.app.state.redis)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Matching debug (Prompt 11): the reviewer-only score-breakdown mirror
+# ---------------------------------------------------------------------------
+
+
+@router.get("/workers/search")
+async def matching_debug_search(
+    request: Request,
+    svc: Service,
+    principal: Annotated[Principal, Depends(authorized(REVIEW))],
+    purpose: Literal["blast_or_interest"] = Query(default="blast_or_interest"),
+    trade_id: uuid.UUID | None = Query(default=None),
+    district_id: uuid.UUID | None = Query(default=None),
+    block_id: uuid.UUID | None = Query(default=None),
+    pincode: str | None = Query(default=None, min_length=6, max_length=6),
+    min_honour: int | None = Query(default=None, ge=0, le=100),
+    available_only: bool = Query(default=True),
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=50),
+) -> JSONResponse:
+    """Admin matching debug: the employer candidate mirror plus score breakdown.
+
+    Reviewer authority (``review.standard``: moderator and super_admin) only —
+    support access is denied. Anchors on explicit filters only, so the debug
+    view never invents geography the reviewer did not ask for.
+    """
+    from app.core.errors import BadRequest
+    from app.core.pagination import SORT_SCORE_UPDATED_DESC
+    from app.core.uow import UnitOfWork as _UnitOfWork
+    from app.modules.discovery.router import codec_for, jsonable, no_store
+    from app.modules.discovery.service import (
+        DiscoveryService,
+        search_filters,
+    )
+
+    now = svc.clock.now()
+    codec = codec_for(request)
+    filters = search_filters(
+        admin=True,
+        job_id=None,
+        trade_id=trade_id,
+        district_id=district_id,
+        block_id=block_id,
+        pincode=pincode,
+        min_honour=min_honour,
+        available_only=available_only,
+    )
+    cursor_keys: tuple[float, Any, uuid.UUID] | None = None
+    if cursor:
+        decoded = codec.decode(
+            cursor,
+            sort=SORT_SCORE_UPDATED_DESC,
+            filters=filters,
+            now=now,
+            caller=str(principal.session),
+        )
+        if decoded.numeric is None:
+            raise BadRequest(details={"reason": "cursor_sort_mismatch"})
+        cursor_keys = (decoded.numeric, decoded.created_at, decoded.row_id)
+
+    discovery = DiscoveryService(
+        request.app.state.sessionmaker, svc.clock, request.app.state.settings_service
+    )
+    async with _UnitOfWork(request.app.state.sessionmaker) as uow:
+        page = await discovery.search(
+            uow.session,
+            actor_user_id=principal.actor,
+            job_id=None,
+            trade_id=trade_id,
+            district_id=district_id,
+            block_id=block_id,
+            pincode=pincode,
+            min_honour=min_honour,
+            available_only=available_only,
+            admin=True,
+            cursor_keys=cursor_keys,
+            limit=limit,
+            now=now,
+        )
+    items = page["items"]
+    next_cursor = None
+    if page["has_more"] and items:
+        score, stamp, row_id = items[-1][1]
+        next_cursor = codec.encode(
+            created_at=stamp,
+            row_id=row_id,
+            sort=SORT_SCORE_UPDATED_DESC,
+            filters=filters,
+            now=now,
+            caller=str(principal.session),
+            numeric=score,
+        )
+    response = JSONResponse(
+        content={
+            "items": [jsonable(item) for item, _keys in items],
+            "next_cursor": next_cursor,
+            "has_more": page["has_more"],
+            "limit": limit,
+        }
+    )
+    no_store(response)
+    return response
 
 
 def review_router(kind: str) -> APIRouter:

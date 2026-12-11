@@ -121,7 +121,7 @@ async def test_mokama_app_can_run_the_whole_prompt_10_lifecycle(
                 text("SELECT count(*) FROM job_status_events WHERE job_id = :j"),
                 {"j": str(job_id)},
             )
-        assert actions == 2  # cancelled generation 1 + pending generation 2
+        assert actions == 3  # cancelled JOB_EXPIRE v1 + JOB_EXPIRE v2 + MATCH_BLAST
         assert events == 2  # created + edited
 
         async with UnitOfWork(runtime_sessions) as uow:
@@ -294,7 +294,7 @@ async def test_job_expire_full_lifecycle_via_restricted_runtime(
                 await session.execute(
                     text(
                         "SELECT action_type, status, payload::text FROM scheduled_actions "
-                        "WHERE entity_id = :j"
+                        "WHERE entity_id = :j AND action_type = 'JOB_EXPIRE'"
                     ),
                     {"j": str(job_id)},
                 )
@@ -311,7 +311,7 @@ async def test_job_expire_full_lifecycle_via_restricted_runtime(
             rows = await scheduler_repository.claim_due(
                 uow.session, now=deadline, limit=5, max_attempts=5, lease_seconds=60
             )
-        row = next(r for r in rows if r.entity_id == job_id)
+        row = next(r for r in rows if r.entity_id == job_id and r.action_type == "JOB_EXPIRE")
         claim = Claim(
             action_id=row.id,
             action_type=row.action_type,

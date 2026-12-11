@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hashlib
 import re
@@ -29,6 +30,11 @@ from app.db.models.reference import Block, District, EmployerCategory, State, Tr
 from app.db.models.trust_ops import RiskFlag
 from app.modules.scheduler import service as scheduler_service
 from app.modules.users import repository as repo
+from app.modules.users.availability import (
+    AVAILABILITY_EXPIRE,
+    availability_deadline,
+    effective_available,
+)
 
 _IST = ZoneInfo("Asia/Kolkata")
 # These are deliberately synthetic fixtures, not approved legal content. Production
@@ -45,8 +51,9 @@ def consent_is_current(row: Consent | None, notice_type: str) -> bool:
     The single implementation of the Prompt 05 consent gate: granted, not
     withdrawn, the expected notice version, and the stored digest equal to the
     digest of the notice text that gate would have served. Later modules that
-    require the same consent (Prompt 10 employer job creation) call this instead
-    of re-deriving the rule, so the two gates cannot drift apart.
+    require the same consent (Prompt 10 employer job creation, Prompt 11
+    discovery) call this instead of re-deriving the rule, so the two gates
+    cannot drift apart.
     """
     expected = _NOTICES.get(notice_type)
     if expected is None:
@@ -60,6 +67,19 @@ def consent_is_current(row: Consent | None, notice_type: str) -> bool:
         and row.version == version
         and row.content_sha256 == hashlib.sha256(content.encode()).hexdigest()
     )
+
+
+def notice_expectations() -> dict[str, tuple[str, str]]:
+    """The current ``(version, content_sha256)`` per required notice type.
+
+    The database-side consent predicates of Prompt 11 bind these exact values,
+    derived from the same notice catalogue :func:`consent_is_current` enforces,
+    so a bulk eligibility query and the row-level gate can never disagree.
+    """
+    return {
+        notice_type: (version, hashlib.sha256(content.encode()).hexdigest())
+        for notice_type, (version, content) in _NOTICES.items()
+    }
 
 
 def notice_catalogue(environment: str) -> list[dict[str, str]]:
@@ -141,13 +161,13 @@ def _profile_data(
     if kind == "worker":
         worker = row
         assert isinstance(worker, WorkerProfile)
-        data["is_available"] = bool(
-            worker.is_available
-            and worker.available_updated_at
-            and worker.available_updated_at + dt.timedelta(hours=24) > now
+        data["is_available"] = effective_available(
+            is_available=worker.is_available,
+            available_updated_at=worker.available_updated_at,
+            now=now,
         )
         data["available_until"] = (
-            (worker.available_updated_at + dt.timedelta(hours=24)).isoformat()
+            availability_deadline(worker.available_updated_at).isoformat()
             if worker.is_available and worker.available_updated_at
             else None
         )
@@ -492,6 +512,17 @@ class ProfileService:
         raise AssertionError("unit of work suppressed a return")
 
     async def availability(self, user_id: uuid.UUID, available: bool) -> dict[str, Any]:
+        """Explicit authorized availability update: one new generation per call.
+
+        Every update refreshes the ``available_updated_at`` anchor and
+        establishes the next ``AVAILABILITY_EXPIRE`` generation in the same
+        transaction (Prompt 11): enabling supersedes any pending expiry action,
+        disabling cancels it (the flag is already current and no expiry is
+        needed). Manual unavailability therefore takes effect immediately at
+        read time, and an obsolete expiry action can never clear a refreshed
+        generation. Nothing else refreshes availability — never profile views
+        or matching activity.
+        """
         async with UnitOfWork(self.sessions) as uow:
             await repo.account(uow.session, user_id, lock=True)
             role = await repo.role(uow.session, user_id, "worker")
@@ -499,15 +530,108 @@ class ProfileService:
                 raise Forbidden(details={"reason": "role_not_active"})
             row = await repo.profile(uow.session, user_id, "worker", lock=True)
             assert isinstance(row, WorkerProfile)
+            now = self.clock.now()
             row.is_available = available
-            row.available_updated_at = self.clock.now()
+            row.available_updated_at = now
+            deadline = availability_deadline(now)
+            await self._sync_availability_expiry(
+                uow, row=row, user_id=user_id, deadline=deadline, enabled=available, now=now
+            )
             return {
                 "is_available": available,
-                "available_until": (self.clock.now() + dt.timedelta(hours=24)).isoformat()
-                if available
-                else None,
+                "available_until": deadline.isoformat() if available else None,
             }
         raise AssertionError("unit of work suppressed a return")
+
+    async def _sync_availability_expiry(
+        self,
+        uow: Any,
+        *,
+        row: WorkerProfile,
+        user_id: uuid.UUID,
+        deadline: dt.datetime,
+        enabled: bool,
+        now: dt.datetime,
+    ) -> None:
+        """Keep the ``AVAILABILITY_EXPIRE`` generation in step with the anchor.
+
+        Durable identity ``AVAILABILITY_EXPIRE:worker_availability:{id}:v{gen}``
+        is unique across all lifecycle states (D-09-01), so every refresh uses
+        the next generation: supersession replaces a *pending* generation, a
+        *claimed* generation is cancelled so its stale fence rejects it and the
+        next generation is scheduled in the same transaction (the Prompt 10
+        D-10-09 correction — never strand a refreshed generation without its
+        expiry timer), and a terminal generation is simply left as history.
+        """
+        from sqlalchemy import select
+
+        from app.db.models.trust_ops import ScheduledAction
+
+        latest = (
+            await uow.session.execute(
+                select(ScheduledAction)
+                .where(ScheduledAction.action_type == AVAILABILITY_EXPIRE)
+                .where(ScheduledAction.entity_id == row.id)
+                .order_by(ScheduledAction.generation.desc(), ScheduledAction.id)
+                .limit(1)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+
+        if not enabled:
+            # Manual unavailability is already authoritative at read time; the
+            # pending generation would only restate it. Cancel where a live
+            # action exists and tolerate an absent/terminal one.
+            if latest is not None and latest.status in {"pending", "running"}:
+                with contextlib.suppress(scheduler_service.InvalidActionStateError):
+                    await scheduler_service.cancel(
+                        uow.session,
+                        action_type=AVAILABILITY_EXPIRE,
+                        entity_id=row.id,
+                        reason="manual_unavailability",
+                        now=now,
+                    )
+            return
+
+        anchor = row.available_updated_at
+        assert anchor is not None  # the refresh above just set it
+        payload = {
+            "worker_user_id": str(user_id),
+            "worker_profile_id": str(row.id),
+            "refresh_anchor": anchor.isoformat(),
+            "deadline": deadline.isoformat(),
+        }
+        if latest is not None and latest.status == "pending":
+            await scheduler_service.supersede(
+                uow.session,
+                action_type=AVAILABILITY_EXPIRE,
+                entity_id=row.id,
+                run_at=deadline,
+                payload=payload,
+                reason="availability_refreshed",
+                now=now,
+            )
+            return
+        if latest is not None and latest.status == "running":
+            # Claimed by a worker: cancel so its fence rejects the stale claim,
+            # then schedule the next generation in this same transaction.
+            await scheduler_service.cancel(
+                uow.session,
+                action_type=AVAILABILITY_EXPIRE,
+                entity_id=row.id,
+                reason="availability_refreshed",
+                now=now,
+            )
+            await uow.session.flush()
+        await scheduler_service.schedule(
+            uow.session,
+            action_type=AVAILABILITY_EXPIRE,
+            entity_type="worker_availability",
+            entity_id=row.id,
+            run_at=deadline,
+            payload=payload,
+            generation=(int(latest.generation) + 1) if latest is not None else 1,
+        )
 
     async def consents(self, user_id: uuid.UUID) -> list[dict[str, Any]]:
         async with UnitOfWork(self.sessions) as uow:
@@ -876,10 +1000,10 @@ class ProfileService:
             }
             if isinstance(row, WorkerProfile):
                 result["trades"] = await self._trades(uow.session, row.id)
-                result["is_available"] = bool(
-                    row.is_available
-                    and row.available_updated_at
-                    and row.available_updated_at + dt.timedelta(hours=24) > self.clock.now()
+                result["is_available"] = effective_available(
+                    is_available=row.is_available,
+                    available_updated_at=row.available_updated_at,
+                    now=self.clock.now(),
                 )
             return result
         raise AssertionError("unit of work suppressed a return")

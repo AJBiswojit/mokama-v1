@@ -1176,7 +1176,8 @@ async def test_mutation_authority_locks_serialize_a_concurrent_suspension(
     assert (
         await _count(
             sessionmaker,
-            "SELECT count(*) FROM scheduled_actions WHERE entity_id = :j AND status = 'pending'",
+            "SELECT count(*) FROM scheduled_actions WHERE entity_id = :j AND status = 'pending'"
+            "  AND action_type = 'JOB_EXPIRE'",
             {"j": job_id},
         )
         == 1
@@ -1293,7 +1294,8 @@ async def test_idempotency_expiry_ends_dedupe_without_erasing_durable_identity(
     assert (
         await _count(
             sessionmaker,
-            "SELECT count(*) FROM scheduled_actions WHERE entity_id = :j AND status = 'pending'",
+            "SELECT count(*) FROM scheduled_actions WHERE entity_id = :j AND status = 'pending'"
+            "  AND action_type = 'JOB_EXPIRE'",
             {"j": job_two["id"]},
         )
         == 1
@@ -1480,7 +1482,8 @@ async def test_creation_rolls_back_completely_when_expiry_scheduling_fails(
     assert (
         await _count(
             sessionmaker,
-            "SELECT count(*) FROM scheduled_actions WHERE entity_id = :j AND status = 'pending'",
+            "SELECT count(*) FROM scheduled_actions WHERE entity_id = :j AND status = 'pending'"
+            "  AND action_type = 'JOB_EXPIRE'",
             {"j": job_id},
         )
         == 1
@@ -1546,7 +1549,8 @@ async def test_cancellation_rolls_back_when_the_notification_intent_fails(
     assert (
         await _count(
             sessionmaker,
-            "SELECT count(*) FROM scheduled_actions WHERE entity_id = :j AND status = 'pending'",
+            "SELECT count(*) FROM scheduled_actions WHERE entity_id = :j AND status = 'pending'"
+            "  AND action_type = 'JOB_EXPIRE'",
             {"j": str(job_id)},
         )
         == 1
