@@ -1,5 +1,86 @@
 # Changelog
 
+## Prompt 12 — requests and booking (2026-12-12)
+
+Five binding endpoints, offered-terms provenance, a RECORD_ONLY confirmed booking
+and a real `REQUEST_EXPIRE` handler. Built only from existing infrastructure:
+`JobService`/`authorize_employer`, the Prompt 10 job state machine, the Prompt 11
+worker chain and eligibility rules, the Prompt 08 Honour authority, the Prompt 07
+notification catalogue + transactional outbox, the Prompt 09 scheduler, Prompt 01
+idempotency and `CursorCodec`, and the existing `UnitOfWork`/`Clock`.
+
+### API (exactly five, under `/api/v1`)
+
+| Method | Path | Role |
+| --- | --- | --- |
+| POST | `/jobs/{job_id}/requests` | employer |
+| POST | `/jobs/{job_id}/requests/{request_id}/withdraw` | employer |
+| POST | `/requests/{request_id}/accept` | worker |
+| POST | `/requests/{request_id}/reject` | worker |
+| GET | `/me/requests` | worker (incoming) / employer (outgoing) |
+
+Mutations run inside the Prompt 01 idempotency context (replay-safe, fingerprinted
+per route + body); the listing uses `SORT_CREATED_DESC` keyset paging.
+
+### Schema — migration `20261212_f1c8d3a65b92` (+3 columns, +4 checks, +1 index)
+
+- `job_requests.offer_snapshot` (JSONB), `payment_mode` (16), `offer_version`
+  (int), all nullable so existing rows survive.
+- Checks: `offer_snapshot_object`, `payment_mode_valid` (ESCROW/RECORD_ONLY
+  only), `offer_version_positive`, `offer_provenance_complete` (the three move
+  together — a half-recorded contract cannot exist).
+- Index: partial `ix_job_requests_worker_responded_at` for answered-only
+  statistics.
+- Downgrade refuses when any request is `ACCEPTED` or carries an offer snapshot.
+- 67 application tables, single head `f1c8d3a65b92`, `alembic check` clean.
+
+### Behaviour
+
+- **Deadline** `min(sent_at + REQUEST_TTL_SECONDS, first_shift_start)`; at
+  `now == expires_at` acceptance is already invalid. A late scheduler never
+  extends validity; an early one leaves the request `PENDING`.
+- **Offered payment mode is captured at creation and disclosed** — never
+  re-derived at acceptance (D-12-01, D-12-05). `MOCK` is never offered.
+- **RECORD_ONLY acceptance** atomically creates the immutable assignment
+  snapshot, the GiST-protected reservations (one per shift, half-open `[)`), the
+  `REQUEST_PENDING → BOOKED` job transition, cancels the expiry, recomputes
+  answered statistics, grants fast-accept Honour inside the existing window, and
+  enqueues `request.accepted`.
+- **ESCROW acceptance fails closed** with `owner_prompt: "14"`: no assignment, no
+  reservation, no job transition, no Honour, no outbox row.
+- **Reject/withdraw/expire** leave Honour untouched; withdrawal and expiry are
+  never counted as worker responses (D-12-06).
+- **Blocking** refuses a new solicitation and blocks acceptance.
+- **Contact disclosure** only at `booked`/`in_progress`; before that the
+  `contact_phone` key is *absent*, not blank.
+- **Job cancel** in `REQUEST_PENDING` withdraws the pending request and cancels
+  its expiry in the same transaction.
+- **`REQUEST_EXPIRE`** is registered (TRANSACTIONAL, generation 1, deadline =
+  the request's own `expires_at`); business locks precede the fence and every
+  due action is revalidated live (D-12-08).
+
+### Notifications
+
+Six new types end to end (catalogue `REQUIRED_TYPES`, `EVENT_NOTIFICATION_TYPES`,
+`EVENT_FIELDS`, en/hi/or): `request_received`, `request_accepted`,
+`request_rejected`, `request_expired`, `request_withdrawn`, `job_reopened`.
+50 total template types, 44 required (D-12-12).
+
+### Scheduler manifest corrections (owner attribution)
+
+- `DISPUTE_DUE_REMINDER` → owner `17` (was 14).
+- `REVIEW_EXPIRE` → owner `05/06` (was 14).
+- `BOOKING_EXPIRE` → owner `14` (was 12), still `readiness="future"` and
+  unregistered; **not** an alias of `FUNDING_WINDOW_EXPIRE` (D-12-10).
+
+### Deliberately absent
+
+Funding orders, capture/release/refund, reconciliation, work execution,
+attendance, daily/hourly work units, disputes, provider calls, and any
+`jobs.payment_mode` column. `FUNDING_WINDOW_EXPIRE`, `FUNDING_REMINDER` and
+`BOOKING_EXPIRE` stay unregistered and unscheduled.
+
+
 ## Prompt 11 — final merge gate (2026-12-11)
 
 Owner acceptance review of PR #15 raised three questions and one evidence gap.

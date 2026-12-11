@@ -337,3 +337,84 @@ the PR itself and is not re-narrated here.
 * The closure suite exposed **no new runtime defects**: every injected failure
   behaved exactly per the approved failure contract (full rollback at
   completion/intent boundaries, recoverable claims, single committed retry).
+
+---
+
+# Prompt 12 extension: requests and booking
+
+Prompt 12 does not replace anything here. It adds the *request* lifecycle on top
+of the job state machine implemented in `app/modules/requests/` and extends the
+job edge table in `app/modules/jobs/state.py` (`PROMPT_12_EDGES`).
+
+## 13. Job edges Prompt 12 adds
+
+| From | To | Transition | Actor |
+| --- | --- | --- | --- |
+| `OPEN` | `REQUEST_PENDING` | `REQUEST_SEND` | employer |
+| `REQUEST_PENDING` | `OPEN` | `REQUEST_CLOSE` | employer / system |
+| `REQUEST_PENDING` | `EXPIRED` | `REQUEST_EXPIRE` | system |
+| `REQUEST_PENDING` | `BOOKED` | `RECORD_ONLY_BOOK` | employer |
+| `REQUEST_PENDING` | `CANCELLED` | `CANCEL` | employer |
+
+`REQUEST_PENDING → ACCEPTED_AWAITING_FUNDING` stays in `FUTURE_EDGES` (owner
+`14`): ESCROW acceptance is refused by name until the funding lifecycle exists.
+
+`REQUEST_CLOSE` and `REQUEST_EXPIRE` are distinct edges even where they share a
+target state, because they encode *different reasons*: "the offer ended, reopen
+the listing" versus "the listing's own validity ran out". Which one applies is
+decided by whether the first shift has already begun, never by the caller.
+
+## 14. What a request does to the listing
+
+* Sending the **first** offer moves the listing to `REQUEST_PENDING` and schedules
+  `REQUEST_EXPIRE` at the request's deadline. The listing is now unlisted from
+  discovery (the `OPEN` filter) and refuses further offers.
+* **Reject, withdraw, expire** all close the offer through
+  `_close_job_after_request`: while the listing is still valid (first shift not
+  started, expiry deadline not passed, no active assignment) it returns to `OPEN`
+  and a fresh `JOB_EXPIRE` generation is armed; otherwise it becomes `EXPIRED`
+  and emits `job.expired`.
+* **Accept (RECORD_ONLY)** moves the listing to `BOOKED` and records the
+  `RECORD_ONLY_BOOK` transition with the assignment id in the meta.
+* **Cancel** from `REQUEST_PENDING` withdraws the pending request in the same
+  transaction (see §15).
+
+## 15. Cancellation now covers `REQUEST_PENDING`
+
+`JobService.cancel()` accepts `OPEN` **or** `REQUEST_PENDING`. In
+`REQUEST_PENDING` it additionally:
+
+1. withdraws the single pending request (`PENDING → WITHDRAWN`, no
+   `responded_at`/`response_seconds`, so the worker is never measured for a
+   cancellation they did not choose);
+2. cancels the request's `REQUEST_EXPIRE` action;
+3. enqueues `request.withdrawn` so the worker learns their offer is gone.
+
+All of it is one transaction: there is no window in which a worker holds an offer
+to a cancelled listing, and no window in which the request is withdrawn but the
+job is not cancelled.
+
+## 16. Editing is still refused while a request exists
+
+Prompt 10 already refuses `EDIT` unless the job is `OPEN`. Prompt 12 reuses that
+unchanged, which is what makes the offered snapshot trustworthy: while an offer
+is outstanding the terms cannot move, and after acceptance the immutable
+snapshot is the contract. `verify_offer_matches_job()` re-checks the live row at
+acceptance anyway (defence in depth against a restored or hand-edited database).
+
+## 17. Listing reads after Prompt 12
+
+`GET /api/v1/jobs/{id}` and `GET /api/v1/me/jobs` now legitimately return
+`REQUEST_PENDING` and `BOOKED`, and both routes accept those values in their
+status filters. No masking change was needed: the request/assignment detail lives
+on `/me/requests`, not on the public listing.
+
+## 18. Limitations
+
+* A listing can hold **at most one outstanding request** and at most one active
+  assignment. That is a deliberate single-worker model for Prompt 12; multi-worker
+  listings would need a quantity concept that no approved contract defines.
+* The listing cannot be re-offered to a worker who already has a terminal
+  request for it (D-12-02). A new attempt means a new listing.
+* `BOOKED` listings cannot yet be cancelled or completed here — those edges belong
+  to Prompts 14-16 and are refused by name.

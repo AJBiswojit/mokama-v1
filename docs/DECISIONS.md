@@ -1442,3 +1442,273 @@ creation-time trigger. The reconciliation run itself never performs a blast
 inline — that would be a second, unbounded execution path and would fabricate
 blast timestamps inside an operator call. A regression now runs a reconciled
 action through claim → handler → completion to prove the full path works.
+
+## Prompt 12 — requests and booking (2026-12-12)
+
+Twelve binding decisions. Each one either resolves a genuine ambiguity in
+`PROMPT_12.md` / Part M or records a boundary that the code enforces and that a
+later prompt must not silently cross. Decisions D-12-01 to D-12-12 are binding on
+Prompts 13-17 where they touch the request/booking rows.
+
+## D-12-01 — Offered terms are captured once, never re-derived at acceptance (2026-12-12)
+
+**Context.** `job_requests` recorded only *who* was asked and *by when*. An
+acceptance would have had to read terms from the mutable `jobs` row and the
+payment mode from current deployment configuration.
+
+**Decision.** Creation writes `offer_snapshot`, `payment_mode` and
+`offer_version` on the request in the same transaction that moves the job to
+`REQUEST_PENDING`. Acceptance copies from that snapshot and adds only
+acceptance-time provenance (`accepted_at`, `request_id`, `snapshot_version`).
+The existing `trg_booking_assignment_terms_immutable` trigger then keeps the
+`booking_assignments` snapshot unrewritable.
+
+**Consequence.** A settings change, a deployment mode change or a later job
+revision cannot alter what a worker accepted. A row *without* provenance (a
+restored or hand-seeded database, or a pre-Prompt-12 row) is refused at
+acceptance with `offer_provenance_missing` rather than accepted against invented
+terms. This is deliberately a refusal, not a backfill: guessing terms would
+manufacture a contract nobody offered.
+
+**Verified by.** `test_offered_terms_are_frozen_against_later_settings_changes`,
+`test_legacy_request_without_offer_provenance_cannot_be_accepted`,
+`test_acceptance_snapshot_copies_terms_and_adds_only_provenance`,
+`test_accepted_terms_are_immutable_in_the_database`.
+
+## D-12-02 — One solicitation per (job, worker), forever (2026-12-12)
+
+**Context.** The approved constraint is `UNIQUE (job_id, worker_id)`. That is a
+*durable relationship*, not a per-attempt token.
+
+**Decision.** A terminal request (rejected, withdrawn, expired) permanently ends
+that pair. The listing reopens and can be offered to a different worker; it can
+never be offered to the same app worker again. A genuinely new opportunity needs
+a new listing.
+
+**Consequence.** No re-solicitation loop, no second-guessing a worker's earlier
+"no", and no way for repeated offers to become pressure. The service surfaces
+`worker_already_requested` with the existing terminal status so an employer can
+see *why* rather than guessing.
+
+**Verified by.** `test_terminal_request_permanently_ends_the_pair_relationship`,
+`test_live_offer_blocks_a_second_solicitation_of_the_same_listing`.
+
+## D-12-03 — One global lock order, reconciled with Prompt 11's paths (2026-12-12)
+
+**Context.** Prompt 12 introduces two authority chains (employer, worker), the
+job/request rows, reservations, and the scheduler fence. Prompt 11 already took
+`jobs -> worker chain -> scheduled_actions` in its job-scoped handlers and
+`worker chain -> job` in its interest path.
+
+**Decision (binding order).**
+
+```
+users -> user_roles -> worker_profiles            (actor's own worker chain, first)
+users -> user_roles -> employer_profiles          (employer chain)
+jobs -> job_requests -> booking_assignments -> booking_reservations
+     -> job_interest -> honour rows -> scheduled_actions   (fence last, always)
+```
+
+Three rules make it hold rather than merely be documented:
+
+1. **The actor's own chain is the first lock in every mutating transaction.**
+   Acceptance re-authorizes the employer *after* locking the job and request, so
+   the worker chain (occupier) strictly precedes the employer chain. Two dual-role
+   users acting simultaneously therefore queue behind a single global order
+   instead of crossing it.
+2. **Business rows precede the scheduler fence.** `REQUEST_EXPIRE` locks
+   `jobs` → `job_requests` and only then calls `ctx.fence()`; the fence is the
+   *last* lock, so an expired lease cannot be discovered before the business rows
+   are consistent.
+3. **Prompt 11's `worker chain -> job` interest path is the known inversion, and
+   it is bounded.** A worker posting interest while an employer sends that same
+   worker a request for the same job can deadlock. That pair is resolved by
+   PostgreSQL: the loser receives `TransactionConflict` and the whole transaction
+   rolls back — no partial reservation, no stuck "sending" state. It is not
+   silently retried inside a transaction that already wrote rows, because an
+   in-transaction retry would re-run non-idempotent business effects.
+
+**Not claimed.** Locking is *not* the double-booking guarantee.
+`worker_active_slot_no_overlap` (GiST exclusion on `booking_reservations`) and
+`uq_booking_assignments_active_job` are the guarantees; locks only make the
+application-level checks cheap. No Redis lock and no read-then-write check is
+load-bearing for correctness.
+
+**Verified by.** `test_concurrent_accepts_of_one_request_have_exactly_one_winner`,
+`test_accept_versus_reject_has_exactly_one_outcome`,
+`test_database_rejects_overlapping_reservations`.
+
+## D-12-04 — Availability gates new offers only, never a response (2026-12-12)
+
+**Context.** Part M6 requires current effective availability for *new request
+creation*; it does not say anything about answering an offer already received.
+
+**Decision.** Two distinct authority levels:
+
+* **offer gate** (`_assert_worker_can_be_offered`): account active, worker role
+  active, adult eligibility, current consent, complete profile, trade match, no
+  block, and **current effective availability** (24-hour freshness window);
+* **response gate** (`_lock_worker_actor`): account active, role active, adult
+  eligibility, profile present — **no availability requirement**.
+
+**Consequence.** An employer can never solicit an unavailable worker. A worker
+whose availability lapsed five minutes after being asked can still accept or
+reject. Expiring their offer because a passive flag lapsed would trap them in a
+commitment they cannot answer, which Part M6 forbids.
+
+**Verified by.**
+`test_unavailable_worker_cannot_be_offered_but_can_still_be_asked_to_respond`.
+
+## D-12-05 — ESCROW acceptance fails closed; only RECORD_ONLY books today (2026-12-12)
+
+**Context.** `jobs.payment_mode` must not be added (owner constraint), and the
+funding lifecycle (`FUNDING_WINDOW_EXPIRE`, funding reminders, reservation
+release, `ACCEPTED_AWAITING_FUNDING -> BOOKED`) belongs to Prompts 13-14.
+
+**Decision.** The offered mode is persisted at creation. On acceptance:
+
+* `RECORD_ONLY` → assignment `booked`, job `BOOKED`, reservations active. The
+  commitment is confirmed by agreement alone; there is no funding step to wait
+  for, so `provider IS NULL` and the DB check
+  `payment_mode_provider_consistent` is satisfied honestly.
+* `ESCROW` → `EscrowUnavailableError` with `owner_prompt: "14"`,
+  `offered_payment_mode`, `boundary: future_prompt_owned`. The transaction rolls
+  back entirely: no assignment row, no reservation, no job transition, no
+  Honour event, no outbox intent, request still `PENDING`.
+
+**Consequence.** There is no stranded active reservation, no unfunded "confirmed"
+booking, no fake provider reference, and no placeholder handler pretending to
+confirm a payment. An ESCROW offer is still *offered honestly* — the worker is
+told the arrangement up front — but cannot be accepted until funding exists.
+
+**Prompt 14 activation checklist** (what must exist before this refusal is
+lifted): the `ACCEPTED_AWAITING_FUNDING` job edge, a funded-obligation row with a
+real deadline, `FUNDING_WINDOW_EXPIRE`/`FUNDING_REMINDER` registered handlers, a
+release path that expires the reservation and returns the job to a valid state,
+`BOOKING_EXPIRE` vs `FUNDING_WINDOW_EXPIRE` resolved (see D-12-10), and the
+`payment_mode_provider_consistent` check satisfied by a real provider reference.
+
+**Verified by.**
+`test_escrow_acceptance_fails_closed_without_stranding_a_reservation`,
+`test_mock_payment_mode_is_never_offered`.
+
+## D-12-06 — Rejection is measured once and never penalised (2026-12-12)
+
+**Decision.** Accept and reject both set `responded_at` and
+`response_seconds`, both count as *answered*, and both are neutral for Honour.
+Withdrawal and expiry set neither. Statistics are recomputed from the rows
+(`answered_response_average`) after every answering transition, so they are
+idempotent under replay: two responses on two different requests average
+correctly, and a replayed response cannot double-count.
+
+`no_responses` is **not** incremented by this prompt. A worker who is silent is
+not punished by Prompt 12, because Prompt 12 has no authority to define adverse
+Honour events (owner constraint).
+
+**Verified by.** `test_rejection_is_measured_but_never_penalised`,
+`test_withdrawal_is_not_a_worker_response`,
+`test_response_statistics_are_answered_only_and_duplicate_safe`.
+
+## D-12-07 — Withdrawal is employer-only, atomic with cancellation (2026-12-12)
+
+**Decision.** Only the owning employer may withdraw, only while `PENDING`
+(`POST /jobs/{id}/requests/{rid}/withdraw`, which also verifies the request
+belongs to that job — a mismatched pair is `404`, never a cross-job write).
+Withdrawing reopens the listing through the same `_close_job_after_request` path
+used by rejection and expiry (reopen while the listing is still valid, otherwise
+`EXPIRED`). Cancelling a job in `REQUEST_PENDING` withdraws the pending request
+in the *same* transaction and cancels its expiry, so a worker is never left
+holding an offer to a cancelled listing.
+
+**Verified by.** `test_withdraw_reopens_the_listing`,
+`test_job_cancellation_atomically_withdraws_the_pending_offer`,
+`test_accepting_a_cancelled_listing_fails_cleanly`,
+`test_employer_cannot_withdraw_another_employers_intent`.
+
+## D-12-08 — `REQUEST_EXPIRE` is real, and due does not mean authorized (2026-12-12)
+
+**Decision.** `REQUEST_EXPIRE` is registered as a TRANSACTIONAL handler and the
+manifest marks it `readiness="implemented"`, owner `12`. The action's deadline is
+the request's own `expires_at` (generation 1, logical key
+`REQUEST_EXPIRE:job_request:{id}:v1`). The handler:
+
+1. locks `jobs` then `job_requests`;
+2. `ctx.fence()` — claim currency, lease and fencing token;
+3. revalidates live: row exists, still `PENDING`, `sent_at`/`expires_at` equal the
+   payload's, `now >= expires_at`, job matches;
+4. writes **only** `status = EXPIRED` (no `responded_at`, no
+   `response_seconds`, no Honour), closes the listing via
+   `_close_job_after_request`, and enqueues `request.expired` (+ `job.reopened`
+   or `job.expired`).
+
+A scheduler running early returns a `noop` with `deadline_not_reached` and
+leaves the row `PENDING`; a scheduler running late still expires (it never
+extends validity); a superseded/terminal request is a `noop` because the
+business transition already cancelled the action. Authenticated acceptance is
+also gated at read time (`now >= expires_at` → `request_expired`), so a late
+scheduler can never widen the window.
+
+**Verified by.** `tests/integration/test_requests_scheduler.py` (7 tests) and
+`test_acceptance_after_the_deadline_is_refused_even_unswept`.
+
+## D-12-09 — Answered-response statistics are lifetime and row-derived (2026-12-12)
+
+**Decision.** `worker_profiles.avg_response_seconds` is recomputed as the mean
+`response_seconds` over rows with `responded_at IS NOT NULL` (accepts and
+rejects), via the partial index `ix_job_requests_worker_responded_at`. It is
+lifetime, not windowed; no decay, no cap, no adverse event. `no_responses` is
+left untouched (see D-12-06).
+
+**Consequence.** Statistics are a projection of history, so they cannot drift
+from the rows that justify them, and a retried transition is harmless.
+
+## D-12-10 — `BOOKING_EXPIRE` ownership is unresolved; it is not an alias (2026-12-12)
+
+**Context.** The V3 contracts describe a booking-level expiry distinct from the
+funding window. The prompt table assigns the funding family to Prompt 14.
+
+**Decision.** `BOOKING_EXPIRE` stays `readiness="future"`, owner `14`, and is
+**not registered**, not scheduled, and not referenced by any code path. It is
+**not** claimed to be an alias of `FUNDING_WINDOW_EXPIRE`: an alias would collapse
+two different subjects (an unfunded *booking* vs a funding *obligation*) into one
+identity and make the eventual semantics unrecoverable. `ALIAS_TO_CANONICAL`
+therefore does not contain it; only the one genuinely established equivalence
+(`HOURLY_CLOCK_OUT_REMINDER` → `SESSION_REMINDER`) is listed.
+
+**What Prompt 14 must decide.** Whether booking expiry is a state of the
+assignment (`accepted_awaiting_funding -> expired`) driven by
+`FUNDING_WINDOW_EXPIRE`, or a separate subject with its own deadline. Prompt 12
+declares the assignment edge
+`(accepted_awaiting_funding, expired, owner 14)` in
+`FUTURE_ASSIGNMENT_EDGES` so whichever decision is taken has a named home.
+
+## D-12-11 — Fast-accept Honour fires only for RECORD_ONLY (2026-12-12)
+
+**Context.** Part M allows a RECORD_ONLY fast-accept Honour event now; the ESCROW
+equivalent depends on confirmed funding (Prompt 14).
+
+**Decision.** On a RECORD_ONLY acceptance inside the configured response window,
+`apply_event(FAST_ACCEPT, assignment_id=..., role="worker")` is called through the
+existing Honour authority — no new score, no new table, no direct
+`honour_score` write. ESCROW never reaches this code (acceptance fails closed
+first), so no Honour event can exist for an unconfirmed arrangement.
+
+**Verified by.** `test_record_only_acceptance_creates_commitment_immutably`
+(asserts exactly one `fast_accept` event with `effective_delta == 2`).
+
+## D-12-12 — Two new notification types, and `booking_funded` is never reused (2026-12-12)
+
+**Decision.** Prompt 12 adds six notification types end to end (catalogue
+`REQUIRED_TYPES`, `EVENT_NOTIFICATION_TYPES`, `EVENT_FIELDS`, en/hi/or
+templates): `request_received`, `request_accepted`, `request_rejected`,
+`request_expired`, `request_withdrawn`, `job_reopened`. Every intent is written to
+`outbox_events` in the same transaction as the business effect, keyed by a
+durable identity (`request.accepted:{id}` etc.).
+
+`booking_funded` is **never** emitted for a RECORD_ONLY booking: no funding
+happened, and claiming one would fabricate a financial event. `job_reopened`
+carries the "your listing is live again" message instead.
+
+**Consequence.** Owners/recipients are explicit in each payload (`user_id`,
+`role`), and a missing template fails `validate_catalogue_completeness()` in CI
+rather than silently dropping a notification at runtime.
