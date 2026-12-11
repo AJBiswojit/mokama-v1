@@ -126,13 +126,41 @@ class JobNotAvailable(Conflict):
 # ---------------------------------------------------------------------------
 
 
+def first_shift_start(job: Job) -> dt.datetime:
+    """The authoritative employment-local instant the job's work begins.
+
+    A job stores ``start_date`` + ``start_time`` in ``Asia/Kolkata`` (Part D3);
+    the single instant those two fields denote is the first shift start. This is
+    the same derivation :func:`shift_ranges_for` uses for the first day, so the
+    "has work begun?" test and the booking-overlap test can never disagree.
+    """
+    from app.modules.jobs.service import IST
+
+    return dt.datetime.combine(job.start_date, job.start_time, tzinfo=IST)
+
+
+def job_not_started(job: Job, *, now: dt.datetime) -> bool:
+    """Whether the job's work has not yet begun, compared as an instant.
+
+    The binding rule is the Prompt 10 creation contract
+    (``JobService._require_not_started``): a job is rejected only when its first
+    shift has already begun in employment-local time. Discovery therefore asks
+    the same question of the same instant, which keeps a job created for a later
+    shift *today* legitimately discoverable for the rest of the day. Start-date
+    expiry (Part E2) runs at the following local midnight and is a separate,
+    later boundary.
+    """
+    return now < first_shift_start(job).astimezone(dt.UTC)
+
+
 def job_interest_eligible(job: Job, *, now: dt.datetime) -> tuple[bool, str | None]:
     """Whether a job is eligible for interest and visible matching (E8 set).
 
-    "Not started" is the strict E8 reading ("start date in the future"): a job
-    whose start date has arrived is started and leaves the discovery surface
-    for good, even while the expiry action would still keep it ``OPEN`` until
-    the day ends.
+    ``status``/``is_hidden``/``visibility_expires_at`` are the Part E8 state
+    gates; ``job_not_started`` is the work-start gate. There is deliberately no
+    extra "future calendar date" rule: such a rule would hide an OPEN job whose
+    first shift is still ahead today, which is an unapproved employment
+    restriction (D-11-15).
     """
     if job.status != "OPEN":
         return False, "job_not_open"
@@ -140,7 +168,7 @@ def job_interest_eligible(job: Job, *, now: dt.datetime) -> tuple[bool, str | No
         return False, "job_hidden"
     if job.visibility_expires_at is not None and job.visibility_expires_at <= now:
         return False, "job_visibility_expired"
-    if job.start_date <= now.astimezone(eligibility.IST).date():
+    if not job_not_started(job, now=now):
         return False, "job_already_started"
     return True, None
 

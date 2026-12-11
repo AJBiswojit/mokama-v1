@@ -320,6 +320,22 @@ def _trade_predicate(trade_id: uuid.UUID) -> Any:
     )
 
 
+def _feed_not_started_predicate(jobs: Any, now: dt.datetime) -> Any:
+    """The work-start gate for the feed, as one SQL predicate (D-11-15).
+
+    ``first shift start`` is ``start_date`` + ``start_time`` interpreted in
+    ``Asia/Kolkata``. Postgres has no zone-aware ``date + time`` operator, so the
+    local wall-clock instant is built as a naive timestamp and compared against
+    the UTC wall-clock value of ``now``; both sides are therefore the same
+    instant expressed in different zones. SQL and
+    :func:`app.modules.discovery.service.job_not_started` must agree, and a
+    regression test asserts that parity on the same rows.
+    """
+    local_wall_clock = jobs.c.start_date + jobs.c.start_time
+    now_wall_clock = now.astimezone(IST).replace(tzinfo=None)
+    return local_wall_clock > now_wall_clock
+
+
 def _blocks_predicate(actor_user_id: uuid.UUID) -> Any:
     """No active block in either direction (Part M6)."""
     ub = UserBlock.__table__.alias("ub")
@@ -671,7 +687,7 @@ async def feed_jobs(
         jobs.c.status == "OPEN",
         jobs.c.is_hidden.is_(False),
         or_(jobs.c.visibility_expires_at.is_(None), jobs.c.visibility_expires_at > now),
-        jobs.c.start_date >= now.astimezone(IST).date(),
+        _feed_not_started_predicate(jobs, now),
         jobs.c.district_id == worker.district_id,
         exists(
             select(1)
