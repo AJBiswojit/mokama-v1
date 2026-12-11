@@ -203,6 +203,16 @@ Handler contract (Mode A, business row locked **before** the fence):
 **A no-op is not a failure.** The handler completes the claim with
 `result = {"noop": "..."}` and writes no history and no notification.
 
+**Lock ordering.** Eligibility and mutation authorization take the authority
+rows in the fixed order `users → user_roles → employer_profiles`; the expiry
+handler locks the `jobs` business row first, then validates its fence. Two
+concurrent flows therefore serialize instead of deadlocking: a job mutation
+holds the authority row while it works, and a concurrent authority change
+blocks until the mutation's transaction ends. Both interleavings are proven
+against real PostgreSQL row locks in `tests/integration/test_jobs_lifecycle.py`
+(`test_concurrent_suspension_committing_before_authorization_rejects_the_mutation`
+and `test_mutation_authority_locks_serialize_a_concurrent_suspension`).
+
 ## 7. Deadline changes and supersession
 
 Only one `JOB_EXPIRE` generation may be active per job
@@ -274,22 +284,29 @@ Downgrade refuses while any Prompt 10 durable information would be discarded
 
 | Suite | What it proves |
 | --- | --- |
-| `tests/integration/test_jobs_lifecycle.py` (31) | auth/eligibility matrix, validation matrix, creation effects, edit versioning/no-op/allowlist, cancellation + settlement refusal, worker-cancel refusal, HTTP replay, 8-way concurrent creation, deadline arithmetic |
+| `tests/integration/test_jobs_lifecycle.py` (38) | auth/eligibility matrix, validation matrix, creation effects, edit versioning/no-op/allowlist, cancellation + settlement refusal, worker-cancel refusal, HTTP replay, 8-way concurrent creation, deadline arithmetic; plus the acceptance-evidence closure: two real 2-connection concurrency interleavings against PostgreSQL row locks (§5), HTTP idempotency expiry and durable-event independence (§7), activity-provenance non-refresh (§8), complete creation rollback when expiry scheduling fails (§11A), cancellation rollback when the notification intent fails (§11C), and log/diagnostic confidentiality (§15) |
 | `tests/integration/test_jobs_masking.py` (5) | owner/worker/stranger visibility, hidden-job isolation, assignment-derived recognition, listing pagination and cursor binding, status filters |
-| `tests/integration/test_jobs_expiry.py` (8) | expiry end-to-end, `deadline_not_reached`, `state_moved_on`, `outstanding_commitment`, cancelled job, stale generation after edit, idle refresh, no-op edit, production registry |
-| `tests/integration/test_jobs_grants.py` (4) | the real `mokama_app` role runs create/read/edit/list/cancel/expiry/outbox; `job_status_events` UPDATE/DELETE denied; sequence `USAGE` without `setval` |
+| `tests/integration/test_jobs_expiry.py` (17) | expiry end-to-end, `deadline_not_reached`, `state_moved_on`, `outstanding_commitment`, cancelled job, stale generation after edit, idle refresh, no-op edit, production registry; plus the acceptance-evidence closure: the independent start-date boundary at exact FrozenClock borders (§9), the `job_missing` / `deadline_superseded` (×3 facts) / `state_moved_on` safe no-ops (§10), all-or-nothing Mode A through the completion-persistence boundary (§11B), expiry rollback when the notification intent fails (§11C), and real OutboxPublisher materialization of `job_cancelled` + `job_expired` (§12) |
+| `tests/integration/test_jobs_grants.py` (6) | the real `mokama_app` role runs create/read/edit/list/cancel/expiry/outbox; `job_status_events` UPDATE/DELETE/TRUNCATE all denied with the original records surviving; sequence `USAGE` without `setval`; the whole `JOB_EXPIRE` lifecycle (create → claim → Mode A → fence → transition → history → outbox → completion → publisher → dedupe) through the restricted runtime engine with the ten outbox lifecycle grants re-verified unchanged |
 | `tests/unit/test_jobs_state_machine.py` (18) | every allowed edge resolves, every other `(transition, status)` is refused, future edges name their owner, occurrence keys are stable and bounded |
-| `tests/integration/test_migrations.py` (Prompt 10 additions) | objects exist at head, sequence monotonic, `days_count` CHECK enforced by the database, guarded downgrade, clean downgrade shape |
+| `tests/integration/test_migrations.py` (7 Prompt 10 cases) | objects exist at head, sequence monotonic, `days_count` CHECK enforced by the database, guarded downgrade, clean downgrade shape; plus the acceptance-evidence closure: the one-million sequence milestone through the real `JobService.create` path (`JOB-2027-1000000`, capacity, IST year, DB uniqueness, documented gap-on-rollback) and the permanent legacy-collision regression (upgrade from `a7c3f5e82b41` with `JOB-2025-000042` / `JOB-2024-000007` / `LEGACY-1` preserved, `last_activity_at` NULL, sequence seeded above 42, no collision) |
 
-Measured on this branch: **947 passed, 0 skipped**, 88.11% total coverage
-(floor 85%). Job module coverage (reported, no arbitrary threshold):
-`state.py` 100%, `router.py` 96%, `masking.py` 96%, `schemas.py` 92%,
-`service.py` 91%, `repository.py` 88%, `expiry.py` 77%.
+Measured on this branch: **974 passed, 0 skipped** (491 unit, 483
+integration), 88.16% total coverage (floor 85%). Job module coverage
+(reported, no arbitrary threshold): `state.py` 100%, `router.py` 96%,
+`masking.py` 96%, `schemas.py` 92%, `service.py` 91%, `repository.py` 88%,
+`expiry.py` 89%.
 
 Synthetic fixtures used **only** for negative paths, and never presented as live
 flows: `job_requests` rows (Prompt 11) and `booking_assignments` /
 `work_days` / `escrow_tranches` rows (Prompts 12/14/15) inserted as SQL to prove
 that edit and cancel refuse them.
+
+The acceptance-evidence closure above is test-only: it introduces no runtime
+feature, business rule, dependency or schema change (66 tables, head
+`b4d19c73ae62`, `orjson` absent). It closes the evidence gaps identified after
+the unauthorized self-merge of Prompt 10 PR #12 — that incident is recorded on
+the PR itself and is not re-narrated here.
 
 ## 12. Limitations and forward dependencies
 
@@ -304,3 +321,19 @@ that edit and cancel refuse them.
 * No fee, penalty, refund or payment exists on any Prompt 10 path.
 * `POST /jobs/{id}/cancel` by a worker is a documented `409`
   (`worker_cancellation_not_supported`), not a silent employer path.
+* In the acceptance-evidence closure suite, the `job_missing` and
+  `state_moved_on` no-op branches are constructed with guarded owner SQL:
+  no current application path can leave those states behind (deleting a job is
+  impossible; `OPEN → REQUEST_PENDING` is Prompt 11's future flow and does not
+  coordinate with the expiry action). The tests say so in their docstrings and
+  assert the committed, persisted outcomes — they are documented forward
+  dependencies, not live flows.
+* The atomic-failure regressions inject exactly one failure at the documented
+  boundaries — the Mode A completion-persistence step (`complete_locked`) and
+  the handler's mandatory outbox-intent write — and only for the job's own
+  claim; every surrounding operation is the real code on real PostgreSQL.
+* Rolled-back job-code allocations leave sequence gaps by design: identifiers
+  are unique, not gapless. The one-million-milestone test asserts the gap.
+* The closure suite exposed **no new runtime defects**: every injected failure
+  behaved exactly per the approved failure contract (full rollback at
+  completion/intent boundaries, recoverable claims, single committed retry).

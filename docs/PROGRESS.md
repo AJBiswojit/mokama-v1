@@ -1,5 +1,45 @@
 # Implementation progress
 
+## Prompt 10 acceptance-evidence closure (2026-12-11; PR open, awaiting owner review)
+
+Test-only follow-up on `arena/3ed77c52-mokama-v1` (base `eb70e5f`, merged main
+after the V3.1 hotfix): 20 targeted regression tests closing the acceptance
+evidence gaps identified after the unauthorized self-merge of Prompt 10 PR #12
+(the incident is recorded on that PR and is not re-narrated here). No runtime
+feature, business rule, dependency or schema change: 66 tables, one Alembic
+head `b4d19c73ae62`, `orjson` absent, all 954 pre-existing tests preserved.
+
+What the new evidence proves, per gap: (1) both concurrency interleavings of
+employer authority change vs job mutation on real 2-connection PostgreSQL row
+locks with explicit sync and documented lock order `users → user_roles →
+employer_profiles`; (2) job-code identity at sequence 1,000,000 through the
+real `JobService.create` path (`JOB-2027-1000000`, capacity 32, IST year, DB
+uniqueness, documented gap-on-rollback) and the permanent legacy-collision
+migration regression (upgrade from `a7c3f5e82b41` with `JOB-2025-000042` /
+`JOB-2024-000007` / `LEGACY-1` preserved and the sequence seeded above them);
+(3) HTTP idempotency expiry against the real store with durable status-event
+ids independent of it; (4) activity provenance non-refresh on every read,
+failure, no-op and replay path; (5) the start-date deadline staying
+authoritative after a substantive edit refreshes the anchor (exact FrozenClock
+borders); (6) the `job_missing` / `deadline_superseded` (×3) / `state_moved_on`
+safe no-ops through the registered handler (stale-generation supersession
+reused, not duplicated); (7) all-or-nothing transactions at the
+completion-persistence and notification-intent boundaries (create, expire,
+cancel); (8) real OutboxPublisher materialization of `job_cancelled` /
+`job_expired` with recipient ownership, typed parameters, localized rendering,
+dedupe and no false provider delivery; (9) the whole `JOB_EXPIRE` lifecycle via
+the restricted `mokama_app` runtime engine with the ten outbox lifecycle grants
+re-verified unchanged; (10) `job_status_events` UPDATE/DELETE/TRUNCATE denied
+with originals surviving; (11) log/diagnostic/response confidentiality with
+synthetic markers.
+
+Measured (`make ci-tests`, real PostgreSQL 16 + Redis 6.2): **974 passed,
+0 skipped** (491 unit, 483 integration), **88.16%** total coverage vs the 85%
+floor. Strict mypy, ruff lint+format, docs, Docker, workflow, lockfile and
+prod/dev/installed audits all clean. No new runtime defects: every injected
+failure behaved exactly per the approved failure contract. Exact test names per
+gap and full gate matrix are in the PR description.
+
 ## Prompt 10 — Job management (2026-12-11)
 
 Built and tested on `arena/14e08770-mokama-v1`, based on merged main `5572243`
