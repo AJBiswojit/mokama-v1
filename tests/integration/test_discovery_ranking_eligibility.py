@@ -13,7 +13,12 @@ import uuid
 from typing import Any
 
 from app.core.uow import UnitOfWork
-from app.db.models.identity import Consent, UserRoleAssignment, WorkerProfile
+from app.db.models.identity import (
+    Consent,
+    EmployerProfile,
+    UserRoleAssignment,
+    WorkerProfile,
+)
 from app.db.models.jobs import JobRequest, MatchBlast
 from app.modules.discovery import ranking, repository
 from sqlalchemy import select
@@ -23,6 +28,7 @@ from tests.integration.discovery_support import (
     add_booking_reservation,
     add_honour_event,
     add_job_row,
+    job_row,
     make_worker_profile,
 )
 
@@ -58,6 +64,24 @@ async def _search_rows(
         )
 
     return result
+
+
+async def employer_profile_row(sessions: Any, user_id: uuid.UUID) -> uuid.UUID:
+    async with UnitOfWork(sessions) as uow:
+        result = (
+            await uow.session.execute(
+                select(EmployerProfile.id).where(EmployerProfile.user_id == user_id)
+            )
+        ).scalar_one()
+    return result  # type: ignore[no-any-return]
+
+
+async def worker_profile_row(sessions: Any, user_id: uuid.UUID) -> WorkerProfile:
+    async with UnitOfWork(sessions) as uow:
+        result = (
+            await uow.session.execute(select(WorkerProfile).where(WorkerProfile.user_id == user_id))
+        ).scalar_one()
+    return result  # type: ignore[no-any-return]
 
 
 async def _employer(sessions: Any, now: dt.datetime, refs: dict[str, uuid.UUID]) -> uuid.UUID:
@@ -686,3 +710,205 @@ async def test_user_blocks_exclude_bidirectionally_and_pincode_never_forges(
     assert by_id[clean].proximity == ranking.PROXIMITY_PINCODE
     assert by_id[no_pincode].proximity == ranking.PROXIMITY_OTHER
     assert by_id[bad_pincode].proximity == ranking.PROXIMITY_OTHER
+
+
+# ---------------------------------------------------------------------------
+# D-11-15: the work-start gate is the employment-local first-shift instant
+# ---------------------------------------------------------------------------
+
+
+async def test_work_start_gate_is_the_first_shift_instant_not_a_calendar_date(
+    sessionmaker: Any, truncate_tables: None
+) -> None:
+    """Same-day eligibility (D-11-15).
+
+    The binding rule is the Prompt 10 creation contract
+    (``JobService._require_not_started``): a job is not-yet-started while
+    ``now < start_date @ start_time`` in ``Asia/Kolkata``. A later shift *today*
+    is therefore a legitimate OPEN job and must stay discoverable — the earlier
+    date-only reading hid it, which was an unapproved same-day restriction.
+    The SQL feed predicate and the Python eligibility predicate must agree.
+    """
+    from tests.integration.jobs_support import make_employer, reference_data
+
+    refs = await reference_data(sessionmaker)
+    employer, _sid = await make_employer(sessionmaker, now=NOW, refs=refs)
+    employer_profile_id = await employer_profile_row(sessionmaker, employer)
+
+    # NOW is 2026-12-10T06:00Z = 11:30 IST on the 10th.
+    today = dt.date(2026, 12, 10)
+    # Later shift today: starts 14:00 IST, still ahead of 11:30 IST.
+    not_started = await add_job_row(
+        sessionmaker,
+        employer_id=employer,
+        employer_profile_id=employer_profile_id,
+        refs=refs,
+        now=NOW,
+        start_date=today,
+        start_time=dt.time(14, 0),
+    )
+    # Exact boundary: start_time == now (11:30 IST) means work has begun.
+    boundary = await add_job_row(
+        sessionmaker,
+        employer_id=employer,
+        employer_profile_id=employer_profile_id,
+        refs=refs,
+        now=NOW,
+        start_date=today,
+        start_time=dt.time(11, 30),
+    )
+    # Already-started: 09:00 IST shift today.
+    started = await add_job_row(
+        sessionmaker,
+        employer_id=employer,
+        employer_profile_id=employer_profile_id,
+        refs=refs,
+        now=NOW,
+        start_date=today,
+        start_time=dt.time(9, 0),
+    )
+    # Future date: always ahead regardless of the clock time.
+    future = await add_job_row(
+        sessionmaker,
+        employer_id=employer,
+        employer_profile_id=employer_profile_id,
+        refs=refs,
+        now=NOW,
+        start_date=dt.date(2026, 12, 11),
+        start_time=dt.time(0, 5),
+    )
+
+    from app.modules.discovery.service import job_interest_eligible, job_not_started
+
+    rows: dict[uuid.UUID, Any] = {}
+    for job_id in (not_started, boundary, started, future):
+        rows[job_id] = await job_row(sessionmaker, job_id)
+
+    # Python predicate: exactly "the first shift has not begun".
+    assert job_not_started(rows[not_started], now=NOW) is True
+    assert job_not_started(rows[boundary], now=NOW) is False
+    assert job_not_started(rows[started], now=NOW) is False
+    assert job_not_started(rows[future], now=NOW) is True
+
+    # It is the work-start reason, and only that, at each boundary.
+    assert job_interest_eligible(rows[not_started], now=NOW) == (True, None)
+    assert job_interest_eligible(rows[boundary], now=NOW) == (False, "job_already_started")
+    assert job_interest_eligible(rows[started], now=NOW) == (False, "job_already_started")
+    assert job_interest_eligible(rows[future], now=NOW) == (True, None)
+
+
+async def test_feed_start_predicate_matches_the_python_rule_for_every_job(
+    sessionmaker: Any, truncate_tables: None
+) -> None:
+    """SQL/Python parity for the feed's work-start predicate (D-11-15).
+
+    The feed filters in SQL; the handlers revalidate in Python. Both must admit
+    exactly the same jobs, or a worker would be shown a job they cannot then
+    express interest in.
+    """
+    from app.modules.discovery import repository as repo
+    from app.modules.discovery.service import job_interest_eligible
+
+    from tests.integration.jobs_support import make_employer, reference_data
+
+    refs = await reference_data(sessionmaker)
+    employer, _sid = await make_employer(sessionmaker, now=NOW, refs=refs)
+    employer_profile_id = await employer_profile_row(sessionmaker, employer)
+    worker_user = await make_worker_profile(sessionmaker, now=NOW, refs=refs)
+    worker = await worker_profile_row(sessionmaker, worker_user)
+
+    today = dt.date(2026, 12, 10)
+    # Same trade and district so only the work-start gate can exclude.
+    cases = [
+        (today, dt.time(14, 0)),  # later today -> eligible
+        (today, dt.time(11, 30)),  # exactly now -> started
+        (today, dt.time(9, 0)),  # earlier today -> started
+        (dt.date(2026, 12, 11), dt.time(0, 5)),  # tomorrow -> eligible
+        (dt.date(2026, 12, 9), dt.time(23, 0)),  # yesterday -> started
+    ]
+    job_ids: list[uuid.UUID] = []
+    for start_date, start_time in cases:
+        job_ids.append(
+            await add_job_row(
+                sessionmaker,
+                employer_id=employer,
+                employer_profile_id=employer_profile_id,
+                refs=refs,
+                now=NOW,
+                start_date=start_date,
+                start_time=start_time,
+                shift_end_time=dt.time(23, 59) if start_time > dt.time(12, 0) else dt.time(23, 0),
+            )
+        )
+
+    async with UnitOfWork(sessionmaker) as uow:
+        feed_rows = await repo.feed_jobs(
+            uow.session, worker_user_id=worker_user, worker=worker, now=NOW, limit=50
+        )
+    feed_ids = {row.job_id for row in feed_rows}
+
+    # Python truth per job, computed from the persisted row.
+    for job_id in job_ids:
+        row = await job_row(sessionmaker, job_id)
+        eligible, reason = job_interest_eligible(row, now=NOW)
+        if eligible:
+            assert job_id in feed_ids, f"{row.start_date} {row.start_time} should be in feed"
+        else:
+            assert reason == "job_already_started"
+            assert job_id not in feed_ids, f"{row.start_date} {row.start_time} must not be in feed"
+
+    # And the specific same-day outcome the correction is about.
+    same_day = await job_row(sessionmaker, job_ids[0])
+    assert same_day.start_date == today
+    assert job_ids[0] in feed_ids
+
+
+async def test_consent_is_role_scoped_for_workers_and_employers(
+    sessionmaker: Any, truncate_tables: None
+) -> None:
+    """D-11-13 regression: consent must be matched on the *acting* role.
+
+    A dual-role account may hold an employer consent but not a worker consent
+    (or vice versa). Sharing one unscoped lookup would let an employer's terms
+    acceptance satisfy the worker discovery requirement. This asserts the real
+    repository predicates on both roles against one account.
+    """
+    from app.db.models.identity import Consent
+    from app.modules.jobs import repository as jobs_repo
+
+    from tests.integration.jobs_support import reference_data
+
+    refs = await reference_data(sessionmaker)
+    user_id = await make_worker_profile(sessionmaker, now=NOW, refs=refs, consents=False)
+
+    # Only an EMPLOYER consent exists for this account.
+    async with UnitOfWork(sessionmaker) as uow:
+        for notice in ("terms", "privacy_notice"):
+            uow.session.raw.add(
+                Consent(
+                    user_id=user_id,
+                    role="employer",
+                    consent_type=notice,
+                    version="v1",
+                    content_sha256="a" * 64,
+                    language="en",
+                    granted=True,
+                    granted_at=NOW,
+                    created_at=NOW,
+                    ip_hash="e" * 64,
+                    user_agent="synthetic-test",
+                )
+            )
+
+    async with UnitOfWork(sessionmaker) as uow:
+        worker_terms = await jobs_repo.latest_consent(
+            uow.session, user_id=user_id, consent_type="terms", role="worker"
+        )
+    assert worker_terms is None, "an employer consent must never satisfy a worker check"
+
+    async with UnitOfWork(sessionmaker) as uow:
+        employer_terms = await jobs_repo.latest_consent(
+            uow.session, user_id=user_id, consent_type="terms"
+        )
+    assert employer_terms is not None
+    assert employer_terms.role == "employer"

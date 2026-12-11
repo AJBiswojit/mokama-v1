@@ -274,6 +274,8 @@ async def add_job_row(
     status: str = "OPEN",
     is_hidden: bool = False,
     visibility_expires_at: dt.datetime | None = None,
+    start_time: dt.time = dt.time(9, 0),
+    shift_end_time: dt.time = dt.time(17, 0),
 ) -> uuid.UUID:
     """Insert one job row directly (blast/handler fixtures)."""
     async with UnitOfWork(sessions) as uow:
@@ -298,8 +300,8 @@ async def add_job_row(
             job_type="per_day",
             start_date=start_date,
             end_date=end_date or start_date,
-            start_time=dt.time(9, 0),
-            shift_end_time=dt.time(17, 0),
+            start_time=start_time,
+            shift_end_time=shift_end_time,
             wage_per_day_paise=60000,
             days_count=1 if end_date is None else (end_date - start_date).days + 1,
             state_id=refs["state"],
