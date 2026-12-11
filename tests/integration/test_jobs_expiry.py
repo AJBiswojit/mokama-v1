@@ -115,7 +115,7 @@ async def _claim(sessionmaker: Any, job_id: str, clock: Any, *, lease_seconds: i
         rows = await scheduler_repository.claim_due(
             uow.session, now=clock.now(), limit=5, max_attempts=5, lease_seconds=lease_seconds
         )
-    row = next(r for r in rows if r.entity_id == entity_id)
+    row = next(r for r in rows if r.entity_id == entity_id and r.action_type == "JOB_EXPIRE")
     return Claim(
         action_id=row.id,
         action_type=row.action_type,

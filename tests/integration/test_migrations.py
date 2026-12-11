@@ -36,7 +36,7 @@ logger = get_logger(__name__)
 
 #: Prompt 01 remains the ancestor; Prompt 02 owns the current linear head.
 PROMPT_01_REVISION = "0001_idempotency_keys"
-HEAD_REVISION = "b4d19c73ae62"
+HEAD_REVISION = "e91f4d0a72c3"
 #: Prompt 01 alone owns this infrastructure table. Prompt 02 extends, never recreates it.
 PROMPT_01_TABLES = {"idempotency_keys", "alembic_version"}
 
@@ -422,7 +422,7 @@ def test_scratch_table_detection_separates_leaks_from_schema() -> None:
 def test_prompt_02_extends_prompt_01_without_recreating_its_table(alembic_target: str) -> None:
     """Prompt 01's revision/table ownership stays stable as Prompt 02 advances."""
     assert PROMPT_01_REVISION == "0001_idempotency_keys"
-    assert HEAD_REVISION == "b4d19c73ae62"
+    assert HEAD_REVISION == "e91f4d0a72c3"
     assert "0006_auth_sessions" in _output(_alembic("history", database_url=alembic_target))
     assert {"idempotency_keys", "alembic_version"} == PROMPT_01_TABLES
 
@@ -1794,13 +1794,19 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
     expected_removed |= {("admin_users", p) for p in ("INSERT", "UPDATE", "DELETE")}
     expected_removed.add(("admin_action_approvals", "DELETE"))
     assert removed == expected_removed, sorted(removed ^ expected_removed)
-    assert added == {("recovery_evidence", p) for p in ("SELECT", "INSERT", "UPDATE", "DELETE")}, (
-        "only the narrow Prompt 05 recovery-evidence table gets new runtime privileges"
+    assert added == {("recovery_evidence", p) for p in ("SELECT", "INSERT", "UPDATE", "DELETE")} | {
+        # Prompt 11's append-only interest history carries the same runtime
+        # contract as job_status_events: read and insert only, never UPDATE.
+        ("job_interest_events", p)
+        for p in ("SELECT", "INSERT")
+    }, (
+        "only the narrow Prompt 05 recovery-evidence table and the Prompt 11 "
+        "append-only interest history get new runtime privileges"
     )
     assert after_downgrade == before, "downgrade must restore the 0004 grants exactly"
     assert not {priv for _, priv in at_head if priv == "TRUNCATE"}
     assert {t for t, p in before if p == "SELECT"} == (
-        {t for t, p in at_head if p == "SELECT"} - {"recovery_evidence"}
+        {t for t, p in at_head if p == "SELECT"} - {"recovery_evidence", "job_interest_events"}
     ), "existing table reads must be unchanged by 0005"
 
 
@@ -2552,10 +2558,14 @@ PROMPT_10_HEAD = "b4d19c73ae62"
 PROMPT_10_DOWN_REVISION = "a7c3f5e82b41"
 
 
-async def test_prompt10_upgrade_adds_only_the_required_job_objects(alembic_target: str) -> None:
+async def test_prompt10_upgrade_adds_only_the_required_job_objects(
+    fresh_alembic_target: str,
+) -> None:
     """Sequence, occurrence identity, activity provenance, index and CHECK exist."""
-    assert _alembic("upgrade", "head", database_url=alembic_target).returncode == 0
-    engine = _scratch_engine(alembic_target)
+    # Prompt 10's migration is exercised at its own revision on a fresh chain:
+    # later prompts move the shared head, so "head" is deliberately not pinned.
+    assert _alembic("upgrade", PROMPT_10_HEAD, database_url=fresh_alembic_target).returncode == 0
+    engine = _scratch_engine(fresh_alembic_target)
     try:
         async with engine.connect() as connection:
             assert (
@@ -2710,13 +2720,15 @@ async def test_prompt10_downgrade_refuses_to_discard_job_identity(
     combined = (downgrade.stdout + downgrade.stderr).lower()
     assert "discard" in combined and "transition identity" in combined
 
-    # Nothing was destroyed: the row is still there at the Prompt 10 head.
+    # Nothing was destroyed: the row is still there at the shared head (later
+    # prompts may add migrations; the job-identity rows survive the refused
+    # downgrade untouched).
     engine = _scratch_engine(fresh_alembic_target)
     try:
         async with engine.connect() as connection:
             assert (
                 await connection.scalar(text("SELECT version_num FROM alembic_version"))
-                == PROMPT_10_HEAD
+                == HEAD_REVISION
             )
             assert (
                 await connection.scalar(

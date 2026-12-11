@@ -1050,8 +1050,17 @@ async def test_every_protected_route_checks_current_permission(admin_env: Enviro
 
     permissions = {
         "support": {"auth"},
-        "moderator": {"auth", "honour", *(set(QUEUES) - {"phone-recoveries"})},
-        "super_admin": {"auth", "admin-users", "settings", "honour", *QUEUES},
+        # "workers" is the Prompt 11 matching debug mirror (review.standard):
+        # reviewers see it, support never does.
+        "moderator": {"auth", "honour", "workers", *(set(QUEUES) - {"phone-recoveries"})},
+        "super_admin": {
+            "auth",
+            "admin-users",
+            "settings",
+            "honour",
+            "workers",
+            *QUEUES,
+        },
     }
     random_id = str(uuid.uuid4())
     for role, allowed in permissions.items():
