@@ -36,6 +36,7 @@ from app.modules.admin_auth.credentials import HashSlots
 from app.modules.admin_auth.router import router as admin_auth_router
 from app.modules.admin_console.router import router as admin_console_router
 from app.modules.auth.router import router as auth_router
+from app.modules.discovery.router import router as discovery_router
 from app.modules.honour.router import router as honour_router
 from app.modules.jobs.router import router as jobs_router
 from app.modules.notifications.router import router as notifications_router
@@ -142,6 +143,8 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     app.include_router(admin_console_router, prefix="/api/v1")
     app.include_router(auth_router, prefix="/api/v1")
     app.include_router(honour_router, prefix="/api/v1")
+    # Discovery precedes jobs so GET /jobs/feed is not shadowed by /jobs/{id}.
+    app.include_router(discovery_router, prefix="/api/v1")
     app.include_router(jobs_router, prefix="/api/v1")
     app.include_router(users_router, prefix="/api/v1")
     app.include_router(files_router, prefix="/api/v1")

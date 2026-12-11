@@ -161,9 +161,13 @@ async def code_exists(session: TransactionSession, code: str) -> bool:
 
 
 async def latest_consent(
-    session: TransactionSession, *, user_id: uuid.UUID, consent_type: str
+    session: TransactionSession,
+    *,
+    user_id: uuid.UUID,
+    consent_type: str,
+    role: str = "employer",
 ) -> Any:
-    """The most recent employer-role consent row for one notice type."""
+    """The most recent role-scoped consent row for one notice type."""
     from app.db.models.identity import Consent
 
     return (
@@ -171,7 +175,7 @@ async def latest_consent(
             select(Consent)
             .where(
                 Consent.user_id == user_id,
-                Consent.role == "employer",
+                Consent.role == role,
                 Consent.consent_type == consent_type,
             )
             .order_by(Consent.created_at.desc(), Consent.id.desc())
