@@ -2769,3 +2769,247 @@ async def test_prompt10_downgrade_succeeds_and_restores_the_prompt09_shape(
     assert "last_activity_at" not in job_columns
     assert "occurrence_key" not in event_columns
     assert sequences == 0
+
+
+# Prompt 10 — job-code identity at scale and across the upgrade boundary
+# =======================================================================
+
+
+async def test_prompt10_job_code_keeps_full_identity_at_the_one_million_milestone(
+    fresh_alembic_target: str,
+) -> None:
+    """Sequence value 1,000,000 yields the complete code through the real path.
+
+    On the guarded, isolated migration database the sequence is parked at
+    999999 and the real ``JobService.create`` code path runs at
+    2026-12-31T20:00Z (2027-01-01 01:30 IST) with a 2027-01-05 start. The
+    generated identity must be ``JOB-2027-1000000``: complete and untruncated,
+    carrying the IST creation year, within the strict ``jobs.code`` capacity,
+    and unique at the database for large generated codes. A rolled-back
+    allocation may leave a sequence gap - identifiers are unique, not gapless -
+    and that accepted behaviour is asserted below. No production sequence is
+    touched: this is the suite-owned migration database only.
+    """
+    from app.core.clock import FrozenClock
+    from app.core.db import create_sessionmaker
+    from app.core.uow import UnitOfWork
+    from app.modules.jobs.repository import next_job_code
+    from app.modules.jobs.service import JobService, Principal
+    from app.modules.reference.seed import run_seed
+    from app.modules.reference.settings_service import SettingsService
+
+    from tests.integration import jobs_support
+    from tests.integration.jobs_support import make_employer, reference_data
+
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    engine = _scratch_engine(fresh_alembic_target)
+    try:
+        sessions = create_sessionmaker(engine)
+        await run_seed(sessions)
+        refs = await reference_data(sessions)
+
+        # Guarded sequence manipulation, isolated database only.
+        async with engine.begin() as connection:
+            await connection.execute(text("SELECT setval('public.jobs_code_seq', 999999, true)"))
+
+        clock = FrozenClock(dt.datetime(2026, 12, 31, 20, 0, tzinfo=dt.UTC))
+        user, _ = await make_employer(sessions, now=clock.now(), refs=refs)
+        service = JobService(sessions, clock, SettingsService(sessions))
+        principal = Principal(user_id=user, session_id=uuid.uuid4())
+        async with UnitOfWork(sessions) as uow:
+            created = await service.create(
+                uow.session,
+                principal=principal,
+                body=jobs_support.job_create_body(refs, start_date="2027-01-05"),
+            )
+        code = created["job"]["code"]
+        # complete six-digit-plus suffix, IST creation year, no truncation
+        assert code == "JOB-2027-1000000"
+        assert code.split("-")[-1] == "1000000"
+        assert created["job"]["id"]  # the identity row itself is complete
+
+        # Strict capacity: the column limit must hold the generated id.
+        async with engine.connect() as connection:
+            limit = await connection.scalar(
+                text(
+                    "SELECT character_maximum_length FROM information_schema.columns "
+                    "WHERE table_schema='public' AND table_name='jobs' AND column_name='code'"
+                )
+            )
+        assert limit == 32
+        assert len(code) <= limit
+        # the format keeps every realistically allocated suffix inside capacity
+        assert len(f"JOB-2027-{10**12:06d}") <= limit
+
+        # Database uniqueness holds for large generated codes.
+        async with engine.connect() as connection:
+            reference = (
+                await connection.execute(
+                    text(
+                        "SELECT employer_id, employer_profile_id, trade_id, state_id, "
+                        "district_id, block_id FROM jobs WHERE code = :code"
+                    ),
+                    {"code": code},
+                )
+            ).one()
+        with pytest.raises(Exception) as raised:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    text(
+                        "INSERT INTO jobs (code, employer_id, employer_profile_id, title, "
+                        "description, trade_id, job_type, start_date, end_date, start_time, "
+                        "shift_end_time, wage_per_day_paise, days_count, state_id, "
+                        "district_id, block_id, address_text) VALUES (:code, :employer, "
+                        ":profile, 'Dup', 'dup', :trade, 'per_day', DATE '2027-02-01', "
+                        "DATE '2027-02-01', TIME '09:00', TIME '17:00', 50000, 1, :state, "
+                        ":district, :block, 'Addr')"
+                    ),
+                    {
+                        "code": code,
+                        "employer": reference.employer_id,
+                        "profile": reference.employer_profile_id,
+                        "trade": reference.trade_id,
+                        "state": reference.state_id,
+                        "district": reference.district_id,
+                        "block": reference.block_id,
+                    },
+                )
+        assert "unique" in str(raised.value).lower()
+
+        # Accepted behaviour: a rolled-back allocation burns its value and
+        # leaves a gap; the next real allocation skips it and stays complete.
+        gap: str | None = None
+        with pytest.raises(RuntimeError, match="roll back"):
+            async with UnitOfWork(sessions) as uow:
+                gap = await next_job_code(uow.session, ist_year=2027)
+                raise RuntimeError("roll back the allocation")
+        async with UnitOfWork(sessions) as uow:
+            after = await next_job_code(uow.session, ist_year=2027)
+        assert gap == "JOB-2027-1000001"  # value burned, never reused
+        assert after == "JOB-2027-1000002"  # identifiers unique, not gapless
+    finally:
+        await engine.dispose()
+
+
+async def test_prompt10_upgrade_initializes_the_code_sequence_above_legacy_codes(
+    fresh_alembic_target: str,
+) -> None:
+    """Legacy job codes survive the upgrade and can never collide with it.
+
+    Seeded at the Prompt 09 revision ``a7c3f5e82b41`` before upgrading to the
+    Prompt 10 head: ``JOB-2025-000042``, ``JOB-2024-000007`` and ``LEGACY-1``
+    (plus the ledger chain's ``TEST-*`` row). After the real upgrade: every
+    legacy record and code is preserved, ``last_activity_at`` stays ``NULL``,
+    the code sequence starts above the highest extracted numeric suffix (42),
+    non-conforming legacy codes are excluded from suffix extraction (the next
+    allocation is 43, not 3), the next generated code collides with nothing,
+    and database uniqueness still rejects a duplicate of a migrated code.
+    """
+    from app.core.db import create_sessionmaker
+    from app.core.uow import UnitOfWork
+    from app.modules.jobs.repository import next_job_code
+
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    downgrade = _alembic("downgrade", PROMPT_10_DOWN_REVISION, database_url=fresh_alembic_target)
+    assert downgrade.returncode == 0, downgrade.stdout + downgrade.stderr
+
+    legacy_codes = ("JOB-2025-000042", "JOB-2024-000007", "LEGACY-1")
+    engine = _scratch_engine(fresh_alembic_target)
+    try:
+        async with engine.begin() as connection:
+            ids = await _seed_ledger_prerequisites(connection)
+            reference = (
+                await connection.execute(
+                    text(
+                        "SELECT employer_id, employer_profile_id, trade_id, state_id, "
+                        "district_id, block_id FROM jobs WHERE id = :job"
+                    ),
+                    {"job": ids["job_id"]},
+                )
+            ).one()
+            rows = {
+                "JOB-2025-000042": ("DATE '2025-03-01'", "DATE '2025-03-03'", 3),
+                "JOB-2024-000007": ("DATE '2024-06-10'", "DATE '2024-06-12'", 3),
+                "LEGACY-1": ("DATE '2023-01-05'", "DATE '2023-01-05'", 1),
+            }
+            for code, (start_sql, end_sql, days) in rows.items():
+                insert_sql = (
+                    f"INSERT INTO jobs (code, employer_id, employer_profile_id, title, "  # noqa: S608
+                    "description, trade_id, job_type, start_date, end_date, start_time, "
+                    "shift_end_time, wage_per_day_paise, days_count, state_id, "
+                    "district_id, block_id, address_text) VALUES (:code, :employer, "
+                    f":profile, 'Legacy', 'legacy', :trade, 'per_day', {start_sql}, "
+                    f"{end_sql}, TIME '09:00', TIME '17:00', 50000, {days}, :state, "
+                    ":district, :block, 'Addr')"
+                )  # fixed test literals only; no user input reaches this SQL
+                await connection.execute(
+                    text(insert_sql),
+                    {
+                        "code": code,
+                        "employer": reference.employer_id,
+                        "profile": reference.employer_profile_id,
+                        "trade": reference.trade_id,
+                        "state": reference.state_id,
+                        "district": reference.district_id,
+                        "block": reference.block_id,
+                    },
+                )
+
+        upgrade = _alembic("upgrade", "head", database_url=fresh_alembic_target)
+        assert upgrade.returncode == 0, upgrade.stdout + upgrade.stderr
+
+        sessions = create_sessionmaker(engine)
+        async with engine.connect() as connection:
+            preserved = (
+                await connection.execute(
+                    text(
+                        "SELECT code, start_date::text, last_activity_at FROM jobs "
+                        "WHERE code = ANY(CAST(:codes AS text[])) ORDER BY code"
+                    ),
+                    {"codes": list(legacy_codes)},
+                )
+            ).all()
+        assert [row.code for row in preserved] == sorted(legacy_codes)
+        assert all(row.last_activity_at is None for row in preserved)
+
+        # The next real allocation: above the extracted suffix 42; the
+        # non-conforming LEGACY-1 did not participate (else it would be 3).
+        async with UnitOfWork(sessions) as uow:
+            next_code = await next_job_code(uow.session, ist_year=2026)
+        assert next_code == "JOB-2026-000043"
+        assert next_code not in legacy_codes
+
+        # Uniqueness remains enforced for the migrated rows.
+        async with engine.connect() as connection:
+            reference = (
+                await connection.execute(
+                    text(
+                        "SELECT employer_id, employer_profile_id, trade_id, state_id, "
+                        "district_id, block_id FROM jobs WHERE code = 'JOB-2025-000042'"
+                    )
+                )
+            ).one()
+        with pytest.raises(Exception) as raised:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    text(
+                        "INSERT INTO jobs (code, employer_id, employer_profile_id, title, "
+                        "description, trade_id, job_type, start_date, end_date, start_time, "
+                        "shift_end_time, wage_per_day_paise, days_count, state_id, "
+                        "district_id, block_id, address_text) VALUES ('JOB-2025-000042', "
+                        ":employer, :profile, 'Dup', 'dup', :trade, 'per_day', "
+                        "DATE '2025-03-01', DATE '2025-03-03', TIME '09:00', TIME '17:00', "
+                        "50000, 3, :state, :district, :block, 'Addr')"
+                    ),
+                    {
+                        "employer": reference.employer_id,
+                        "profile": reference.employer_profile_id,
+                        "trade": reference.trade_id,
+                        "state": reference.state_id,
+                        "district": reference.district_id,
+                        "block": reference.block_id,
+                    },
+                )
+        assert "unique" in str(raised.value).lower()
+    finally:
+        await engine.dispose()

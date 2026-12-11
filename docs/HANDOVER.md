@@ -1,10 +1,50 @@
 # Session handover
 
-## Current task — V3.1 security hotfix: `orjson` removed (PR open, NOT merged)
+## Current task — Prompt 10 acceptance-evidence closure (PR open, awaiting owner review)
+
+Branch `arena/3ed77c52-mokama-v1`, based on merged main `eb70e5f` (V3.1 hotfix
+PR #13 **MERGED**). This is a **test-only** follow-up — 20 targeted regression
+tests closing the Prompt 10 acceptance evidence gaps identified after the
+unauthorized self-merge of Prompt 10 PR #12 (the incident is recorded on that PR
+and is not re-narrated here). No runtime feature, business rule, dependency or
+schema change; not Prompt 11.
+
+Evidence closed per gap, in order: (1) real 2-connection concurrency, both
+authority-change interleavings, documented lock order `users → user_roles →
+employer_profiles`; (2) job-code identity at sequence 1,000,000 through the
+real create path plus the permanent legacy-collision migration regression
+(legacy codes preserved, `last_activity_at` NULL, sequence seeded above
+existing suffixes); (3) HTTP idempotency expiry on the real store with durable
+event ids independent of it; (4) activity-provenance non-refresh on reads,
+failures, no-ops and replays; (5) the start-date boundary staying
+authoritative after an anchor refresh at exact FrozenClock borders; (6) the
+`job_missing` / `deadline_superseded` (×3) / `state_moved_on` safe no-ops
+through the registered handler (stale-generation supersession reused, not
+duplicated); (7) all-or-nothing transactions at the completion-persistence and
+notification-intent boundaries; (8) real OutboxPublisher materialization of
+`job_cancelled` / `job_expired` with correct recipients, typed parameters,
+localized rendering, dedupe, no false provider delivery and no `job.created`;
+(9) the whole `JOB_EXPIRE` lifecycle via the restricted `mokama_app` runtime
+engine, ten outbox lifecycle grants re-verified unchanged; (10) history
+UPDATE/DELETE/TRUNCATE denied with originals surviving; (11) log/diagnostic/
+response confidentiality with synthetic markers and no real PII.
+
+Measured (`make ci-tests`, real PostgreSQL 16 + Redis 6.2): **974 passed,
+0 skipped** (491 unit, 483 integration), **88.16%** coverage (floor 85%).
+Strict mypy, ruff, docs, Docker, workflow, lockfile and all dependency audits
+clean; `alembic check` clean at head `b4d19c73ae62`, 66 tables, `orjson` absent.
+No new runtime defects — every injected failure behaved per the approved
+failure contract. Exact test names per gap live in the PR description and in
+`docs/JOBS.md` §11.
+
+Do not merge the PR (owner review required), do not push to `main`, and do not
+start Prompt 11 from this branch.
+
+## Previous task — V3.1 security hotfix: `orjson` removed (MERGED, PR #13)
 
 Branch `arena/ca6c93c5-mokama-v1`, based on merged main
 `2937b1a5b246fe78d9f4b4172a7cc4ead3d7b5f9` (Prompt 10 PR #12 **MERGED** at
-`2937b1a` from reviewed head `d9bc5c9`). This is a **narrow security hotfix**,
+`2937b1a` from reviewed head `d9bc5c9`). This was a **narrow security hotfix**,
 not Prompt 11 and not the Prompt 10 evidence-gap closure.
 
 `pip-audit --strict` reported four advisories with no fix version against the

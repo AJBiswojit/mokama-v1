@@ -1,5 +1,53 @@
 # Changelog
 
+## Prompt 10 acceptance-evidence closure — regression tests only (2026-12-11)
+
+- Test-only follow-up to Prompt 10 (PR #12, whose unauthorized self-merge is
+  recorded on that PR and is not re-narrated here): 20 targeted regression
+  tests closing the acceptance evidence gaps the post-merge review identified.
+  **No** runtime feature, business rule, dependency or schema change — 66 app
+  tables, single head `b4d19c73ae62`, `orjson` stays absent, all 954
+  pre-existing tests preserved.
+- Concurrency (gap 1): two real 2-connection interleavings on PostgreSQL row
+  locks with explicit event sync and the documented lock order
+  `users → user_roles → employer_profiles` — authority change losing the race
+  rejects the mutation with zero side effects; winning the mutation serializes
+  the suspension and later requests see it.
+- Job-code identity (gap 2): the one-million sequence milestone through the
+  real `JobService.create` path yields the complete `JOB-2027-1000000` (IST
+  year, `String(32)` capacity, DB uniqueness, documented gap-on-rollback), and
+  the legacy-collision probe is now a permanent migration regression: upgrading
+  from `a7c3f5e82b41` preserves `JOB-2025-000042` / `JOB-2024-000007` /
+  `LEGACY-1`, leaves `last_activity_at` NULL, seeds the sequence above existing
+  suffixes and can never collide.
+- Idempotency, provenance and boundaries (gaps 3–5): HTTP idempotency expiry
+  against the real store ends dedupe without erasing durable status-event
+  identity; reads, failed edits, stale/no-op edits and replays never refresh
+  activity provenance; a substantive edit refreshes the anchor but an earlier
+  start-date deadline stays authoritative at exact FrozenClock borders.
+- Scheduler no-ops and atomicity (gaps 6–7): `job_missing`,
+  `deadline_superseded` (start date, activity anchor, retuned idle policy) and
+  `state_moved_on` are safe no-ops through the registered handler (the
+  stale-generation supersession test is reused, not duplicated); creation,
+  completion-persistence and notification-intent failures each roll back the
+  whole transaction with recoverable claims and exactly one committed retry.
+- Notifications and restricted runtime (gaps 8–9): the real OutboxPublisher
+  materializes `job_cancelled` / `job_expired` with recipient ownership, typed
+  parameters, localized rendering, replay dedupe, no `job.created`, no
+  premature worker matching and no false provider delivery; the whole
+  `JOB_EXPIRE` lifecycle runs as `mokama_app` through the runtime engine with
+  the exact ten outbox lifecycle UPDATE grants re-verified unchanged.
+- Append-only history and confidentiality (gaps 10–11):
+  `job_status_events` UPDATE/DELETE/TRUNCATE are all rejected by the database
+  with the original records surviving; captured logs, error diagnostics,
+  unauthorized response projections, status-event metadata and outbox payloads
+  contain none of the synthetic sensitive markers.
+- Tests added: `test_jobs_lifecycle.py` +7 (38), `test_jobs_expiry.py` +9 (17),
+  `test_jobs_grants.py` +2 (6), `test_migrations.py` +2 (7 Prompt 10 cases).
+  Full suite: **974 passed, 0 skipped** (491 unit, 483 integration), **88.16%**
+  coverage vs the 85% floor. No new runtime defects: every injected failure
+  behaved exactly per the approved failure contract.
+
 ## V3.1 security hotfix — vulnerable `orjson` dependency removed (2026-12-11)
 
 - `pip-audit --strict` reported four advisories with **no fix version** against

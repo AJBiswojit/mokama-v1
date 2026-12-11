@@ -8,21 +8,29 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import io
+import json
 import uuid
 from typing import Any
 
 import pytest
 from app.core.config import Settings
-from app.core.uow import UnitOfWork
+from app.core.logging import configure_logging
+from app.core.uow import TransactionSession, UnitOfWork
 from app.db.models.identity import EmployerProfile, UserRoleAssignment
 from app.db.models.jobs import Job, JobStatusEvent
 from app.db.models.trust_ops import ScheduledAction
+from app.modules.jobs.schemas import JobCancel, ReasonCode
 from app.modules.jobs.service import (
+    EmployerNotEligible,
+    JobService,
+    Principal,
     expiry_deadline,
     idle_deadline,
     start_date_deadline,
 )
 from app.modules.reference.seed import run_seed
+from app.modules.reference.settings_service import SettingsService
 from sqlalchemy import select, text
 
 from tests.integration.jobs_support import (
@@ -31,6 +39,7 @@ from tests.integration.jobs_support import (
     client_for,
     headers,
     job_body,
+    job_create_body,
     make_employer,
     make_worker,
     reference_data,
@@ -950,3 +959,758 @@ async def test_concurrent_creation_allocates_unique_codes(
         values = list(codes)
     assert len(set(values)) == 8
     assert all(len(code.split("-")[2]) >= 6 for code in values)
+
+
+# ---------------------------------------------------------------------------
+# Concurrent authorization (Prompt 10 evidence closure)
+# ---------------------------------------------------------------------------
+#
+# Lock ordering actually exercised by every job mutation
+# (``app/modules/jobs/repository.py``): ``users`` -> ``user_roles`` ->
+# ``employer_profiles`` -> ``jobs`` -> the commitment tables ->
+# ``job_status_events`` -> ``scheduled_actions``. The two regressions below
+# establish the authorization linearization boundary - the ``SELECT ... FOR
+# UPDATE`` on the authority rows - with two real connections, real row locks
+# and explicit synchronization. Sequential requests are never presented as
+# evidence of concurrent safety.
+
+
+async def _count(sessionmaker: Any, sql: str, params: dict[str, Any]) -> int:
+    async with UnitOfWork(sessionmaker) as uow:
+        value = await uow.session.scalar(text(sql), params)
+    return int(value or 0)
+
+
+async def _wait_for_lock_wait(sessionmaker: Any, *, budget_seconds: float = 10.0) -> None:
+    """Return once another backend is demonstrably blocked on a PostgreSQL lock.
+
+    The synchronization condition *is* the observable under test (the real lock
+    wait), so this loop ends the moment PostgreSQL reports one and raises if it
+    never appears. It never sleeps for a guessed duration.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + budget_seconds
+    while True:
+        async with UnitOfWork(sessionmaker) as uow:
+            waiting = await uow.session.scalar(
+                text("SELECT count(*) FROM pg_locks WHERE NOT granted AND pid != pg_backend_pid()")
+            )
+        if int(waiting or 0) > 0:
+            return
+        if loop.time() >= deadline:
+            raise AssertionError("expected a PostgreSQL lock wait; none appeared")
+        await asyncio.sleep(0.01)
+
+
+async def test_concurrent_suspension_committing_before_authorization_rejects_the_mutation(
+    sessionmaker: Any,
+    db_engine: Any,
+    truncate_tables: None,
+    test_settings: Settings,
+    frozen_clock: Any,
+) -> None:
+    """Ordering A: the authority change commits first -> the mutation is refused.
+
+    Connection S holds the ``user_roles`` row lock inside an open suspension
+    transaction. Connection M's ``JobService.create`` runs its real authorization
+    chain (``users`` -> ``user_roles`` -> ``employer_profiles``) and blocks on S's
+    row lock - the observed PostgreSQL lock wait. S then commits: M's blocked
+    ``SELECT ... FOR UPDATE`` is served the committed ``role_status='suspended'``
+    and raises ``EmployerNotEligible``.
+
+    Committed outcomes: the suspension is durable and the rejected mutation
+    leaves **nothing** behind - no job row, no status history, no ``jobs_posted``
+    increment, no scheduled action and no outbox row.
+    """
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    user, sess = await make_employer(sessionmaker, now=frozen_clock.now(), refs=refs)
+    service = JobService(sessionmaker, frozen_clock, SettingsService(sessionmaker))
+    principal = Principal(user_id=user, session_id=sess)
+
+    suspension_holds_lock = asyncio.Event()
+    commit_suspension = asyncio.Event()
+
+    async def suspend_while_holding() -> None:
+        async with db_engine.connect() as conn:
+            trans = await conn.begin()
+            await conn.execute(
+                text(
+                    "UPDATE user_roles SET role_status = 'suspended' "
+                    "WHERE user_id = :u AND role = 'employer'"
+                ),
+                {"u": str(user)},
+            )
+            suspension_holds_lock.set()
+            await commit_suspension.wait()
+            await trans.commit()
+
+    async def create_job() -> dict[str, Any]:
+        async with UnitOfWork(sessionmaker) as uow:
+            created = await service.create(
+                uow.session, principal=principal, body=job_create_body(refs)
+            )
+        return created
+
+    suspension = asyncio.create_task(suspend_while_holding())
+    mutation: asyncio.Task[dict[str, Any]] | None = None
+    try:
+        await asyncio.wait_for(suspension_holds_lock.wait(), timeout=10)
+        mutation = asyncio.create_task(create_job())
+        # The mutation is genuinely blocked on the authority row lock - not
+        # merely scheduled behind the suspension task.
+        await _wait_for_lock_wait(sessionmaker)
+        assert not mutation.done()
+    finally:
+        # Always release the open transaction: a failed assertion must never
+        # leave the whole suite wedged behind it.
+        commit_suspension.set()
+        await asyncio.wait_for(suspension, timeout=10)
+    assert mutation is not None
+    with pytest.raises(EmployerNotEligible):
+        await mutation
+
+    assert (
+        await _count(
+            sessionmaker,
+            "SELECT count(*) FROM jobs WHERE employer_id = :u",
+            {"u": str(user)},
+        )
+        == 0
+    )
+    assert await _count(sessionmaker, "SELECT count(*) FROM job_status_events", {}) == 0
+    assert await _count(sessionmaker, "SELECT count(*) FROM scheduled_actions", {}) == 0
+    assert await _count(sessionmaker, "SELECT count(*) FROM outbox_events", {}) == 0
+    async with UnitOfWork(sessionmaker) as uow:
+        profile = (
+            await uow.session.execute(
+                select(EmployerProfile).where(EmployerProfile.user_id == user)
+            )
+        ).scalar_one()
+    assert profile.jobs_posted == 0
+
+
+async def test_mutation_authority_locks_serialize_a_concurrent_suspension(
+    sessionmaker: Any,
+    truncate_tables: None,
+    test_settings: Settings,
+    frozen_clock: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ordering B: the mutation's authority locks win; the suspension waits.
+
+    The mutation holds its ``users`` -> ``user_roles`` -> ``employer_profiles``
+    row locks (its authorization is established) while the suspension's
+    ``UPDATE`` of the ``user_roles`` row blocks on the real row lock - the
+    observed PostgreSQL lock wait - until the mutation commits. Committed
+    outcomes: exactly one complete authorized creation (job, history,
+    ``jobs_posted``, mandatory expiry action) - never a partially authorized
+    mutation - and then the suspension commits; the next request observes it
+    and is refused.
+    """
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    user, sess = await make_employer(sessionmaker, now=frozen_clock.now(), refs=refs)
+    service = JobService(sessionmaker, frozen_clock, SettingsService(sessionmaker))
+    principal = Principal(user_id=user, session_id=sess)
+
+    authority_locked = asyncio.Event()
+    release_mutation = asyncio.Event()
+    real_authorize = JobService._authorize_employer
+
+    async def gated_authorize(
+        self: JobService, session: TransactionSession, user_id: uuid.UUID
+    ) -> Any:
+        profile = await real_authorize(self, session, user_id)
+        authority_locked.set()
+        await release_mutation.wait()
+        return profile
+
+    monkeypatch.setattr(JobService, "_authorize_employer", gated_authorize)
+
+    async def create_job() -> dict[str, Any]:
+        async with UnitOfWork(sessionmaker) as uow:
+            created = await service.create(
+                uow.session, principal=principal, body=job_create_body(refs)
+            )
+        return created
+
+    async def suspend() -> None:
+        async with UnitOfWork(sessionmaker) as uow:
+            await uow.session.execute(
+                text(
+                    "UPDATE user_roles SET role_status = 'suspended' "
+                    "WHERE user_id = :u AND role = 'employer'"
+                ),
+                {"u": str(user)},
+            )
+
+    mutation = asyncio.create_task(create_job())
+    suspension: asyncio.Task[None] | None = None
+    created: dict[str, Any] | None = None
+    try:
+        await asyncio.wait_for(authority_locked.wait(), timeout=10)
+        suspension = asyncio.create_task(suspend())
+        await _wait_for_lock_wait(sessionmaker)
+        assert not suspension.done()
+        release_mutation.set()
+        created = await asyncio.wait_for(mutation, timeout=10)
+    finally:
+        release_mutation.set()
+        await asyncio.gather(mutation, return_exceptions=True)
+        if suspension is not None:
+            await asyncio.gather(suspension, return_exceptions=True)
+    assert created is not None
+
+    job_id = created["job"]["id"]
+    assert created["job"]["status"] == "OPEN"
+    assert await _count(sessionmaker, "SELECT count(*) FROM jobs WHERE id = :j", {"j": job_id}) == 1
+    assert (
+        await _count(
+            sessionmaker,
+            "SELECT count(*) FROM job_status_events WHERE job_id = :j",
+            {"j": job_id},
+        )
+        == 1
+    )
+    assert (
+        await _count(
+            sessionmaker,
+            "SELECT count(*) FROM scheduled_actions WHERE entity_id = :j AND status = 'pending'",
+            {"j": job_id},
+        )
+        == 1
+    )
+    async with UnitOfWork(sessionmaker) as uow:
+        profile = (
+            await uow.session.execute(
+                select(EmployerProfile).where(EmployerProfile.user_id == user)
+            )
+        ).scalar_one()
+    assert profile.jobs_posted == 1
+
+    # The suspension committed after the serialized mutation; every later
+    # request observes the committed authority change.
+    with pytest.raises(EmployerNotEligible):
+        async with UnitOfWork(sessionmaker) as uow:
+            await service.create(
+                uow.session,
+                principal=principal,
+                body=job_create_body(refs, title="A later attempt after suspension"),
+            )
+
+
+# ---------------------------------------------------------------------------
+# HTTP idempotency expiry (Prompt 10 evidence closure)
+# ---------------------------------------------------------------------------
+
+
+async def test_idempotency_expiry_ends_dedupe_without_erasing_durable_identity(
+    sessionmaker: Any, truncate_tables: None, test_settings: Settings, frozen_clock: Any
+) -> None:
+    """HTTP dedupe is a replay window, not permanent creation deduplication.
+
+    In-window behaviour (a replay returns the same job, a conflicting body is
+    ``409``) is established by
+    ``test_http_idempotency_replay_returns_the_same_job_and_conflict_on_change``.
+    This regression crosses the actual ``IDEMPOTENCY_TTL_SECONDS`` boundary: the
+    real store sweeps the expired completed record through its real expiration
+    mechanism, and the same key may then start a *new* logical creation with its
+    own job, code, history row, counter bump and expiry action. The first job's
+    durable evidence (code, ``create:v1`` occurrence identity) survives the
+    sweep untouched: the two identity systems are independent. No permanent
+    creation deduplication is claimed or introduced.
+    """
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    settings = app_settings(test_settings)
+    app_ = __import__("app.main", fromlist=["create_app"]).create_app(settings, clock=frozen_clock)
+    user, sess = await make_employer(sessionmaker, now=frozen_clock.now(), refs=refs)
+    body = job_body(refs)
+    async with app_.router.lifespan_context(app_), client_for(app_) as client:
+        first = await client.post(
+            CREATE,
+            json=body,
+            headers={
+                **headers(settings, user, sess, frozen_clock),
+                "Idempotency-Key": "ttl-expiry-0001",
+            },
+        )
+        assert first.status_code == 201, first.text
+        job_one = first.json()["job"]
+        replay = await client.post(
+            CREATE,
+            json=body,
+            headers={
+                **headers(settings, user, sess, frozen_clock),
+                "Idempotency-Key": "ttl-expiry-0001",
+            },
+        )
+        assert replay.status_code == 201
+        assert replay.json()["job"]["id"] == job_one["id"]
+
+        # Cross the real replay TTL and run the actual expiration mechanism.
+        frozen_clock.advance(seconds=test_settings.idempotency_ttl_seconds + 60)
+        store = app_.state.idempotency_store
+        async with UnitOfWork(sessionmaker) as uow:
+            swept = await store.sweep_expired(uow.session)
+        assert swept == 1
+
+        # A fresh auth session and access token for the new instant: the old
+        # ones are legitimately expired by now, which is unrelated to dedupe.
+        session_id = uuid.uuid4()
+        await add_auth_session(sessionmaker, user, session_id, frozen_clock.now())
+        second = await client.post(
+            CREATE,
+            json=body,
+            headers={
+                **headers(settings, user, session_id, frozen_clock),
+                "Idempotency-Key": "ttl-expiry-0001",
+            },
+        )
+        assert second.status_code == 201, second.text
+        job_two = second.json()["job"]
+
+    assert job_two["id"] != job_one["id"]
+    assert job_two["code"] != job_one["code"]
+
+    # The new accepted logical creation has its own complete, consistent effect
+    # set...
+    assert (
+        await _count(
+            sessionmaker, "SELECT count(*) FROM jobs WHERE employer_id = :u", {"u": str(user)}
+        )
+        == 2
+    )
+    assert (
+        await _count(
+            sessionmaker,
+            "SELECT count(*) FROM job_status_events WHERE job_id = :j",
+            {"j": job_two["id"]},
+        )
+        == 1
+    )
+    assert (
+        await _count(
+            sessionmaker,
+            "SELECT count(*) FROM scheduled_actions WHERE entity_id = :j AND status = 'pending'",
+            {"j": job_two["id"]},
+        )
+        == 1
+    )
+    async with UnitOfWork(sessionmaker) as uow:
+        profile = (
+            await uow.session.execute(
+                select(EmployerProfile).where(EmployerProfile.user_id == user)
+            )
+        ).scalar_one()
+    assert profile.jobs_posted == 2
+
+    # ...while the durable status-event identities of BOTH jobs survive the
+    # HTTP record's expiration independently.
+    events = await _events(sessionmaker, job_one["id"])
+    assert [e.occurrence_key for e in events] == [f"job:{job_one['id']}:create:v1"]
+    events_two = await _events(sessionmaker, job_two["id"])
+    assert [e.occurrence_key for e in events_two] == [f"job:{job_two['id']}:create:v1"]
+
+
+# ---------------------------------------------------------------------------
+# Activity provenance (Prompt 10 evidence closure)
+# ---------------------------------------------------------------------------
+
+
+async def test_reads_failed_edits_and_replays_do_not_refresh_activity_provenance(
+    sessionmaker: Any, truncate_tables: None, test_settings: Settings, frozen_clock: Any
+) -> None:
+    """Only a substantive authorized edit refreshes the inactivity anchor.
+
+    GET job detail, the employer listing, a rejected validation, a stale-version
+    conflict, a no-op edit and an idempotent replay must leave the *persisted*
+    ``last_activity_at``, the authoritative deadline and the expiry-action
+    identity untouched. Every phase is verified on the stored rows, never only
+    on the response. (Creation initializes the provenance; a substantive edit
+    refreshing it is covered by
+    ``test_idle_bound_refreshed_by_a_substantive_edit``.)
+    """
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    settings = app_settings(test_settings)
+    app_ = __import__("app.main", fromlist=["create_app"]).create_app(settings, clock=frozen_clock)
+    user, sess = await make_employer(sessionmaker, now=frozen_clock.now(), refs=refs)
+    auth = headers(settings, user, sess, frozen_clock)
+
+    async def snapshot() -> tuple[Any, ...]:
+        job = await _job_row(sessionmaker, job_id)
+        actions = await _actions(sessionmaker, job_id)
+        events = await _events(sessionmaker, job_id)
+        return (
+            job.last_activity_at,
+            job.version,
+            job.updated_at,
+            [(a.id, a.generation, a.run_at, dict(a.payload or {})) for a in actions],
+            [e.occurrence_key for e in events],
+        )
+
+    async with app_.router.lifespan_context(app_), client_for(app_) as client:
+        created = await client.post(
+            CREATE,
+            json=job_body(refs),
+            headers={**auth, "Idempotency-Key": "prov-create"},
+        )
+        assert created.status_code == 201, created.text
+        job_id = created.json()["job"]["id"]
+
+        baseline = await snapshot()
+        assert baseline[0] is not None  # creation initialized the provenance
+
+        frozen_clock.advance(seconds=2 * 3600)
+        # The access token is short-lived by design; re-mint it for the new
+        # instant (the auth session row itself is still valid).
+        auth = headers(settings, user, sess, frozen_clock)
+        detail = await client.get(f"/api/v1/jobs/{job_id}", headers=auth)
+        assert detail.status_code == 200
+        listing = await client.get("/api/v1/me/jobs", headers=auth)
+        assert listing.status_code == 200
+        assert await snapshot() == baseline
+
+        invalid = await client.patch(
+            f"/api/v1/jobs/{job_id}",
+            json={"expected_version": 1, "wage_per_day_paise": 1_500_001},
+            headers={**auth, "Idempotency-Key": "prov-invalid"},
+        )
+        assert invalid.status_code == 422
+        assert await snapshot() == baseline
+
+        stale = await client.patch(
+            f"/api/v1/jobs/{job_id}",
+            json={"expected_version": 99, "title": "Stale-version attempt"},
+            headers={**auth, "Idempotency-Key": "prov-stale"},
+        )
+        assert stale.status_code == 409
+        assert await snapshot() == baseline
+
+        noop = await client.patch(
+            f"/api/v1/jobs/{job_id}",
+            json={"expected_version": 1, "title": "Boundary wall repair"},
+            headers={**auth, "Idempotency-Key": "prov-noop"},
+        )
+        assert noop.status_code == 200
+        assert noop.json()["changed_fields"] == []
+        assert await snapshot() == baseline
+
+        replay = await client.post(
+            CREATE,
+            json=job_body(refs),
+            headers={**auth, "Idempotency-Key": "prov-create"},
+        )
+        assert replay.status_code == 201
+        assert replay.json()["job"]["id"] == job_id
+        assert await snapshot() == baseline
+
+
+# ---------------------------------------------------------------------------
+# Atomic transaction failure injection (Prompt 10 evidence closure)
+# ---------------------------------------------------------------------------
+
+
+async def test_creation_rolls_back_completely_when_expiry_scheduling_fails(
+    sessionmaker: Any,
+    truncate_tables: None,
+    test_settings: Settings,
+    frozen_clock: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failure of the mandatory ``JOB_EXPIRE`` scheduling rolls creation back whole.
+
+    Injected at the scheduler boundary; whenever the injection is disarmed the
+    real scheduler service runs. Committed-state evidence: after the rolled-back
+    attempt there is no job, no history, no ``jobs_posted`` increment, no
+    scheduled action and no outbox row - and the next attempt produces the
+    complete effect set exactly once.
+    """
+    from app.modules.scheduler import service as scheduler_service
+
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    user, sess = await make_employer(sessionmaker, now=frozen_clock.now(), refs=refs)
+    service = JobService(sessionmaker, frozen_clock, SettingsService(sessionmaker))
+    principal = Principal(user_id=user, session_id=sess)
+
+    real_schedule = scheduler_service.schedule
+    armed = {"on": True}
+
+    async def flaky_schedule(*args: Any, **kwargs: Any) -> Any:
+        if armed["on"]:
+            raise RuntimeError("injected mandatory-scheduling failure")
+        return await real_schedule(*args, **kwargs)
+
+    monkeypatch.setattr(scheduler_service, "schedule", flaky_schedule)
+
+    with pytest.raises(RuntimeError, match="injected"):
+        async with UnitOfWork(sessionmaker) as uow:
+            await service.create(uow.session, principal=principal, body=job_create_body(refs))
+
+    assert (
+        await _count(
+            sessionmaker, "SELECT count(*) FROM jobs WHERE employer_id = :u", {"u": str(user)}
+        )
+        == 0
+    )
+    assert await _count(sessionmaker, "SELECT count(*) FROM job_status_events", {}) == 0
+    assert await _count(sessionmaker, "SELECT count(*) FROM scheduled_actions", {}) == 0
+    assert await _count(sessionmaker, "SELECT count(*) FROM outbox_events", {}) == 0
+    async with UnitOfWork(sessionmaker) as uow:
+        profile = (
+            await uow.session.execute(
+                select(EmployerProfile).where(EmployerProfile.user_id == user)
+            )
+        ).scalar_one()
+    assert profile.jobs_posted == 0
+
+    armed["on"] = False
+    async with UnitOfWork(sessionmaker) as uow:
+        created = await service.create(uow.session, principal=principal, body=job_create_body(refs))
+    job_id = created["job"]["id"]
+    assert (
+        await _count(
+            sessionmaker, "SELECT count(*) FROM job_status_events WHERE job_id = :j", {"j": job_id}
+        )
+        == 1
+    )
+    assert (
+        await _count(
+            sessionmaker,
+            "SELECT count(*) FROM scheduled_actions WHERE entity_id = :j AND status = 'pending'",
+            {"j": job_id},
+        )
+        == 1
+    )
+    async with UnitOfWork(sessionmaker) as uow:
+        profile = (
+            await uow.session.execute(
+                select(EmployerProfile).where(EmployerProfile.user_id == user)
+            )
+        ).scalar_one()
+    assert profile.jobs_posted == 1
+
+
+async def test_cancellation_rolls_back_when_the_notification_intent_fails(
+    sessionmaker: Any,
+    truncate_tables: None,
+    test_settings: Settings,
+    frozen_clock: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ``job.cancelled`` outbox intent is mandatory: without it nothing commits.
+
+    Injected at the intent-write boundary (the real ``_enqueue_cancellation``
+    runs whenever the injection is disarmed). Committed-state evidence: the job
+    stays ``OPEN`` at v1, history still holds only the creation row, the expiry
+    action is still pending and no outbox row exists; the retried cancellation
+    then commits the transition and its intent together.
+    """
+    import app.modules.jobs.service as jobs_service_module
+
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    user, sess = await make_employer(sessionmaker, now=frozen_clock.now(), refs=refs)
+    service = JobService(sessionmaker, frozen_clock, SettingsService(sessionmaker))
+    principal = Principal(user_id=user, session_id=sess)
+    async with UnitOfWork(sessionmaker) as uow:
+        created = await service.create(uow.session, principal=principal, body=job_create_body(refs))
+    job_id = uuid.UUID(created["job"]["id"])
+
+    real_enqueue = jobs_service_module._enqueue_cancellation
+    armed = {"on": True}
+
+    def flaky_enqueue(*args: Any, **kwargs: Any) -> None:
+        if armed["on"]:
+            raise RuntimeError("injected notification-intent failure")
+        real_enqueue(*args, **kwargs)
+
+    monkeypatch.setattr(jobs_service_module, "_enqueue_cancellation", flaky_enqueue)
+
+    with pytest.raises(RuntimeError, match="injected"):
+        async with UnitOfWork(sessionmaker) as uow:
+            await service.cancel(
+                uow.session,
+                principal=principal,
+                job_id=job_id,
+                body=JobCancel(reason_code=ReasonCode.PLANS_CHANGED),
+            )
+
+    job = await _job_row(sessionmaker, str(job_id))
+    assert job.status == "OPEN"
+    assert job.version == 1
+    assert [e.to_status for e in await _events(sessionmaker, str(job_id))] == ["OPEN"]
+    assert (
+        await _count(
+            sessionmaker,
+            "SELECT count(*) FROM scheduled_actions WHERE entity_id = :j AND status = 'pending'",
+            {"j": str(job_id)},
+        )
+        == 1
+    )
+    assert await _count(sessionmaker, "SELECT count(*) FROM outbox_events", {}) == 0
+
+    armed["on"] = False
+    async with UnitOfWork(sessionmaker) as uow:
+        cancelled = await service.cancel(
+            uow.session,
+            principal=principal,
+            job_id=job_id,
+            body=JobCancel(reason_code=ReasonCode.PLANS_CHANGED),
+        )
+    assert cancelled["job"]["status"] == "CANCELLED"
+    assert (
+        await _count(
+            sessionmaker,
+            "SELECT count(*) FROM outbox_events WHERE event_type = 'job.cancelled' "
+            "AND aggregate_id = :j",
+            {"j": str(job_id)},
+        )
+        == 1
+    )
+
+
+# ---------------------------------------------------------------------------
+# Log and diagnostic confidentiality (Prompt 10 evidence closure)
+# ---------------------------------------------------------------------------
+
+
+async def test_job_management_emits_no_private_data_in_logs_or_diagnostics(
+    sessionmaker: Any, truncate_tables: None, test_settings: Settings, frozen_clock: Any
+) -> None:
+    """Real job-management paths leak no private data into any observable.
+
+    Five representative flows run through the real ASGI app - valid creation,
+    two rejected validations (service-level and schema-level), unauthorized
+    access (cross-employer and worker), an edit and a cancellation - with
+    distinctive synthetic markers in the private fields. The *actual* shared
+    logging pipeline (structlog processors, masking, the error-handling
+    ``app_error`` diagnostics) is captured to a real stream, and the markers are
+    verified absent from the emitted structured logs, the error diagnostics, the
+    unauthorized response projections, the status-event metadata and the outbox
+    payloads. No real personal information is used.
+    """
+    addr_marker = "SECRET-ADDRESS-MARKER-9d2f6a"
+    desc_marker = "SECRET-DESCRIPTION-MARKER-9d2f6a"
+    phone = "+919800001234"
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    settings = app_settings(test_settings)
+    app_ = __import__("app.main", fromlist=["create_app"]).create_app(settings, clock=frozen_clock)
+    buffer = io.StringIO()
+    # Configure AFTER create_app: the factory re-installs the root handler, and
+    # from here on every emitted record - middleware, error handlers, shared
+    # services - is rendered through the real pipeline into the buffer.
+    configure_logging(settings, stream=buffer)
+
+    user, sess = await make_employer(sessionmaker, now=frozen_clock.now(), refs=refs, phone=phone)
+    outsider, outsider_sess = await make_employer(sessionmaker, now=frozen_clock.now(), refs=refs)
+    worker = await make_worker(sessionmaker, now=frozen_clock.now(), refs=refs)
+    auth = headers(settings, user, sess, frozen_clock)
+    body = job_body(
+        refs,
+        title="Confidentiality probe job",
+        description=f"Dig a soak pit near the school. {desc_marker}",
+        address_text=f"Plot 7, secret lane. {addr_marker}",
+    )
+
+    async with app_.router.lifespan_context(app_), client_for(app_) as client:
+        created = await client.post(
+            CREATE,
+            json=body,
+            headers={**auth, "Idempotency-Key": "confidential-create-1"},
+        )
+        assert created.status_code == 201, created.text
+        job_id = created.json()["job"]["id"]
+        # The owner legitimately sees the address in their own projection.
+        assert addr_marker in created.text
+
+        rejected = await client.patch(
+            f"/api/v1/jobs/{job_id}",
+            json={
+                "expected_version": 1,
+                "wage_per_day_paise": 1_500_001,
+                "address_text": f"Changed address. {addr_marker}",
+            },
+            headers={**auth, "Idempotency-Key": "confidential-reject-1"},
+        )
+        assert rejected.status_code == 422
+        assert addr_marker not in rejected.text and desc_marker not in rejected.text
+
+        schema_rejected = await client.post(
+            CREATE,
+            json={**body, "title": "abcd"},
+            headers={**auth, "Idempotency-Key": "confidential-reject-2"},
+        )
+        assert schema_rejected.status_code == 422
+        assert (
+            addr_marker not in schema_rejected.text
+            and desc_marker not in schema_rejected.text
+            and phone not in schema_rejected.text
+        )
+
+        # Unauthorized projections: a competing employer sees only the
+        # indistinguishable 404 envelope; a worker sees the masked projection
+        # without the private address.
+        outsider_headers = headers(settings, outsider, outsider_sess, frozen_clock)
+        cross = await client.get(f"/api/v1/jobs/{job_id}", headers=outsider_headers)
+        assert cross.status_code == 404
+        assert addr_marker not in cross.text
+        cross_edit = await client.patch(
+            f"/api/v1/jobs/{job_id}",
+            json={"expected_version": 1, "title": "Hijack attempt"},
+            headers={**outsider_headers, "Idempotency-Key": "confidential-cross-1"},
+        )
+        assert cross_edit.status_code == 404
+        assert addr_marker not in cross_edit.text
+
+        worker_session = uuid.uuid4()
+        await add_auth_session(sessionmaker, worker, worker_session, frozen_clock.now())
+        worker_headers = headers(settings, worker, worker_session, frozen_clock)
+        worker_view = await client.get(f"/api/v1/jobs/{job_id}", headers=worker_headers)
+        assert worker_view.status_code == 200
+        assert addr_marker not in worker_view.text
+
+        edited = await client.patch(
+            f"/api/v1/jobs/{job_id}",
+            json={"expected_version": 1, "title": "Confidentiality probe job v2"},
+            headers={**auth, "Idempotency-Key": "confidential-edit-1"},
+        )
+        assert edited.status_code == 200, edited.text
+
+        cancelled = await client.post(
+            f"/api/v1/jobs/{job_id}/cancel",
+            json={"reason_code": "entered_in_error"},
+            headers={**auth, "Idempotency-Key": "confidential-cancel-1"},
+        )
+        assert cancelled.status_code == 200, cancelled.text
+
+    output = buffer.getvalue()
+    assert output.strip(), "the real pipeline must have emitted records"
+    for marker in (addr_marker, desc_marker, phone.lstrip("+"), "9800001234"):
+        assert marker not in output, f"{marker} reached the structured log"
+
+    # Status-event metadata and outbox payloads carry provenance, never the
+    # private fields.
+    async with UnitOfWork(sessionmaker) as uow:
+        metas = (
+            await uow.session.execute(
+                text("SELECT coalesce(meta::text, '') FROM job_status_events WHERE job_id = :j"),
+                {"j": job_id},
+            )
+        ).scalars()
+        payloads = (
+            await uow.session.execute(
+                text("SELECT payload::text FROM outbox_events WHERE aggregate_id = :j"),
+                {"j": job_id},
+            )
+        ).scalars()
+    meta_list = list(metas)
+    payload_list = list(payloads)
+    for blob in meta_list + payload_list:
+        assert addr_marker not in blob and desc_marker not in blob
+    assert payload_list, "the cancellation must have produced its outbox intent"
+    assert all(set(json.loads(p)) <= {"user_id", "job_id", "origin"} for p in payload_list)
