@@ -674,12 +674,13 @@ async def test_unsupported_actions_fail_observably(
     sessionmaker: Any, test_settings: Any, truncate_tables: None, frozen_clock: Any
 ) -> None:
     # Scheduling an unimplemented production action is refused up front.
+    # FUNDING_WINDOW_EXPIRE is owned by Prompt 14 and stays unregistered.
     async with UnitOfWork(sessionmaker) as uow:
         with pytest.raises(UnsupportedActionError):
             await service.schedule(
                 uow.session,
-                action_type="REQUEST_EXPIRE",
-                entity_type="job_request",
+                action_type="FUNDING_WINDOW_EXPIRE",
+                entity_type="funding_obligation",
                 entity_id=uuid.uuid4(),
                 run_at=DUE,
             )
@@ -687,9 +688,9 @@ async def test_unsupported_actions_fail_observably(
     async with UnitOfWork(sessionmaker) as uow:
         inserted = await repository.insert_action(
             uow.session,
-            logical_key="REQUEST_EXPIRE:job_request:x:v1",
-            action_type="REQUEST_EXPIRE",
-            entity_type="job_request",
+            logical_key="FUNDING_WINDOW_EXPIRE:funding_obligation:x:v1",
+            action_type="FUNDING_WINDOW_EXPIRE",
+            entity_type="funding_obligation",
             entity_id=uuid.uuid4(),
             generation=1,
             run_at=DUE,

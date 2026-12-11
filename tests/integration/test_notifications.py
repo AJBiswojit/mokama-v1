@@ -135,11 +135,15 @@ async def test_catalogue_channel_policy_and_inbox_service(
     validate_catalogue_completeness()
     # Prompt 09 adds the admin-only scheduler_action_failed alert type; Prompt 10
     # adds job_expired (job_cancelled already existed and is now reason-aware);
-    # Prompt 11 adds the batched interest_batch_summary.
-    assert len(REQUIRED_TYPES) == 42
-    # 44 Prompt 07 templates + honour_appeal_decided (08) +
-    # scheduler_action_failed (09) + job_expired (10) + interest_batch_summary (11).
-    assert len(ALL_TYPES) == 48
+    # Prompt 11 adds the batched interest_batch_summary; Prompt 12 adds the
+    # request/booking lifecycle notices: four request outcomes plus the two
+    # notices withdrawal and reopening need (request_withdrawn, job_reopened).
+    assert len(REQUIRED_TYPES) == 44
+    # 44 required messages + the six optional/admin-only types:
+    # honour_appeal_decided, profile_change_decided, recovery_completed,
+    # recovery_old_phone_notice, recovery_review_rejected,
+    # verification_document_decided.
+    assert len(ALL_TYPES) == 50
     assert render_template("account_approved", "xx", {"role": "worker"}).language == "en"
     assert "worker" in render_template("account_approved", "en", {"role": "worker"}).body
     with pytest.raises(ValueError):
