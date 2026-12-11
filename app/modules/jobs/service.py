@@ -46,6 +46,7 @@ from app.core.errors import (
     ValidationFailed,
 )
 from app.core.uow import TransactionSession
+from app.db.models.enums import JobStatus
 from app.db.models.jobs import Job, JobStatusEvent
 from app.db.models.trust_ops import OutboxEvent
 from app.modules.jobs import masking
@@ -721,10 +722,16 @@ class JobService:
             )
         await self._authorize_employer(session, principal.user_id)
         job = await self._owned_job(session, job_id=job_id, user_id=principal.user_id)
-        if job.status != OPEN:
+        if job.status not in {OPEN, JobStatus.REQUEST_PENDING.value}:
             raise InvalidStateTransition(
                 details={"reason": "job_not_open", "current_status": job.status}
             )
+        if job.status == JobStatus.REQUEST_PENDING.value:
+            # Prompt 12: a listing with one *unaccepted* offer may still be
+            # cancelled by its owner. The withdrawal and the job transition are
+            # one transaction, so the worker never sees an offer on a dead
+            # listing and no pending request outlives the job it belongs to.
+            await self._withdraw_pending_requests(session, job=job, now=now)
         await self._require_no_commitment(session, job_id, for_edit=False)
 
         previous_status = job.status
@@ -750,6 +757,46 @@ class JobService:
         await self._cancel_scheduled_actions(session, job=job, now=now)
         _enqueue_cancellation(session, job=job, now=now, origin="employer")
         return {"job": masking.project(job, audience=masking.Audience.OWNER, now=now)}
+
+    async def _withdraw_pending_requests(
+        self, session: TransactionSession, *, job: Job, now: dt.datetime
+    ) -> None:
+        """Withdraw the listing's pending offer(s) as part of its cancellation.
+
+        The lifecycle rule is Prompt 12's: a request is withdrawn, its expiry
+        generation is retired and the worker is told. Committing this inside the
+        cancellation transaction is the only ordering that cannot leave an
+        actionable offer pointing at a cancelled listing.
+        """
+        from app.modules.requests import repository as request_repository
+        from app.modules.requests.service import RequestService
+
+        # The payment mode is irrelevant here: only withdrawal, its timer and its
+        # notification are applied, and no offer is created.
+        requests_service = RequestService(
+            None, self.clock, self.settings, deployment_payment_mode="RECORD_ONLY"
+        )
+        for request in await request_repository.pending_requests(session, job.id):
+            request.status = "WITHDRAWN"
+            request.updated_at = now
+            await session.flush()
+            await requests_service._cancel_expiry(
+                session, request_id=request.id, now=now, reason="job_cancelled"
+            )
+            requests_service._enqueue(
+                session,
+                event_key=f"request.withdrawn:{request.id}",
+                event_type="request.withdrawn",
+                aggregate_type="job_request",
+                aggregate_id=request.id,
+                payload={
+                    "user_id": str(request.worker_id),
+                    "request_id": str(request.id),
+                    "job_id": str(job.id),
+                    "role": "worker",
+                },
+                now=now,
+            )
 
     async def _cancel_scheduled_actions(
         self, session: TransactionSession, *, job: Job, now: dt.datetime
