@@ -712,17 +712,16 @@ class DiscoveryService:
         else:
             existing.status = INTEREST_ACTIVE
             existing.updated_at = now
-        session.raw.add(
-            JobInterestEvent(
-                job_id=job_id,
-                worker_id=worker_user_id,
-                from_status=from_status,
-                to_status=INTEREST_ACTIVE,
-                created_at=now,
-            )
+        occurrence = JobInterestEvent(
+            job_id=job_id,
+            worker_id=worker_user_id,
+            from_status=from_status,
+            to_status=INTEREST_ACTIVE,
+            created_at=now,
         )
+        session.raw.add(occurrence)
         await session.flush()
-        await self._apply_interest_batching(session, job=job, now=now)
+        await self._apply_interest_batching(session, job=job, occurrence=occurrence, now=now)
         return self._interest_ack(job, worker, status=INTEREST_ACTIVE, now=now)
 
     async def withdraw_interest(
@@ -772,9 +771,22 @@ class DiscoveryService:
 
     # -- batching ----------------------------------------------------------
     async def _apply_interest_batching(
-        self, session: TransactionSession, *, job: Job, now: dt.datetime
+        self,
+        session: TransactionSession,
+        *,
+        job: Job,
+        occurrence: JobInterestEvent,
+        now: dt.datetime,
     ) -> None:
-        """Publish individual intents and schedule the window summary (U-10)."""
+        """Publish individual intents and schedule the window summary (U-10).
+
+        ``occurrence`` is the activation this call is publishing, passed in
+        explicitly rather than inferred from row order. Window rows share the
+        transaction's clock reading, and the tie-break on ``id`` is a random
+        UUID, so "the last row" is not reliably the row just written — inferring
+        it would alert the wrong worker and collide on the outbox event key
+        (D-11-16).
+        """
         start_floor = now - dt.timedelta(seconds=INTEREST_BATCH_WINDOW_SECONDS)
         recent = await repository.window_activation_events(
             session,
@@ -786,14 +798,19 @@ class DiscoveryService:
         if not windows:
             return
         window_start, events = windows[-1]
-        current = events[-1]
-        firsts: dict[uuid.UUID, JobInterestEvent] = {}
-        for event in events:
-            firsts.setdefault(event.worker_id, event)
-        if firsts.get(current.worker_id) is not current:
-            # Same-window reactivation: quota may consume, no duplicate alert.
+        current = occurrence
+        # Positional arrival rank is *not* used: rows written by one transaction
+        # share its clock reading and tie-break on a random UUID, so "index of
+        # this worker in the ordered list" is arbitrary and could emit a fourth
+        # individual alert while never scheduling the summary (D-11-16).
+        # Arrivals are serialized by the job row lock, so the honest, wholly
+        # order-independent rank is "how many *other* distinct workers have
+        # already activated in this window, plus one".
+        if sum(1 for event in events if event.worker_id == current.worker_id) > 1:
+            # Same-window reactivation: quota may consume, but the employer has
+            # already been alerted about this worker in this window.
             return
-        rank = list(firsts).index(current.worker_id) + 1
+        rank = len({event.worker_id for event in events} - {current.worker_id}) + 1
         if rank <= INDIVIDUAL_ALERT_LIMIT:
             epoch = int(window_start.timestamp())
             session.raw.add(
