@@ -50,6 +50,12 @@ EVENT_NOTIFICATION_TYPES: dict[str, str] = {
     # delivered as an employer-initiated cancellation.
     "job.cancelled": "job_cancelled",
     "job.expired": "job_expired",
+    # Prompt 11 discovery: per-recipient blast intent, individual interest
+    # intent and the delayed batched summary are distinct durable occurrences
+    # with distinct event identities.
+    "match_blast.new_job": "match_blast_new_job",
+    "interest.received": "interest_received",
+    "interest.batch_summary": "interest_batch_summary",
 }
 EVENT_FIELDS: dict[str, frozenset[str]] = {
     "account_approved": frozenset({"user_id", "role", "state", "language"}),
@@ -63,6 +69,9 @@ EVENT_FIELDS: dict[str, frozenset[str]] = {
     "honour.appeal_decided": frozenset({"user_id", "role", "state", "language"}),
     "job.cancelled": frozenset({"user_id", "job_id", "origin"}),
     "job.expired": frozenset({"user_id", "job_id", "origin"}),
+    "match_blast.new_job": frozenset({"user_id", "job_id"}),
+    "interest.received": frozenset({"user_id", "job_id"}),
+    "interest.batch_summary": frozenset({"user_id", "job_id", "count"}),
 }
 
 

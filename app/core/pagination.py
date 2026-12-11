@@ -50,7 +50,20 @@ CURSOR_VERSION = 1
 SORT_CREATED_DESC = "-created_at"
 SORT_CREATED_ASC = "created_at"
 SORT_NOTIFICATION_STREAM = "notification_stream_seq"
-SUPPORTED_SORTS: frozenset[str] = frozenset({SORT_CREATED_DESC, SORT_CREATED_ASC})
+#: Prompt 11: score DESC, then the carrier timestamp (``updated_at``) DESC, then
+#: row id ASC. The numeric score travels in the signed payload (``n``).
+SORT_SCORE_UPDATED_DESC = "-score_updated_at"
+#: Prompt 11 worker feed: ``created_at`` DESC, then the signed numeric proximity
+#: factor DESC, then row id ASC.
+SORT_CREATED_PROXIMITY_DESC = "-created_at_proximity"
+SUPPORTED_SORTS: frozenset[str] = frozenset(
+    {
+        SORT_CREATED_DESC,
+        SORT_CREATED_ASC,
+        SORT_SCORE_UPDATED_DESC,
+        SORT_CREATED_PROXIMITY_DESC,
+    }
+)
 
 #: A cursor longer than this is not one we produced; reject before decoding.
 MAX_CURSOR_LENGTH = 512
@@ -94,6 +107,9 @@ class Cursor:
     sort: str
     expires_at: dt.datetime
     version: int = CURSOR_VERSION
+    #: Optional third sort key (Prompt 11 score/proximity orderings). Signed
+    #: like every other payload field; ``None`` for legacy two-key listings.
+    numeric: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,23 +160,32 @@ class CursorCodec:
         filters: dict[str, Any] | None = None,
         now: dt.datetime,
         caller: str | None = None,
+        numeric: float | None = None,
     ) -> str:
         """Mint a cursor positioned after ``(created_at, row_id)``.
 
         Pass ``caller`` (the authenticated principal, or the anonymous scope) for
         any listing whose rows are caller-dependent, so the cursor cannot be
-        reused by a different caller.
+        reused by a different caller. ``numeric`` carries the third sort key for
+        the score/proximity orderings; it is optional and absent from legacy
+        two-key payloads.
         """
         if sort not in SUPPORTED_SORTS:
             raise ValueError(f"unsupported sort for cursor pagination: {sort!r}")
         if created_at.tzinfo is None:
             raise ValueError("cursor timestamps must be timezone-aware")
+        if numeric is not None and (
+            isinstance(numeric, bool) or not isinstance(numeric, (int, float))
+        ):
+            raise ValueError("cursor numeric key must be a number")
         expires_at = now + dt.timedelta(seconds=self._ttl_seconds)
-        payload = {
+        payload: dict[str, Any] = {
             "t": created_at.astimezone(dt.UTC).isoformat(),
             "i": str(row_id),
             "e": expires_at.astimezone(dt.UTC).isoformat(),
         }
+        if numeric is not None:
+            payload["n"] = float(numeric)
         payload_b64 = _b64encode(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         )
@@ -280,6 +305,12 @@ class CursorCodec:
             expires_at = dt.datetime.fromisoformat(str(payload["e"]))
         except (KeyError, ValueError, TypeError) as exc:
             raise InvalidCursor("cursor payload is incomplete") from exc
+        raw_numeric = payload.get("n")
+        numeric: float | None = None
+        if raw_numeric is not None:
+            if isinstance(raw_numeric, bool) or not isinstance(raw_numeric, (int, float)):
+                raise InvalidCursor("cursor payload is incomplete")
+            numeric = float(raw_numeric)
         if created_at.tzinfo is None or expires_at.tzinfo is None:
             raise InvalidCursor("cursor timestamps must be timezone-aware")
         if now >= expires_at:
@@ -290,6 +321,7 @@ class CursorCodec:
             sort=sort,
             expires_at=expires_at.astimezone(dt.UTC),
             version=version,
+            numeric=numeric,
         )
 
 
@@ -346,6 +378,7 @@ def build_page(
     created_at_of: Any = None,
     id_of: Any = None,
     caller: str | None = None,
+    numeric_of: Any = None,
 ) -> Page[Any]:
     """Build a :class:`Page` from ``limit + 1`` fetched rows.
 
@@ -367,6 +400,7 @@ def build_page(
             filters=filters,
             now=clock.now(),
             caller=caller,
+            numeric=(numeric_of(last) if numeric_of is not None else None),
         )
     return Page[Any](
         items=page_rows,

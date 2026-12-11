@@ -80,6 +80,10 @@
       "body": "Your Honour Score history has an update.",
       "title": "Honour Score update"
     },
+    "interest_batch_summary": {
+      "body": "{count} more workers expressed interest in your job.",
+      "title": "More interest in your job"
+    },
     "interest_received": {
       "body": "Someone expressed interest in a job.",
       "title": "Interest received"
@@ -157,8 +161,8 @@
       "title": "Request declined"
     },
     "scheduler_action_failed": {
-      "title": "Scheduled action failed",
-      "body": "A scheduled action failed after exhausting its retries and needs operator attention."
+      "body": "A scheduled action failed after exhausting its retries and needs operator attention.",
+      "title": "Scheduled action failed"
     },
     "stuck_payment": {
       "body": "A payment operation needs operational review.",
