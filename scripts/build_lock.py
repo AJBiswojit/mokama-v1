@@ -14,8 +14,20 @@ Two files are produced:
 
 Usage::
 
-    python3 scripts/build_lock.py            # rebuild both
-    python3 scripts/build_lock.py --check    # fail if the locks are stale
+    python3 scripts/build_lock.py                     # rebuild both
+    python3 scripts/build_lock.py --check             # fail if the locks are stale
+    python3 scripts/build_lock.py --constrain         # rebuild both, holding every
+                                                      # current pin except packages
+                                                      # that are no longer required
+
+``--constrain`` exists for a **security hotfix**. A plain rebuild re-resolves every
+range in ``pyproject.toml`` and would silently upgrade unrelated packages
+(prompt 00 forbids unapproved dependency changes). With ``--constrain`` the pins
+already in the lockfiles are fed to pip as constraints, so the only versions that
+can move are the ones that *must* move: a package removed from
+``pyproject.toml`` disappears, and a package whose current pin no longer
+satisfies the declared range or the dependency graph is re-resolved. The
+difference is then inspectable with ``git diff requirements.lock``.
 
 The venvs live under a temporary directory, never in the repository.
 """
@@ -70,7 +82,6 @@ EXPECTED = {
         "pyotp",
         "boto3",
         "python-multipart",
-        "orjson",
     ],
     "dev": [
         "pytest",
@@ -114,7 +125,34 @@ def _installed(venv_python: Path) -> dict[str, str]:
     return packages
 
 
-def _build(extra: str | None, target: Path, python: str) -> None:
+#: Distributions deliberately dropped by a hotfix. Excluded from the constraint
+#: set so pip re-resolves *the rest of the graph* against the package's removal
+#: instead of being pinned back into the old tree. Keep in step with the
+#: corresponding ``pyproject.toml`` change and record the reason in
+#: docs/DECISIONS.md.
+HOTFIX_DROPPED: frozenset[str] = frozenset({"orjson"})
+
+
+def _constraints_file(directory: Path) -> Path:
+    """Write the current pins as a pip constraints file, minus dropped packages."""
+    pins: dict[str, str] = {}
+    for source in (RUNTIME_LOCK, DEV_LOCK):
+        if not source.exists():
+            continue
+        for line in source.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "==" not in line:
+                continue
+            name, _, _version = line.partition("==")
+            if _normalise(name) in HOTFIX_DROPPED:
+                continue
+            pins[_normalise(name)] = line
+    path = directory / "constraints.txt"
+    path.write_text("\n".join(pins[key] for key in sorted(pins)) + "\n")
+    return path
+
+
+def _build(extra: str | None, target: Path, python: str, constrained: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix="mokama-lock-") as tmp:
         env_dir = Path(tmp) / "venv"
         venv.EnvBuilder(with_pip=True, clear=True).create(env_dir)
@@ -124,10 +162,11 @@ def _build(extra: str | None, target: Path, python: str) -> None:
             check=True,
         )
         spec = f"{ROOT}[{extra}]" if extra else str(ROOT)
-        subprocess.run(
-            [str(py), "-m", "pip", "install", "--quiet", spec],
-            check=True,
-        )
+        command = [str(py), "-m", "pip", "install", "--quiet"]
+        if constrained:
+            command += ["-c", str(_constraints_file(Path(tmp)))]
+        command.append(spec)
+        subprocess.run(command, check=True)
         packages = _installed(py)
 
         expected = EXPECTED["runtime"] + (EXPECTED["dev"] if extra == "dev" else [])
@@ -193,6 +232,11 @@ def _check(python: str) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="verify locks exist and are current")
+    parser.add_argument(
+        "--constrain",
+        action="store_true",
+        help="hold existing pins (minus HOTFIX_DROPPED) so only required versions move",
+    )
     args = parser.parse_args(argv)
 
     python = f"{sys.version_info.major}.{sys.version_info.minor}"
@@ -202,8 +246,8 @@ def main(argv: list[str] | None = None) -> int:
     if shutil.which("python") is None:
         print("python not found on PATH", file=sys.stderr)
         return 1
-    _build("dev", DEV_LOCK, python)
-    _build(None, RUNTIME_LOCK, python)
+    _build("dev", DEV_LOCK, python, constrained=args.constrain)
+    _build(None, RUNTIME_LOCK, python, constrained=args.constrain)
     return 0
 
 

@@ -1,5 +1,42 @@
 # Changelog
 
+## V3.1 security hotfix — vulnerable `orjson` dependency removed (2026-12-11)
+
+- `pip-audit --strict` reported four advisories with **no fix version** against
+  the pinned `orjson 3.13.0` (the newest release on PyPI):
+  PYSEC-2026-4403 / CVE-2026-111182 / GHSA-8w9h-qcf8-jg86 (hash-colliding key
+  cache in `loads()`), PYSEC-2026-4404 / CVE-2026-111186 / GHSA-gxwc-9pfr-x84p
+  (heap overflow in compact-list `dumps()`), PYSEC-2026-4405 / CVE-2026-111189
+  / GHSA-xx49-6mph-j9xm (released-`memoryview` read in `loads()`), and
+  PYSEC-2026-4406 / CVE-2026-120506 / GHSA-x24x-6cph-g679 (heap corruption in
+  nested-array `dumps()`). Reproduced against both lockfiles.
+- Investigated origin: `orjson` was a **direct, mandatory** pin inherited from
+  the Prompt 00 bootstrap list. It was not transitive (no dependency requires
+  it) and it was **never used** — no import in `app/`, `tests/` or `scripts/`,
+  no `ORJSONResponse`, no `default_response_class` or `json_serializer`
+  override. All serialization already goes through stdlib `json`.
+- Remediation (priority A, removal): dropped `"orjson>=3.10,<4.0"` from
+  `pyproject.toml` and `"orjson"` from `scripts/build_lock.py`'s expected list.
+  `requirements.lock` (51→50 packages) and `requirements-dev.lock` (112→111)
+  each lose exactly one line; **no other version changed**.
+- Added `scripts/build_lock.py --constrain` so the approved generator can
+  regenerate a security hotfix while holding every existing pin. Without it a
+  plain `make lock` would also have drifted fastapi, boto3/botocore, idna and
+  pyotp, which this hotfix does not authorise. See D-SEC-01.
+- No runtime code changed: `JSONResponse` still emits `ensure_ascii=False`
+  compact JSON (Odia/Hindi literal), canonical idempotency fingerprints, JWT,
+  cursor signatures, JSONB/Redis payloads and durable identities are
+  byte-identical by construction.
+- Verification: production-lock, development-lock and installed-environment
+  audits all clean; strict mypy 202 files; ruff, docs, Docker and workflow checks
+  green; `alembic check` clean at head `b4d19c73ae62` with 66 application tables
+  and no new migration; **947 passed, 0 skipped** (484 unit, 463 integration),
+  **88.08%** coverage vs the 85% floor. Residual non-application finding: the
+  sandbox's interpreter-bundled `setuptools 66.1.1` is vulnerable but is not in
+  either lockfile and is not an application dependency (reported, not hidden).
+- This is a security hotfix only, not Prompt 11, and not the Prompt 10
+  evidence-gap work.
+
 ## Prompt 10 — Job management (2026-12-11)
 
 - Added the `b4d19c73ae62` additive migration after `a7c3f5e82b41` (one head,
