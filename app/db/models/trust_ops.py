@@ -89,6 +89,16 @@ class HonourEvent(UUIDPrimaryKey, CreatedAt, Base):
         Index("ix_honour_events_dispute", "dispute_id"),
         Index("ix_honour_events_assignment", "assignment_id"),
         Index("ix_honour_events_appeal", "appeal_id"),
+        # Prompt 11: bounded 90-day reliability window scans (completed_work /
+        # worker_no_show occurrences per user+role) without reading the whole
+        # per-user event chain.
+        Index(
+            "ix_honour_events_reliability_window",
+            "user_id",
+            "role",
+            "event_type",
+            "created_at",
+        ),
     )
 
     user_id: Mapped[uuid.UUID] = mapped_column(

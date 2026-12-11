@@ -251,6 +251,43 @@ class JobInterest(UUIDPrimaryKey, Timestamped, Base):
     status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="ACTIVE")
 
 
+class JobInterestEvent(UUIDPrimaryKey, CreatedAt, Base):
+    """Append-only interest transition history (Prompt 11).
+
+    The ``UNIQUE (job_id, worker_id)`` relationship row cannot represent a
+    second activation: reactivating a ``WITHDRAWN`` interest would overwrite the
+    only timestamp a quota count could use. This history records every status
+    transition once, so the durable activation accounting (daily interest cap)
+    and the notification-batch window derive from occurrences, not from the
+    mutable current state. Runtime privileges are SELECT/INSERT only, matching
+    the append-only history contract of ``job_status_events``.
+    """
+
+    __tablename__ = "job_interest_events"
+    __table_args__ = (
+        CheckConstraint(
+            "from_status IS NULL OR from_status IN ('ACTIVE', 'WITHDRAWN', 'REQUESTED')",
+            name="from_status_valid_or_null",
+        ),
+        enum_check(InterestStatus, column="to_status", name="to_status_valid"),
+        CheckConstraint("from_status IS DISTINCT FROM to_status", name="transition_changes_status"),
+        Index("ix_job_interest_events_worker_time", "worker_id", "created_at"),
+        Index("ix_job_interest_events_job_time", "job_id", "created_at"),
+    )
+
+    job_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("jobs.id", ondelete="RESTRICT"), nullable=False
+    )
+    worker_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    from_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    to_status: Mapped[str] = mapped_column(String(16), nullable=False)
+    #: ``created_at`` (CreatedAt mixin) is the business occurrence time, always
+    #: set explicitly from the injectable Clock by the writing service, exactly
+    #: like ``job_status_events``.
+
+
 class BookingAssignment(UUIDPrimaryKey, Timestamped, Base):
     __tablename__ = "booking_assignments"
     __table_args__ = (
