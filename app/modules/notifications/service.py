@@ -56,6 +56,15 @@ EVENT_NOTIFICATION_TYPES: dict[str, str] = {
     "match_blast.new_job": "match_blast_new_job",
     "interest.received": "interest_received",
     "interest.batch_summary": "interest_batch_summary",
+    # Prompt 12 request lifecycle. Each is a distinct durable occurrence with its
+    # own event identity, so no replay can double-deliver and no mode can borrow
+    # another's wording (``booking_funded`` is never used for RECORD_ONLY).
+    "request.received": "request_received",
+    "request.accepted": "request_accepted",
+    "request.rejected": "request_rejected",
+    "request.expired": "request_expired",
+    "request.withdrawn": "request_withdrawn",
+    "job.reopened": "job_reopened",
 }
 EVENT_FIELDS: dict[str, frozenset[str]] = {
     "account_approved": frozenset({"user_id", "role", "state", "language"}),
@@ -72,6 +81,12 @@ EVENT_FIELDS: dict[str, frozenset[str]] = {
     "match_blast.new_job": frozenset({"user_id", "job_id"}),
     "interest.received": frozenset({"user_id", "job_id"}),
     "interest.batch_summary": frozenset({"user_id", "job_id", "count"}),
+    "request.received": frozenset({"user_id", "request_id", "job_id", "payment_mode", "role"}),
+    "request.accepted": frozenset({"user_id", "request_id", "job_id", "payment_mode", "role"}),
+    "request.rejected": frozenset({"user_id", "request_id", "job_id", "role"}),
+    "request.expired": frozenset({"user_id", "request_id", "job_id", "role"}),
+    "request.withdrawn": frozenset({"user_id", "request_id", "job_id", "role"}),
+    "job.reopened": frozenset({"user_id", "job_id", "role"}),
 }
 
 

@@ -96,6 +96,10 @@
       "body": "Your job posting was {origin} because its work dates passed without a confirmed booking.",
       "title": "Job expired"
     },
+    "job_reopened": {
+      "title": "Job open again",
+      "body": "The worker did not respond in time. Your job is visible again."
+    },
     "match_blast_new_job": {
       "body": "A new work opportunity may be relevant to you.",
       "title": "Work opportunity"
@@ -159,6 +163,10 @@
     "request_rejected": {
       "body": "Your work request was declined.",
       "title": "Request declined"
+    },
+    "request_withdrawn": {
+      "title": "Request withdrawn",
+      "body": "The employer withdrew their work request."
     },
     "scheduler_action_failed": {
       "body": "A scheduled action failed after exhausting its retries and needs operator attention.",
