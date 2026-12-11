@@ -126,9 +126,10 @@ Resolved versions at Prompt 00 (Python 3.11.2, all audited clean):
 fastapi 0.165.2, uvicorn 0.56.0, pydantic 2.14.4, pydantic-settings 2.16.4,
 sqlalchemy 2.0.59, asyncpg 0.32.0, alembic 1.20.1, redis 5.3.1, arq 0.28.0,
 httpx 0.29.0, structlog 25.5.0, argon2-cffi 25.1.0, pyjwt 2.15.1, pyotp 2.12.4,
-boto3 1.44.20, python-multipart 0.0.34, orjson 3.13.0; dev: pytest 9.2.0,
-pytest-asyncio 1.5.0, pytest-cov 7.1.0, factory-boy 3.3.3, freezegun 1.5.5,
-ruff 0.17.6, mypy 2.4.1, pip-audit 2.10.1, locust 2.48.0.
+boto3 1.44.20, python-multipart 0.0.34; dev: pytest 9.2.0, pytest-asyncio 1.5.0,
+pytest-cov 7.1.0, factory-boy 3.3.3, freezegun 1.5.5, ruff 0.17.6, mypy 2.4.1,
+pip-audit 2.10.1, locust 2.48.0. (`orjson 3.13.0` was also resolved here and was
+removed by D-SEC-01 in V3.1; the list above is the state after that hotfix.)
 
 ## D-00-09 — SQLAlchemy pinned to the 2.0 line, not 2.1
 `sqlalchemy[asyncio]>=2.0.30,<2.1`. The preflight report listed 2.1.10 as an
@@ -1119,3 +1120,78 @@ cancellation emits `job.cancelled` with `origin = "employer"`. Both templates ar
 localized in en/hi/or and are reason-aware, so a worker or employer never reads
 an automatic expiry as a choice the employer made. No Honour event and no worker
 penalty is produced by either path.
+
+## D-SEC-01 — `orjson` is removed, not upgraded (V3.1 security hotfix, 2026-12-11)
+
+**Finding.** `pip-audit --strict` reported four advisories against the pinned
+`orjson 3.13.0`, in both the runtime and the development lock:
+
+| Advisory | Aliases | Effect |
+| --- | --- | --- |
+| PYSEC-2026-4403 | CVE-2026-111182, GHSA-8w9h-qcf8-jg86 | `loads()` caches object keys by 64-bit hash; a colliding key can assign a value to the wrong field in the same or a later document, hiding or overwriting an authorisation field |
+| PYSEC-2026-4404 | CVE-2026-111186, GHSA-gxwc-9pfr-x84p | `dumps()` of a list/tuple in compact format can heap-overflow: a string consumes the space reserved for later numbers |
+| PYSEC-2026-4405 | CVE-2026-111189, GHSA-xx49-6mph-j9xm | `loads()` of a released C-contiguous `memoryview` reads freed memory |
+| PYSEC-2026-4406 | CVE-2026-120506, GHSA-x24x-6cph-g679 | `dumps()` of nested arrays in compact format can write `]` past the output buffer |
+
+All four carry **no fix version**. `3.13.0` is the newest release on PyPI and
+every 3.10.6–3.13.0 build is affected, so priority **B** (upgrade to a patched
+release) is impossible.
+
+**Origin.** `orjson` was declared directly in `pyproject.toml`
+(`orjson>=3.10,<4.0`) and in `scripts/build_lock.py`'s expected-package list. It
+was **not** transitive: no dependency in the tree requires it (`fastapi`,
+`starlette`, `arq`, `sqlalchemy`, `boto3`, `uvicorn` and every other distribution
+declare no `orjson` requirement). Only `mypy` *optionally* mentions it for
+`faster-cache`, and that extra is never installed. It was **not optional** for us
+either — it was a mandatory runtime pin, installed in production and development.
+
+**Why removal is correct (priority A).** The application never used it:
+
+- no `import orjson` / `orjson.dumps` / `orjson.loads` anywhere in `app/`,
+  `tests/` or `scripts/` (verified by grep and by an import-blocker run);
+- no `ORJSONResponse`, `default_response_class` override or
+  `json_serializer=` on the engine; FastAPI/Starlette default to
+  `starlette.responses.JSONResponse`, i.e. the standard-library `json` module;
+- every canonical serializer already uses stdlib `json`:
+  `app/core/idempotency.py::canonical_body`, `app/core/pagination.py` cursor
+  payloads, `app/api/reference.py::canonical_json`, JWT (`pyjwt`), JSONB/Redis
+  payloads and notification metadata.
+
+`orjson` was inherited from the Prompt 00 bootstrap dependency list and never
+adopted. Removing it is the smallest correction that eliminates the advisories
+without changing a single line of runtime serialization.
+
+**Serialization contracts (preserved by construction).** Because no runtime path
+referenced `orjson`, removing the package cannot change an emitted byte. The
+contract set was re-verified on the hotfix tree: `JSONResponse` still renders with
+`ensure_ascii=False` and compact `(",", ":")` separators, so Odia/Hindi/unicode
+content is emitted literally; UUIDs and datetimes keep their ISO-8601 form;
+integer paise are unchanged; `canonical_body` remains key-order independent, so
+existing idempotency fingerprints stay valid; JWT encoding/verification and
+cursor signatures are untouched. No token, cursor or durable operation identity is
+invalidated.
+
+**Exact change.** `pyproject.toml` loses the single `"orjson>=3.10,<4.0"` line;
+`scripts/build_lock.py` loses `"orjson"` from `EXPECTED["runtime"]`;
+`requirements.lock` and `requirements-dev.lock` each lose exactly one line
+(`orjson==3.13.0`, 51→50 and 112→111 packages). Nothing else moved. A plain
+`make lock` would also have re-resolved four unrelated ranges (fastapi
+0.165.2→0.167.0, boto3/botocore 1.44.20→1.44.23, idna 3.21→3.22, pyotp
+2.12.4→2.12.5), which the hotfix does not authorise; `build_lock.py --constrain`
+was added so the approved generator feeds the *existing* pins back as pip
+constraints and only forced versions may move. The resulting diff is the single
+removal above, and future security hotfixes can reuse the same switch.
+
+**Verification.** Production and development lock audits and the installed
+environment all report **no known vulnerabilities**. Strict mypy (202 files),
+ruff, docs, Docker and workflow validation, the lock check, `alembic check`
+(head `b4d19c73ae62`, no new migration, 66 application tables unchanged) and the
+full suite (947 passed, 0 skipped, 88.08% coverage) are unchanged from the
+accepted baseline.
+
+**Residual finding (not this hotfix).** The sandbox's *interpreter-bundled*
+`setuptools 66.1.1` (PYSEC-2025-49, PYSEC-2026-1918, PYSEC-2026-3447,
+GHSA-xmj3-9gf7-h52w) appears only in an unfiltered `pip-audit` of a venv created
+naively; it is not in either lockfile (`EXCLUDED_FROM_LOCK`), not an application
+dependency, and not installed by CI (which upgrades pip and shadows it). It is
+reported here rather than silently suppressed; the locked audits are clean.

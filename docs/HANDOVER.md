@@ -1,5 +1,43 @@
 # Session handover
 
+## Current task — V3.1 security hotfix: `orjson` removed (PR open, NOT merged)
+
+Branch `arena/ca6c93c5-mokama-v1`, based on merged main
+`2937b1a5b246fe78d9f4b4172a7cc4ead3d7b5f9` (Prompt 10 PR #12 **MERGED** at
+`2937b1a` from reviewed head `d9bc5c9`). This is a **narrow security hotfix**,
+not Prompt 11 and not the Prompt 10 evidence-gap closure.
+
+`pip-audit --strict` reported four advisories with no fix version against the
+pinned `orjson 3.13.0`: PYSEC-2026-4403 (hash-colliding key cache in `loads()`),
+PYSEC-2026-4404 (heap overflow in compact-list `dumps()`), PYSEC-2026-4405
+(released-`memoryview` read in `loads()`) and PYSEC-2026-4406 (heap corruption in
+nested-array `dumps()`). `3.13.0` is the newest PyPI release and every
+3.10.6–3.13.0 build is affected, so no patched upgrade exists.
+
+`orjson` was a direct, mandatory Prompt 00 bootstrap pin that the application
+**never used** — no import anywhere, no `ORJSONResponse`, no
+`default_response_class`/`json_serializer`; all serialization is already stdlib
+`json`. It is removed from `pyproject.toml` and `scripts/build_lock.py`, and each
+lockfile loses exactly one line with **no other version change**. Serialization
+contracts (JSON response bytes, unicode, UUID/datetime, canonical idempotency
+fingerprints, JWT, cursors, JSONB/Redis payloads, durable identities) are
+preserved by construction and re-verified.
+
+`scripts/build_lock.py --constrain` was added so a hotfix regeneration holds
+every existing pin instead of drifting unrelated ranges; plain `make lock` would
+have moved fastapi, boto3/bocore, idna and pyotp. See `docs/DECISIONS.md`
+D-SEC-01 for the full evidence, exact diff and the residual
+interpreter-bundled `setuptools` finding (not an application dependency).
+
+Measured on this branch: **947 passed, 0 skipped** (484 unit, 463 integration),
+**88.08%** coverage on real PostgreSQL 16 + Redis 6.2; strict mypy 202 files;
+ruff, docs, Docker, workflow and lock checks green; `alembic check` clean at head
+`b4d19c73ae62`, 66 application tables, no new migration; all three dependency
+audits clean.
+
+Do not switch branches, push to `main`, merge the PR, or start Prompt 11. The
+next session continues at Prompt 11 (discovery/feed/matching) from a fresh branch.
+
 ## Current task — Prompt 10 job management (implementation complete)
 
 Work is on assigned branch `arena/14e08770-mokama-v1`, based on merged main
