@@ -311,3 +311,28 @@ table-level grant changes; append-only protection for `job_status_events`
 remains `SELECT, INSERT` for `mokama_app` (UPDATE/DELETE/TRUNCATE denied, proven
 by `tests/integration/test_jobs_grants.py`). One `Base`, one head, `alembic check`
 clean.
+
+## Prompt 11 — interest accounting and reliability-window index (`e91f4d0a72c3`)
+
+The sole head extends `b4d19c73ae62`. Table inventory 66 → **67**; index
+inventory +4 (plus the uniqueness below). Downgrade drops the new table and
+index but **refuses while `job_interest_events` is populated** — history is
+never silently destroyed.
+
+| Object | Kind | Purpose |
+| --- | --- | --- |
+| `job_interest_events` | table | Append-only interest occurrence history (`job_id`, `worker_id`, `from_status NULL\|WITHDRAWN`, `to_status`, `created_at`). The activation occurrences (`NULL→ACTIVE`, `WITHDRAWN→ACTIVE`) are the daily-quota accounting authority; withdrawals never refund and replay never consumes. |
+| `ck_job_interest_events_transition_valid` | CHECK | `to_status='ACTIVE'` implies `from_status IS NULL OR from_status='WITHDRAWN'`; `to_status='WITHDRAWN'` implies `from_status='ACTIVE'`. |
+| `uq_job_interest_events_identity` | unique index `(job_id, worker_id, created_at, from_status, to_status)` | One occurrence per transition per timestamp; duplicated posts cannot manufacture history. |
+| `ix_job_interest_events_worker_created` | index `(worker_id, created_at)` | IST-day activation quota counts and window walks. |
+| `ix_job_interest_events_job_created` | index `(job_id, created_at)` | Per-job interest history reads. |
+| `ix_honour_events_reliability_window` | index `(created_at)` on `honour_events` | The E12/M6 rolling 90-day reliability window scan (EXPLAIN-proven in the deployment suite). |
+
+Grants: `SELECT` to `mokama_app` and the app services; `INSERT` (append-only)
+to `mokama_app`; **no** `UPDATE`/`DELETE` — exactly the existing ten outbox
+lifecycle `UPDATE` grants are preserved and none are added here.
+
+New settings rows (registry `app/modules/reference/settings_registry.py`):
+`WORKER_BROWSE_ENABLED` (bool, default `false`), `AVAILABILITY_TTL_SECONDS`
+(86400), `MATCH_BLAST_SIZE` (5), `MATCH_BLASTS_PER_WORKER_PER_DAY` (5),
+`INTERESTS_PER_WORKER_PER_DAY` (20).

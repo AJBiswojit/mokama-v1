@@ -1,5 +1,39 @@
 # Implementation progress
 
+## Prompt 11 — Discovery and Matching (2026-12-11; PR open, awaiting owner review)
+
+On `arena/e962828e-mokama-v1` (base `5f604e4`, merged PR #14): the complete
+Discovery and Matching capability per the approved plan, sections 1–36 and
+U-1..U-12. Exactly six endpoints (employer/admin worker search, worker job
+feed, interest POST/DELETE, employer interests list) plus the atomic
+`MATCH_BLAST` trigger inside the unchanged `POST /api/v1/jobs`. E12 ranking
+with the M6 fairness correction (U-1 reliability denominator, pinned 0.7
+pincode proximity, deterministic ordering, SQL↔Python parity); three real
+Mode A handlers (`MATCH_BLAST`, `AVAILABILITY_EXPIRE`,
+`INTEREST_BATCH_SUMMARY`) routed through the declarative visibility registry;
+append-only interest accounting with IST-day activation quotas and U-10
+10-minute batching; 86400 s availability TTL with supersede/cancel semantics;
+candidate privacy allowlist with bidirectional blocks and breakdowns only on
+the admin mirror; bounded legacy-job reconciliation that schedules but never
+executes.
+
+Schema: migration `20261211_e91f4d0a72c3` — `job_interest_events` +
+`ix_honour_events_reliability_window` (+3 further indexes; 67 application
+tables, single head, downgrade refuses when populated); five new settings
+(worker browsing default-off). Two genuine defects were found by the new §34
+tests and fixed (`latest_consent` employer-role hardcoding; empty-shift
+`or_()` predicate), documented as D-11-13/14.
+
+Evidence: the complete §34 list as 29 integration tests on real PostgreSQL +
+Redis (independent sessions, real ASGI clients, EXPLAIN index proofs,
+2-connection-free fence/supersede interleavings); `make ci-tests` green —
+**1003 passed (974 baseline preserved + 29), 0 skipped, 87.47% coverage**
+(floor 85%), discovery-module coverage 80% (separate); ruff/ruff format/
+strict mypy clean; docs MATCHING.md + PERFORMANCE.md + DECISIONS.md
+D-11-01..14 + this entry. Merging is not authorised — awaiting owner review.
+Prompt 12 must not begin until this PR is reviewed and merged.
+
+
 ## Prompt 10 acceptance-evidence closure (2026-12-11; PR open, awaiting owner review)
 
 Test-only follow-up on `arena/3ed77c52-mokama-v1` (base `eb70e5f`, merged main

@@ -11,6 +11,8 @@
 - `docs/HONOUR.md` : Prompt 08 honour policy, appeals, counters, verification and integration
 - `docs/SCHEDULER.md` : Prompt 09 durable scheduler, handlers, fencing and evidence
 - `docs/JOBS.md` : Prompt 10 job creation, editing, cancellation, expiry and visibility
+- `docs/MATCHING.md` : Prompt 11 discovery, ranking, match blasts, feed and interest
+- `docs/PERFORMANCE.md` : Prompt 11 query-plan evidence and performance posture
 
 ## Guide parts
 - `docs/guide/APPENDICES.md`

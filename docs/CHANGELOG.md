@@ -1,5 +1,52 @@
 # Changelog
 
+## Prompt 11 — Discovery and Matching (2026-12-11)
+
+- New capability on `arena/e962828e-mokama-v1` (base `5f604e4`, merged PR #14):
+  exactly six endpoints — `GET /api/v1/workers/search` (employer, scored,
+  no breakdown), `GET /api/v1/admin/workers/search` (REVIEWER+, with
+  `score_breakdown`), `GET /api/v1/jobs/feed` (worker, `WORKER_BROWSE_ENABLED`
+  gated), `POST/DELETE /api/v1/jobs/{id}/interest` (POST gated, DELETE never),
+  `GET /api/v1/jobs/{id}/interests` (owning employer; 404 for missing job or
+  non-owner). `POST /api/v1/jobs` is externally unchanged and gains only the
+  atomic `MATCH_BLAST` trigger.
+- Binding ranking = E12 with the M6 fairness correction (U-1..U-12,
+  D-11-xx in docs/DECISIONS.md): SQL↔Python score parity, pinned 0.7 pincode
+  proximity, deterministic tie-breaks, eligibility before ranking.
+- Durable Mode A integrations: `MATCH_BLAST`
+  (`MATCH_BLAST:job:{job_id}:v1`, tier-first selection block > district >
+  pincode, size/quota backfill, per-recipient outbox events, engine-agnostic
+  registry routing), `AVAILABILITY_EXPIRE` (clears only the stale flag, never
+  Honour), `INTEREST_BATCH_SUMMARY` (U-10: first three distinct firsts alert,
+  one summary per window with `count = distinct − 3`, terminal-job no-ops).
+- Interest accounting: append-only `job_interest_events` (from_status
+  `NULL|WITHDRAWN → ACTIVE` occurrences), idempotent posts, reactivation,
+  IST-day activation quota (`INTERESTS_PER_WORKER_PER_DAY`, withdrawals never
+  refund). Availability: 86400 s TTL, supersede/cancel semantics,
+  `effective_available` at read time. Legacy reconciliation schedules ≤ 20
+  eligible jobs oldest-first per authorized run, identity-reusing, never
+  fabricating history.
+- Schema: migration `20261211_e91f4d0a72c3` (+1 table `job_interest_events`,
+  +4 indexes incl. `ix_honour_events_reliability_window`;
+  66 → 67 application tables; single head `e91f4d0a72c3`; downgrade refuses
+  when populated). Five new settings (`WORKER_BROWSE_ENABLED` default false,
+  `AVAILABILITY_TTL_SECONDS`, `MATCH_BLAST_SIZE`,
+  `MATCH_BLASTS_PER_WORKER_PER_DAY`, `INTERESTS_PER_WORKER_PER_DAY`).
+- Defects found by the §34 suite and fixed: `latest_consent` hardcoded the
+  employer role (worker consent recheck could never pass, D-11-13); the
+  booking-overlap predicate crashed on jobs without shifts (empty `or_()`,
+  D-11-14); candidate rows lost `profile_id` (worker_trades FK target);
+  Range comparison used the wrong comparator.
+- Tests: the complete §34 list — 29 new integration tests in four files
+  (ranking/eligibility, blasts/availability, interests/quota/batching,
+  auth/privacy/deployment) on real PostgreSQL + Redis with independent
+  sessions and real ASGI clients. Full suite **1003 passed, 0 skipped**
+  (974 baseline preserved + 29), coverage **87.47%** (floor 85%),
+  discovery-module coverage **80%** (reported separately). ruff, ruff format,
+  strict mypy (132 files) clean. Docs: MATCHING.md, PERFORMANCE.md,
+  DECISIONS.md D-11-01..D-11-14.
+
+
 ## Prompt 10 acceptance-evidence closure — regression tests only (2026-12-11)
 
 - Test-only follow-up to Prompt 10 (PR #12, whose unauthorized self-merge is

@@ -1195,3 +1195,160 @@ GHSA-xmj3-9gf7-h52w) appears only in an unfiltered `pip-audit` of a venv created
 naively; it is not in either lockfile (`EXCLUDED_FROM_LOCK`), not an application
 dependency, and not installed by CI (which upgrades pip and shadows it). It is
 reported here rather than silently suppressed; the locked audits are clean.
+
+## D-11-01 — E12 reliability denominator: M6 overrides the no_responses term (2026-12-11)
+
+**Context.** E12 (`PART_E_state_machines_rules.py` @182) defines the
+reliability input with `no_responses` in the denominator; Part M6 (fairness
+correction) drops it. The two contracts conflict (U-1).
+
+**Decision.** M6 wins: reliability = `(completed + 2)/(completed + no_shows +
+4)` over non-reversed Honour findings inside the rolling 90-day window
+(`ranking.reliability_window_start`). `no_responses` is not part of the
+denominator anywhere in Prompt 11 code or tests.
+
+## D-11-02 — Interest is not an availability mutation (2026-12-11)
+
+**Context.** E7/§14 language suggests interest posts mark the worker
+`REQUESTED`; U-9 instead treats interest as reactivatable and availability as
+independent.
+
+**Decision.** U-9 wins: a first interest inserts `JobInterest(ACTIVE)` plus a
+`NULL→ACTIVE` occurrence; a withdrawn interest can reactivate with a
+`WITHDRAWN→ACTIVE` occurrence while the job stays eligible. Expressing
+interest never touches `is_available` and never requires it; the ack reports
+`is_available` as observed (`effective_available`), not as a precondition.
+Terminal-job interests are inert.
+
+## D-11-03 — The trigger schedules, it never executes (2026-12-11)
+
+**Context.** "Automatic match blast after job creation" could be read as
+executing selection inside the creation transaction.
+
+**Decision.** The atomic creation trigger only *schedules* the durable
+`MATCH_BLAST` action (identity `MATCH_BLAST:job:{job_id}:v1`). All selection
+and persistence happens in the Mode A handler under the fence. Creation
+latency is unaffected by candidate-pool size; an obsolete claim (cancelled or
+superseded job) is an explicit no-op.
+
+## D-11-04 — The photo reference is a file id, never a URL (2026-12-11)
+
+**Context.** Candidate rows carry `photo_file_id`; the mask must expose "the
+approved photo representation" without inventing delivery.
+
+**Decision.** The mask emits `photo: {"photo_file_id": str} | None` — no
+storage keys, checksums, provider paths or fabricated photo URLs. No
+cross-user photo delivery exists yet; that surface is a later prompt.
+
+## D-11-05 — Job cancel cancels both timer families (2026-12-11)
+
+**Context.** `scheduled_actions` lookups keyed on `entity_id` alone collide
+because `JOB_EXPIRE` and `MATCH_BLAST` share the job id.
+
+**Decision.** Cancellation and all claim pickers filter by `action_type`;
+`JobService.cancel` cancels pending `JOB_EXPIRE` **and** `MATCH_BLAST` with
+reason "job_cancelled". Blast execution revalidates E8 (including
+`start_date > today IST`) after its locks, so a stale scheduled blast can
+never notify for a dead job.
+
+## D-11-06 — Quiet-hours yield to immediate delivery (2026-12-11)
+
+**Context.** §17 contemplates quiet hours; §23 wants immediate first-three
+alerts; U-10 pins plain batching windows.
+
+**Decision.** §23 + U-10: individual `interest.received` intents publish
+immediately (no quiet-hours suppression); batch summaries run at the plain
+window end `[t0, t0+600s)`. Quiet hours remain out of scope for Prompt 11.
+
+## D-11-07 — Blast geographic tiers are M6 tiers, not E12 proximity (2026-12-11)
+
+**Context.** E12 proximity (block 1.0 / pincode 0.7 / district 0.6 / else 0.2)
+scores candidates; M6 defines blast priority tiers.
+
+**Decision.** Both exist and stay separate: proximity is a *scoring* factor
+(pinned at 0.7 for pincode, U-4), while blast selection is *tier-first*
+(block > district > pincode-outside-district) with score only inside a tier.
+There is no nationwide blast fallback, no invented geographic adjacency, and
+the 0.7 factor can never bypass same-district blast priority.
+
+## D-11-08 — Interest batching alerts "firsts", the summary counts the rest (2026-12-11)
+
+**Context.** U-10 requires "first three distinct firsts" to alert alone and
+the fourth to trigger one batched summary.
+
+**Decision.** "Firsts" are a worker's first activation inside the window
+(same-window reactivations alert nothing and duplicate nothing). Individuals
+1–3 publish `interest.received:{job}:{worker}:{epoch}`; the 4th distinct
+first durably schedules `INTEREST_BATCH_SUMMARY` for the window end
+(entity `interest_window`, `uuid5` window identity); later in-window firsts
+add nothing. The summary notification's `count` is `distinct_firsts − 3`; a
+computed `0` is an explicit no-op and a non-OPEN job never receives an
+obsolete alert.
+
+## D-11-09 — Legacy reconciliation schedules with anchors, never fabricates (2026-12-11)
+
+**Context.** Existing OPEN jobs (job service confirms eligibility; no new
+status policy) could be blasted retroactively.
+
+**Decision.** `run_legacy_reconciliation` (explicitly authorized runs only,
+max 20 per run, oldest-first) schedules `MATCH_BLAST` reusing the same
+`MATCH_BLAST:job:{job_id}:v1` identity and passing `job_created_at` as the
+handler's anchor. It never backfills `created_at`, never fabricates request or
+notification history, never resets quotas, has no startup hook and no public
+endpoint. It *schedules* — it does not execute blasts inline.
+
+## D-11-10 — Availability expiry mutates one flag and nothing else (2026-12-11)
+
+**Context.** Expiry could be modelled as an Honour-relevant "no-show-ish"
+signal or could clear refreshed generations.
+
+**Decision.** The `AVAILABILITY_EXPIRE` handler clears only `is_available`,
+and only when `available_updated_at` still equals its anchor; a superseded or
+stale generation is an anchored no-op (or fails its fence outright). No
+Honour event, score change or reputation signal is ever produced. Refreshing
+supersedes the pending generation (cancelled + linked, D-09-01 semantics);
+disabling availability cancels it immediately.
+
+## D-11-11 — The candidate allowlist is exact and closed (2026-12-11)
+
+**Context.** Privacy requires a strict allowlist (U-12) with user blocks
+applied bidirectionally.
+
+**Decision.** The employer-visible candidate object has exactly nine keys:
+`worker_user_id`, `display_name`, `photo`, `area`, `trades`,
+`experience_years`, `honour`, `jobs_completed`, `is_available` — nothing else
+may ever appear (tests assert the exact key set). User blocks exclude
+blocker and blocked in every listing. Score breakdowns exist only in the admin
+mirror response; ordinary user responses never contain them and support roles
+cannot reach admin matching debug.
+
+## D-11-12 — Withdrawal is never gated (2026-12-11)
+
+**Context.** `WORKER_BROWSE_ENABLED=false` blocks new discovery; workers must
+still be able to leave.
+
+**Decision.** Only `GET /jobs/feed` and `POST /jobs/{id}/interest` consult the
+gate (structured `FEATURE_DISABLED` refusal). `DELETE /jobs/{id}/interest`
+always works — it is a withdrawal of consent to be considered, not a browse
+action. The flag defaults to `false` and there is no HTTP settings mutation.
+
+## D-11-13 — `latest_consent` is role-scoped (2026-12-11)
+
+**Context.** Found by the §34 blast tests: `jobs.repository.latest_consent`
+hardcoded `role == "employer"` (written for Prompt 10), so the discovery
+worker-consent recheck could never pass.
+
+**Decision.** `latest_consent` takes a `role` parameter (default
+`"employer"`, preserving the Prompt 10 contract); discovery passes
+`"worker"`. The SQL bulk predicates and the row-level recheck read the same
+rows and the same `(version, digest)` expectations.
+
+## D-11-14 — Empty shift sets must not construct empty disjunctions (2026-12-11)
+
+**Context.** Found by the §34 blast tests: the booking-overlap predicate
+built `or_()` with zero clauses for jobs without shift rows, which SQLAlchemy
+deprecates and which broke blast execution for shift-less jobs.
+
+**Decision.** The predicate anchors with `or_(false(), *slots)`; an empty
+shift set means "no reservation can overlap", not "match nothing". Blast and
+search share the one predicate.
