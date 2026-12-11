@@ -16,8 +16,8 @@ HTTP idempotency contract (`Idempotency-Key`).
 
 | Endpoint | Auth | Notes |
 | --- | --- | --- |
-| `GET /api/v1/workers/search` | employer | Scored candidate search. Never exposes the score breakdown. |
-| `GET /api/v1/admin/workers/search` | admin (REVIEWER+) | Mirror with `score_breakdown` per row; explicit filters only (no employer-profile anchoring). |
+| `GET /api/v1/workers/search` | employer | Scored candidate search. Never exposes the score breakdown. `available_only` defaults to **true**; it filters *directory* search only (D-11-17). |
+| `GET /api/v1/admin/workers/search` | admin (REVIEWER+) | Mirror with `score_breakdown` per row; explicit filters only (no employer-profile anchoring); same `available_only` default of true. |
 | `GET /api/v1/jobs/feed` | worker | Eligible jobs for the worker's district; gated by `WORKER_BROWSE_ENABLED`. |
 | `POST /api/v1/jobs/{job_id}/interest` | worker | Express interest; idempotent; gated by `WORKER_BROWSE_ENABLED`. |
 | `DELETE /api/v1/jobs/{job_id}/interest` | worker | Withdraw. **Never** gated by browsing. |
@@ -47,8 +47,13 @@ A worker enters any candidate set only when **all** of the following hold
   contract is real, synthetic fixtures only).
 
 Job-level interest eligibility (`job_interest_eligible`) is shared by search,
-feed, interest POST and blast execution: job `OPEN`, not hidden, visibility
-not expired, `start_date > today (IST)`.
+feed, interest POST and blast execution: job `OPEN`, not hidden, visibility not
+expired, and the first shift has not begun — `now < start_date @ start_time`
+compared as an instant in `Asia/Kolkata`, the same rule Prompt 10 creation
+enforces (D-11-15). A later shift **today** therefore stays discoverable; the
+earlier "future calendar date" reading was an unapproved same-day restriction.
+Start-date expiry remains a separate, later boundary (following local
+midnight).
 
 ## 3. Ranking (E12 + M6)
 
@@ -76,8 +81,10 @@ not expired, `start_date > today (IST)`.
 Blast selection is tier-first: **block > district > pincode-outside-district**;
 the score only orders *within* a tier. Pool size ≤ `MATCH_BLAST_SIZE × 5`
 examined candidates. There is no nationwide fallback and no invented
-geographic adjacency. `available_only=false` never admits unavailable workers
-into blast selection or eligible-candidate sets.
+geographic adjacency. `available_only=false` widens *directory* search only: it
+never admits unavailable workers into blast selection or into job-scoped
+eligible-candidate sets, which always require effective availability
+(D-11-17).
 
 ## 5. Automatic match blast (durable, Mode A)
 
@@ -89,7 +96,7 @@ canonical Mode A shape (lock chain → `ctx.fence()` **last** → revalidate →
 mutate + outbox → `ctx.done`):
 
 1. lock the employer chain (Prompt 10 order), then the job row;
-2. revalidate job eligibility (E8, including `start_date > today IST`);
+2. revalidate job eligibility (E8, including the first-shift instant gate);
 3. build the bounded tiered pool, lock every pool chain in ascending user-id
    order (§23), then fence;
 4. revalidate under the locks: role/consent/availability, the IST-day blast

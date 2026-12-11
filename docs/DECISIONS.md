@@ -1352,3 +1352,93 @@ deprecates and which broke blast execution for shift-less jobs.
 **Decision.** The predicate anchors with `or_(false(), *slots)`; an empty
 shift set means "no reservation can overlap", not "match nothing". Blast and
 search share the one predicate.
+
+## D-11-15 — "Not started" is the first-shift instant, not a calendar date (2026-12-11)
+
+**Context.** Discovery's work-start gate compared `job.start_date` against
+today in IST, so any job whose start date had arrived left the discovery
+surface at local midnight. That invented a same-day employment restriction that
+no binding source authorizes:
+
+- **E12** (`PART_E` §E12) lists the eligibility filter as role active,
+  `is_available`, trade match, no booking overlap, not previously asked, not
+  suspended — there is **no** start-date clause.
+- **Prompt 10 creation** (`JobService._require_not_started`) rejects a job only
+  when its **first shift has already begun**, compared in `Asia/Kolkata`. A job
+  created at 10:00 IST for a 14:00 IST shift today is therefore a legitimate
+  `OPEN` job.
+- **`JOB_EXPIRE`** (`start_date_deadline`) fires at the *following* local
+  midnight, so the job is legitimately live for the whole start day.
+
+The date-only reading made a contract-valid job undiscoverable for the rest of
+its start day — a genuine defect against the Prompt 10 contract.
+
+**Decision.** The gate is `now < start_date @ start_time (Asia/Kolkata)`,
+expressed as an instant. `service.first_shift_start` / `job_not_started` are the
+Python authority; `repository._feed_not_started_predicate` is the same instant
+in SQL (local wall clock vs local wall clock). All four consumed surfaces use
+it: blast eligibility, job-specific candidate discovery, the feed, and
+interest express/reactivation. Start-date expiry stays a separate, later
+boundary. A parity regression asserts SQL and Python admit exactly the same
+jobs.
+
+**Rejected.** A "future calendar date" rule. It is not in E12 and would
+contradict the creation contract. There is no source that requires it.
+
+**Same-day, boundary and negative cases now covered:** later shift today
+(eligible), exact work-start instant (ineligible), already-started shift
+(ineligible), future date (eligible), plus the existing visibility-window and
+hidden/cancelled/expired gates.
+
+## D-11-16 — Interest batching must not infer the current activation from row order (2026-12-11)
+
+**Context.** Found while driving the real publisher. `_apply_interest_batching`
+read the window's activation rows (`ORDER BY created_at, id`) and treated
+`events[-1]` as "the activation just written". Within one transaction every row
+shares the clock reading and the `id` tie-break is a random UUID, so the last
+row is an arbitrary worker. Two failures followed:
+
+1. The employer alert could name the **wrong** worker.
+2. A worker could be ranked inside the individual-alert limit twice, emitting a
+   fourth individual intent and never scheduling the window summary — or
+   colliding with an existing `interest.received` outbox key and failing the
+   user's request outright.
+
+**Decision.** The writer passes the occurrence it created; it is never inferred
+from order. The arrival rank is `distinct other workers already present + 1`,
+which is entirely order-independent, and a same-window reactivation is detected
+by that worker already being present. Arrivals remain serialized by the job row
+lock, so the rank is stable. A same-worker reactivation consumes quota but never
+alerts the employer twice in one window.
+
+**Rejected.** Sorting by `(created_at, id)` and calling the tail "current", and
+adding a sequence column purely to recover an order that the contract never
+required.
+
+## D-11-17 — `available_only` defaults to true, as the plan states (2026-12-11)
+
+**Context.** Prompt 11 item 1 specifies `available_only (default true)`. Both
+the employer route and the admin mirror shipped `default=False`, so the default
+request silently promised behaviour the binding contract does not.
+
+**Decision.** Both routes default to `true`. The flag still applies only to
+*directory* search: job-scoped candidate sets always require effective
+availability, because an "eligible candidates" answer must never include a
+worker who is unavailable for that job. `available_only=false` therefore widens
+directory search only, and never admits an unavailable worker into a blast
+selection or a job-scoped eligible set.
+
+## D-11-18 — Legacy reconciliation schedules, the scheduler executes (2026-12-11)
+
+**Context.** The Prompt 11 report said legacy reconciliation "schedules but
+never executes", which reads as an integration gap.
+
+**Decision (clarification, no code change).** The operator entry point is
+deliberately bounded to *creating* the canonical `MATCH_BLAST:job:{id}:v1`
+durable action for at most 20 oldest-first eligible jobs. The resulting action
+is an ordinary row in `scheduled_actions`; the normal scheduler claims it and
+the registered `MATCH_BLAST` handler executes it later, exactly like a
+creation-time trigger. The reconciliation run itself never performs a blast
+inline — that would be a second, unbounded execution path and would fabricate
+blast timestamps inside an operator call. A regression now runs a reconciled
+action through claim → handler → completion to prove the full path works.

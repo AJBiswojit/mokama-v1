@@ -1,5 +1,43 @@
 # Implementation progress
 
+## Prompt 11 — final merge gate (2026-12-11; PR #15 updated, awaiting owner approval)
+
+Acceptance-review corrections on top of the delivered Prompt 11 work. Three
+genuine defects were found and fixed, each with a regression that fails against
+the previous behaviour:
+
+1. **D-11-15 — same-day eligibility.** The work-start gate was a calendar-date
+   comparison (`start_date > today IST`), which hid an OPEN job whose first
+   shift was still ahead later the same day. No binding source requires that
+   restriction: E12's filter omits any start date; Prompt 10 creation rejects
+   only a job whose first shift has begun, in `Asia/Kolkata`; `JOB_EXPIRE` runs
+   at the next local midnight. The gate is now the first-shift instant, shared
+   by blast eligibility, job-scoped discovery, the feed SQL and interest
+   operations, with a parity test asserting SQL and Python admit the same jobs.
+2. **D-11-17 — `available_only` default.** Both search routes shipped
+   `default=false` while the plan specifies `default=true`.
+3. **D-11-16 — batching order dependence.** The batcher read "the current
+   activation" from the tail of an `ORDER BY created_at, id` window. Rows in a
+   transaction share the clock reading and tie-break on a random UUID, so the
+   tail is an arbitrary worker: the employer could be alerted about the wrong
+   worker, a fourth individual alert could replace the required summary, or the
+   insert could collide on the outbox key and fail the user's request. The
+   occurrence is now passed explicitly and the rank uses a set difference.
+
+Evidence added for properties the acceptance review asked for and that were
+previously untested: real publisher materialization of
+`match_blast_new_job` / `interest_received` / `interest_batch_summary` with
+en/hi/or rendering, distinct dedupe keys and replay safety; two
+independent-session concurrency regressions (interest IST-day activation quota,
+per-worker blast cap) each synchronized on an observed PostgreSQL lock wait; a
+guarded-rollback regression proving a failed activation consumes no quota; the
+legacy-reconciliation schedule → claim → registered-handler → completion path;
+and a worker/employer consent role-scoping regression.
+
+Results: **1010 passed, 0 skipped, 87.81%** (floor 85%), discovery module
+**84%**. All static and auxiliary gates re-run clean; see the PR for the
+exact-head CI runs.
+
 ## Prompt 11 — Discovery and Matching (2026-12-11; PR open, awaiting owner review)
 
 On `arena/e962828e-mokama-v1` (base `5f604e4`, merged PR #14): the complete

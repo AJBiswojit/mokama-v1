@@ -1,5 +1,39 @@
 # Changelog
 
+## Prompt 11 — final merge gate (2026-12-11)
+
+Owner acceptance review of PR #15 raised three questions and one evidence gap.
+All were resolved with targeted regressions; no broad audit, no new weights, no
+new dependencies.
+
+- **Same-day eligibility corrected (D-11-15).** Discovery's work-start gate
+  compared the start *date* with today in IST, hiding an OPEN job whose first
+  shift was still ahead later the same day. E12 lists no start-date clause, the
+  Prompt 10 creation contract rejects only a job whose **first shift has begun**
+  (employment-local), and `JOB_EXPIRE` runs at the following local midnight. The
+  gate is now `now < start_date @ start_time` in `Asia/Kolkata`, shared by blast
+  eligibility, job-specific discovery, the feed (SQL) and interest operations,
+  with a SQL↔Python parity regression.
+- **`available_only` default corrected (D-11-17).** Both search routes shipped
+  `default=false`; the plan specifies `default=true`. Fixed; the flag still
+  applies to directory search only and never admits an unavailable worker into
+  blast selection or a job-scoped eligible set.
+- **Interest batching order-dependence fixed (D-11-16).** The batcher inferred
+  "the activation just written" as the last row of an `ORDER BY created_at, id`
+  window; with a shared clock reading and random UUID tie-breaks that is an
+  arbitrary worker, which could alert the wrong employer, emit a fourth
+  individual alert instead of the summary, or collide on the outbox key and fail
+  the request. The occurrence is now passed explicitly and the rank is computed
+  as a set difference, so it is order-independent.
+- **Evidence added (no behaviour change):** real publisher materialization of
+  all three notification types with en/hi/or rendering and replay safety; two
+  independent-session concurrency regressions (interest daily quota, per-worker
+  blast cap) synchronized on an observed PostgreSQL lock wait; legacy
+  reconciliation proven to flow through claim → registered handler →
+  completion; worker/employer consent role-scoping regression.
+- Tests: 1003 → **1010 passed, 0 skipped, 87.81%** coverage; discovery module
+  **80% → 84%**.
+
 ## Prompt 11 — Discovery and Matching (2026-12-11)
 
 - New capability on `arena/e962828e-mokama-v1` (base `5f604e4`, merged PR #14):
