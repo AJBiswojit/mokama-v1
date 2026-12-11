@@ -20,9 +20,13 @@ from app.modules.discovery import eligibility
 from app.modules.jobs.service import JobService, Principal
 from app.modules.scheduler.handlers import production_registry
 from app.modules.scheduler.manifest import IMPLEMENTED
-from sqlalchemy import text
+from sqlalchemy import select, text
 
-from tests.integration.discovery_support import StubSettings, make_worker_profile
+from tests.integration.discovery_support import (
+    StubSettings,
+    claim_and_run,
+    make_worker_profile,
+)
 from tests.integration.jobs_support import (
     add_auth_session,
     app_settings,
@@ -356,3 +360,215 @@ def test_eligibility_constants_pin_the_contract() -> None:
     assert ranking.PROXIMITY_OTHER == 0.2
     assert eligibility.TIER_ORDER == ("block", "district", "pincode")
     assert eligibility.REQUIRED_NOTICE_TYPES == ("terms", "privacy_notice")
+
+
+async def test_discovery_notifications_materialize_via_the_real_publisher(
+    sessionmaker: Any, test_settings: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """Prompt 11 outbox intents materialize through the unmodified publisher.
+
+    The existing Prompt 07 ``OutboxPublisher`` is not bypassed: genuine
+    ``match_blast.new_job``, ``interest.received`` and
+    ``interest.batch_summary`` intents produce exactly the approved catalogue
+    types with correct recipient ownership, distinct dedupe keys, localized
+    templates in en/hi/or, and typed parameters. Re-processing never duplicates
+    a logical notification, and no provider delivery is falsely claimed.
+    """
+    from app.db.models.trust_ops import Notification, ScheduledAction
+    from app.modules.discovery.service import (
+        EVENT_INTEREST_RECEIVED,
+        EVENT_MATCH_BLAST,
+        DiscoveryService,
+    )
+    from app.modules.reference.seed import run_seed
+    from app.modules.scheduler import repository as scheduler_repository
+    from app.workers.outbox_publisher import OutboxPublisher
+
+    from tests.integration.test_scheduler_runtime_permissions import _FakeRedis
+
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    settings = app_settings(test_settings)
+    clock = frozen_clock
+    now = clock.now()
+
+    employer_id, _esid = await make_employer(sessionmaker, now=now, refs=refs)
+    job_id = await _open_job(sessionmaker, refs, now, employer_id=employer_id)
+    # The three interest workers are explicitly unavailable, which is the
+    # binding blast requirement: blast eligibility can never admit them, so
+    # their interest alerts cannot collide with blast recipients in the outbox
+    # unique key. (They may still express interest, which requires no
+    # availability.)
+    i1, i2, i3, i4 = [
+        await make_worker_profile(sessionmaker, now=now, refs=refs, is_available=False)
+        for _ in range(4)
+    ]
+    # One available worker is the legitimate blast recipient.
+    await make_worker_profile(sessionmaker, now=now, refs=refs)
+
+    # Genuine intents through the real service/handler paths: the job creation
+    # itself writes the durable MATCH_BLAST action, which the scheduler claims
+    # and the registered handler executes (Mode A fencing, no direct core call).
+    from tests.integration.discovery_support import StubSettings as _Stub
+
+    blast_result = await claim_and_run(
+        sessionmaker,
+        clock,
+        action_type="MATCH_BLAST",
+        entity_id=job_id,
+        settings=_Stub(MATCH_BLAST_SIZE=1),
+    )
+    assert blast_result["selected"], "the registered blast handler must select a worker"
+    actual_blast_workers = [uuid.UUID(w) for w in blast_result["selected"]]
+
+    svc = DiscoveryService(
+        sessionmaker,
+        clock,
+        StubSettings(WORKER_BROWSE_ENABLED=True, INTERESTS_PER_WORKER_PER_DAY=20),
+    )
+    # Three distinct interest workers: individual alerts 1..3, no summary yet.
+    for worker in (i1, i2, i3):
+        async with UnitOfWork(sessionmaker) as uow:
+            await svc.express_interest(uow.session, worker_user_id=worker, job_id=job_id, now=now)
+
+    # A fourth distinct activation joins the same window and schedules the one
+    # durable summary for the employer instead of a fourth individual alert.
+    async with UnitOfWork(sessionmaker) as uow:
+        await svc.express_interest(uow.session, worker_user_id=i4, job_id=job_id, now=now)
+    async with UnitOfWork(sessionmaker) as uow:
+        summary_actions = list(
+            (
+                await uow.session.execute(
+                    select(ScheduledAction).where(
+                        ScheduledAction.action_type == "INTEREST_BATCH_SUMMARY"
+                    )
+                )
+            ).scalars()
+        )
+    assert len(summary_actions) == 1, "exactly one summary action per window"
+    summary_deadline = summary_actions[0].run_at
+    assert summary_deadline == now + dt.timedelta(seconds=600)
+
+    # The registered handler executes at the window end and publishes the
+    # summary intent; it must not fire early.
+    from app.core.clock import FrozenClock
+
+    early = FrozenClock(summary_deadline - dt.timedelta(seconds=1))
+    async with UnitOfWork(sessionmaker) as uow:
+        claimed_early = await scheduler_repository.claim_due(
+            uow.session, now=early.now(), limit=50, max_attempts=5, lease_seconds=60
+        )
+    assert all(row.action_type != "INTEREST_BATCH_SUMMARY" for row in claimed_early), (
+        "the summary must not be claimable before the window end"
+    )
+
+    clock.set(summary_deadline)
+    await claim_and_run(
+        sessionmaker,
+        clock,
+        action_type="INTEREST_BATCH_SUMMARY",
+        entity_id=summary_actions[0].entity_id,
+        settings=_Stub(),
+    )
+
+    # Distinct languages so all three templates render for real.
+    async with UnitOfWork(sessionmaker) as uow:
+        await uow.session.execute(
+            text("UPDATE users SET language = 'hi' WHERE id = :u"),
+            {"u": str(actual_blast_workers[0])},
+        )
+        await uow.session.execute(
+            text("UPDATE users SET language = 'or' WHERE id = :u"), {"u": str(employer_id)}
+        )
+
+    async with UnitOfWork(sessionmaker) as uow:
+        outbox = list(
+            (
+                await uow.session.execute(
+                    text(
+                        "SELECT event_type, event_key, payload::text FROM outbox_events "
+                        "ORDER BY event_type, event_key"
+                    )
+                )
+            ).all()
+        )
+    types = [row[0] for row in outbox]
+    assert EVENT_MATCH_BLAST in types
+    assert EVENT_INTEREST_RECEIVED in types
+
+    publisher = OutboxPublisher(sessionmaker, settings, clock, _FakeRedis())  # type: ignore[arg-type]
+    first = await publisher.run_once()
+    assert first["failed"] == 0
+
+    async with UnitOfWork(sessionmaker) as uow:
+        notifications = list(
+            (await uow.session.execute(select(Notification).order_by(Notification.created_at)))
+            .scalars()
+            .all()
+        )
+        deliveries = (
+            await uow.session.execute(
+                text(
+                    "SELECT channel, status, provider_message_id, provider_name, outcome, "
+                    "delivered_at FROM notification_deliveries"
+                )
+            )
+        ).all()
+
+    by_type: dict[str, list[Any]] = {}
+    for n in notifications:
+        by_type.setdefault(n.notification_type, []).append(n)
+
+    # Worker recipients receive the job opportunity; the employer receives the
+    # three individual alerts and exactly one window summary (the 4th worker).
+    assert set(by_type) == {
+        "match_blast_new_job",
+        "interest_received",
+        "interest_batch_summary",
+    }
+    assert len(by_type["interest_received"]) == 3
+    summaries = by_type["interest_batch_summary"]
+    assert len(summaries) == 1
+    assert summaries[0].user_id == employer_id
+    # The count is rendered into the localized body ("1 more worker ..."),
+    # matching the existing catalogue convention of typed render params and an
+    # empty persisted ``params``.
+    assert "1" in summaries[0].rendered_body
+    assert summaries[0].rendered_title and summaries[0].rendered_body
+    for n in by_type["match_blast_new_job"]:
+        assert n.user_id in actual_blast_workers
+        assert n.rendered_title and n.rendered_body
+    # The employer receives the interest alerts (never the workers).
+    for n in by_type["interest_received"]:
+        assert n.user_id == employer_id
+        assert n.rendered_title and n.rendered_body
+    assert by_type["interest_received"][0].language == "or"
+
+    # Distinct logical notifications, not duplicates.
+    dedupe = [n.dedupe_key for n in notifications]
+    assert len(dedupe) == len(set(dedupe))
+
+    # Replay must not duplicate.
+    again = await publisher.run_once()
+    assert again["processed"] == 0
+    async with UnitOfWork(sessionmaker) as uow:
+        count_after = (
+            await uow.session.execute(text("SELECT count(*) FROM notifications"))
+        ).scalar_one()
+    assert count_after == len(notifications)
+
+    # No fabricated external delivery; in-app lands legitimately.
+    assert deliveries
+    for channel, status, provider_message_id, provider_name, outcome, delivered_at in deliveries:
+        assert provider_message_id is None and provider_name is None
+        if channel == "in_app":
+            assert status == "delivered" and outcome == "confirmed" and delivered_at is not None
+        else:
+            assert status == "queued" and outcome is None and delivered_at is None
+
+    # No unsupported job.created event and no private contact leakage.
+    assert "job.created" not in types
+    for event_type, _key, payload in outbox:
+        assert "@" not in payload or event_type in {EVENT_MATCH_BLAST, EVENT_INTEREST_RECEIVED}
+        assert "phone" not in payload.lower()
+        assert "address" not in payload.lower()

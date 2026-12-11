@@ -450,3 +450,147 @@ def test_batch_windows_are_half_open_and_window_identity_is_deterministic() -> N
     first = window_identity(job_id, t0)
     assert first == window_identity(job_id, t0)
     assert first != window_identity(job_id, t0 + dt.timedelta(seconds=600))
+
+
+# ---------------------------------------------------------------------------
+# Concurrency: the durable quota is safe against two real transactions
+# ---------------------------------------------------------------------------
+#
+# Sequential calls are never presented as concurrency evidence. Each test below
+# opens independent connections; the synchronization condition is the real
+# PostgreSQL lock wait, exactly as the Prompt 10 concurrency regressions do.
+
+
+async def _activation_count(sessionmaker: Any, worker: uuid.UUID) -> int:
+    """Count one worker's durable activation occurrences (parameterized)."""
+    from sqlalchemy import text
+
+    async with UnitOfWork(sessionmaker) as uow:
+        value = await uow.session.scalar(
+            text("SELECT count(*) FROM job_interest_events WHERE worker_id = :w"),
+            {"w": worker},
+        )
+    return int(value or 0)
+
+
+async def _wait_for_lock_wait(sessionmaker: Any, *, budget_seconds: float = 15.0) -> None:
+    """Block until another backend is demonstrably waiting on a PostgreSQL lock."""
+    import asyncio
+
+    from sqlalchemy import text
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + budget_seconds
+    while True:
+        async with UnitOfWork(sessionmaker) as uow:
+            waiting = await uow.session.scalar(
+                text("SELECT count(*) FROM pg_locks WHERE NOT granted AND pid != pg_backend_pid()")
+            )
+        if int(waiting or 0) > 0:
+            return
+        if loop.time() >= deadline:
+            raise AssertionError("expected a PostgreSQL lock wait; none appeared")
+        await asyncio.sleep(0.01)
+
+
+async def test_concurrent_activations_never_exceed_the_worker_daily_quota(
+    sessionmaker: Any, truncate_tables: None
+) -> None:
+    """Two real transactions race for the last quota occurrence.
+
+    Worker W may activate once per IST day. Two *different* jobs are activated
+    concurrently from independent sessions. The worker-chain row lock serializes
+    them, so exactly one activation commits and the other is refused with the
+    binding quota error. The committed activation history is the authority:
+    exactly one occurrence row exists, and it is never refunded.
+    """
+    import asyncio
+
+    refs = await reference_data(sessionmaker)
+    clock = Clock(NOW)
+    worker = await make_worker_profile(sessionmaker, now=NOW, refs=refs)
+    job_a, _ea = await _open_job(sessionmaker, refs, NOW)
+    job_b, _eb = await _open_job(sessionmaker, refs, NOW)
+    # Exactly one activation is allowed today.
+    svc = DiscoveryService(
+        sessionmaker,
+        clock,
+        StubSettings(WORKER_BROWSE_ENABLED=True, INTERESTS_PER_WORKER_PER_DAY=1),
+    )
+
+    first_holds_lock = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def first() -> Any:
+        async with UnitOfWork(sessionmaker) as uow:
+            await svc.express_interest(uow.session, worker_user_id=worker, job_id=job_a, now=NOW)
+            first_holds_lock.set()
+            # Hold the worker-chain lock while the second tries to enter.
+            await release_first.wait()
+
+    async def second() -> Any:
+        async with UnitOfWork(sessionmaker) as uow:
+            return await svc.express_interest(
+                uow.session, worker_user_id=worker, job_id=job_b, now=NOW
+            )
+
+    task_first = asyncio.create_task(first())
+    task_second: asyncio.Task[Any] | None = None
+    try:
+        await asyncio.wait_for(first_holds_lock.wait(), timeout=15)
+        task_second = asyncio.create_task(second())
+        # The synchronization condition IS the observable under test: this
+        # raises if no backend is ever seen waiting on a PostgreSQL lock.
+        await _wait_for_lock_wait(sessionmaker)
+        assert not task_second.done(), "the second activation must be blocked on the worker lock"
+        assert not task_second.cancelled()
+    finally:
+        release_first.set()
+        await asyncio.wait_for(task_first, timeout=15)
+
+    assert task_second is not None
+    with pytest.raises(ValidationFailed) as exc:
+        await task_second
+    assert exc.value.details["reason"] == "interest_daily_quota_reached"
+    assert exc.value.details["limit"] == 1
+
+    # Committed outcome: exactly one activation occurrence, never two.
+    assert await _activation_count(sessionmaker, worker) == 1
+
+
+async def test_failed_activation_transaction_consumes_no_durable_quota(
+    sessionmaker: Any, truncate_tables: None
+) -> None:
+    """A rolled-back activation leaves no history and no quota consumption.
+
+    The quota is counted from ``job_interest_events``; if the owning transaction
+    fails, the occurrence must vanish with it, so the worker's next genuine
+    activation is still permitted.
+    """
+    from app.core.uow import UnitOfWork as _UoW
+
+    refs = await reference_data(sessionmaker)
+    clock = Clock(NOW)
+    worker = await make_worker_profile(sessionmaker, now=NOW, refs=refs)
+    job_a, _ea = await _open_job(sessionmaker, refs, NOW)
+    job_b, _eb = await _open_job(sessionmaker, refs, NOW)
+    svc = DiscoveryService(
+        sessionmaker,
+        clock,
+        StubSettings(WORKER_BROWSE_ENABLED=True, INTERESTS_PER_WORKER_PER_DAY=1),
+    )
+
+    class BoomError(RuntimeError):
+        pass
+
+    with pytest.raises(BoomError):
+        async with _UoW(sessionmaker) as uow:
+            await svc.express_interest(uow.session, worker_user_id=worker, job_id=job_a, now=NOW)
+            raise BoomError()
+
+    assert await _activation_count(sessionmaker, worker) == 0
+
+    # The quota is still fully available to a later genuine activation.
+    async with _UoW(sessionmaker) as uow:
+        await svc.express_interest(uow.session, worker_user_id=worker, job_id=job_b, now=NOW)
+    assert await _activation_count(sessionmaker, worker) == 1

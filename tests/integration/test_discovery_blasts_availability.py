@@ -327,6 +327,30 @@ async def test_legacy_reconciliation_is_bounded_oldest_first_and_identity_reusin
     payload = dict(blast_action.payload or {})
     assert payload["job_created_at"] == (NOW - dt.timedelta(days=30)).isoformat()
 
+    # D-11-18: a reconciled action is an ordinary scheduled row, so the normal
+    # scheduler claims it and the registered handler executes it. Nothing is
+    # blasted inline inside the operator call.
+    worker = await make_worker_profile(sessionmaker, now=NOW, refs=refs, honour_score=80)
+    assert await _blasts(sessionmaker, old_job) == []
+    run_at = blast_action.run_at
+    clock.set(max(run_at, NOW))
+    # The action is claimable and, once run, writes real blast + outbox rows.
+    outcome = await claim_and_run(
+        sessionmaker,
+        clock,
+        action_type=MATCH_BLAST,
+        entity_id=old_job,
+        settings=StubSettings(MATCH_BLAST_SIZE=1),
+    )
+    assert outcome["job_id"] == str(old_job)
+    blasts = await _blasts(sessionmaker, old_job)
+    assert len(blasts) == 1
+    assert blasts[0].worker_id == worker
+    # The blast timestamp is the execution time, never the legacy job's creation.
+    assert blasts[0].sent_at == clock.now()
+    intents = await outbox_events(sessionmaker, event_type="match_blast.new_job")
+    assert [i.event_key for i in intents] == [f"match_blast.new_job:{old_job}:{worker}"]
+
 
 # ---------------------------------------------------------------------------
 # §34 item 5: availability
@@ -467,3 +491,152 @@ async def test_stale_availability_generation_fails_its_fence(
     refreshed = await _profile_row(sessionmaker, worker)
     assert refreshed.is_available is False
     assert refreshed.available_updated_at == NOW + dt.timedelta(hours=24, seconds=1)
+
+
+# ---------------------------------------------------------------------------
+# Concurrency: the per-worker daily blast cap survives two real jobs racing
+# ---------------------------------------------------------------------------
+
+
+async def _blast_count(sessionmaker: Any, worker: uuid.UUID) -> int:
+    """Count one worker's committed blast rows (parameterized)."""
+    from sqlalchemy import text
+
+    async with UnitOfWork(sessionmaker) as uow:
+        value = await uow.session.scalar(
+            text("SELECT count(*) FROM match_blasts WHERE worker_id = :w"), {"w": worker}
+        )
+    return int(value or 0)
+
+
+async def _wait_for_lock_wait(sessionmaker: Any, *, budget_seconds: float = 15.0) -> None:
+    import asyncio
+
+    from sqlalchemy import text as _text
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + budget_seconds
+    while True:
+        async with UnitOfWork(sessionmaker) as uow:
+            waiting = await uow.session.scalar(
+                _text("SELECT count(*) FROM pg_locks WHERE NOT granted AND pid != pg_backend_pid()")
+            )
+        if int(waiting or 0) > 0:
+            return
+        if loop.time() >= deadline:
+            raise AssertionError("expected a PostgreSQL lock wait; none appeared")
+        await asyncio.sleep(0.01)
+
+
+async def test_concurrent_blasts_for_different_jobs_respect_the_worker_daily_cap(
+    sessionmaker: Any, truncate_tables: None
+) -> None:
+    """Two jobs blast the same worker at once; the cap is a committed invariant.
+
+    Each job's blast is its own scheduled action. Worker W's daily cap is 1, and
+    W is the only eligible candidate for both jobs. The two handler runs are
+    independent transactions: the worker-chain row lock serializes their quota
+    decisions, so the committed ``match_blasts`` count for W can never exceed
+    the cap - one blast is written, the other job simply gets no second blast
+    for W. This is PostgreSQL evidence, not a Redis counter.
+    """
+    import asyncio
+
+    refs = await reference_data(sessionmaker)
+    clock = Clock(NOW)
+    user_id, _sid, profile_id = await _employer_with_profile(sessionmaker, NOW, refs)
+    job_a = await add_job_row(
+        sessionmaker,
+        employer_id=user_id,
+        employer_profile_id=profile_id,
+        refs=refs,
+        now=NOW,
+        start_date=dt.date(2026, 12, 20),
+    )
+    job_b = await add_job_row(
+        sessionmaker,
+        employer_id=user_id,
+        employer_profile_id=profile_id,
+        refs=refs,
+        now=NOW,
+        start_date=dt.date(2026, 12, 21),
+    )
+    worker = await make_worker_profile(sessionmaker, now=NOW, refs=refs, honour_score=90)
+
+    settings = StubSettings(MATCH_BLAST_SIZE=1, MATCH_BLASTS_PER_WORKER_PER_DAY=1)
+    from app.modules.discovery.service import trigger_match_blast
+
+    for job_id in (job_a, job_b):
+        job = await job_row(sessionmaker, job_id)
+        async with UnitOfWork(sessionmaker) as uow:
+            await trigger_match_blast(uow.session, job=job, now=NOW)
+
+    first_holds = asyncio.Event()
+    release_first = asyncio.Event()
+
+    # Execute through the registered handler, but hold the transaction open for
+    # the first blast so the second genuinely contends on the worker lock.
+    from app.modules.scheduler import repository as scheduler_repository
+    from app.modules.scheduler.contracts import Claim, HandlerContext
+    from app.modules.scheduler.handlers import production_registry
+
+    async with UnitOfWork(sessionmaker) as uow:
+        claimed = await scheduler_repository.claim_due(
+            uow.session, now=NOW, limit=10, max_attempts=5, lease_seconds=60
+        )
+    claims = {row.entity_id: row for row in claimed if row.action_type == "MATCH_BLAST"}
+    assert set(claims) == {job_a, job_b}
+
+    def _claim(row: Any) -> Claim:
+        return Claim(
+            action_id=row.id,
+            action_type=row.action_type,
+            entity_type=row.entity_type,
+            entity_id=row.entity_id,
+            logical_key=row.logical_key,
+            payload=dict(row.payload or {}),
+            lease_token=row.lease_token,
+            fencing_token=row.fencing_token,
+            attempts=row.attempts,
+            original_run_at=row.original_run_at,
+        )
+
+    handler = production_registry().get("MATCH_BLAST")
+    assert handler is not None
+
+    async def first() -> dict[str, Any]:
+        async with UnitOfWork(sessionmaker) as uow:
+            ctx = HandlerContext(
+                session=uow.session, claim=_claim(claims[job_a]), clock=clock, settings=settings
+            )
+            result = await handler.run(ctx)  # type: ignore[arg-type]
+            first_holds.set()
+            await release_first.wait()
+        return dict(result.result or {})
+
+    async def second() -> dict[str, Any]:
+        async with UnitOfWork(sessionmaker) as uow:
+            ctx = HandlerContext(
+                session=uow.session, claim=_claim(claims[job_b]), clock=clock, settings=settings
+            )
+            result = await handler.run(ctx)  # type: ignore[arg-type]
+        return dict(result.result or {})
+
+    task_first = asyncio.create_task(first())
+    task_second: asyncio.Task[dict[str, Any]] | None = None
+    try:
+        await asyncio.wait_for(first_holds.wait(), timeout=15)
+        task_second = asyncio.create_task(second())
+        await _wait_for_lock_wait(sessionmaker)
+        assert not task_second.done(), "the second blast must block on the worker lock"
+    finally:
+        release_first.set()
+        await asyncio.wait_for(task_first, timeout=15)
+    assert task_second is not None
+    second_result = await asyncio.wait_for(task_second, timeout=15)
+
+    # Committed invariant: exactly one blast for the worker, never two.
+    total = await _blast_count(sessionmaker, worker)
+    assert total == 1, f"expected exactly one committed blast, got {total}"
+    # And the losing job selected nobody for this worker.
+    assert str(worker) not in [str(w) for w in second_result.get("selected", [])]
