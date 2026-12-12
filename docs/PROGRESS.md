@@ -40,7 +40,10 @@ on the second cycle because the generation was hard-coded to `2` (D-12-14), and 
 terminal request made its listing unexpirable forever (D-12-15). New evidence:
 `test_requests_grants.py` (14), `test_requests_reopen.py` (7), and targeted
 additions to the service/scheduler/API suites and `test_migrations.py` (2).
-Final totals: **1137 passed, 0 skipped, 87.69%**; integration 602, unit 535.
+Final totals: **1137 passed, 0 skipped, 87.69%**; integration 602, unit 535;
+`mypy` clean over the full CI scope (231 files). PR #16 head `81e83359`, CI run
+`48913374616` green on all four jobs; the 19-area PASS/FAIL report is posted as a
+PR comment. Awaiting owner approval; not merged; Prompt 13 not started.
 
 
 ## Prompt 11 — final merge gate (2026-12-11; PR #15 updated, awaiting owner approval)

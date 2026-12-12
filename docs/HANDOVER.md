@@ -70,9 +70,24 @@ log/diagnostic confidentiality sweep) and `test_migrations.py` (+2, the Prompt 1
 upgrade/downgrade round-trip with the downgrade's own refusal path).
 
 Totals after the gate: **1137 passed, 0 skipped, 87.69%** coverage (floor 85);
-integration 602, unit 535. Ruff clean, format 231 files, strict mypy 139 source
-files, `check_docs` 9/9, docker + workflow validators PASS, both lockfile audits
-clean, `alembic check` clean at single head `f1c8d3a65b92` / 67 tables.
+integration 602, unit 535. Ruff clean, format 231 files, strict mypy **231 source
+files** (the full CI scope: `app`, `scripts`, `tests`), `check_docs` 9/9, docker +
+workflow validators PASS, both lockfile audits clean, `alembic check` clean at
+single head `f1c8d3a65b92` / 67 tables.
+
+**A CI failure worth remembering.** The first gate push passed `mypy app` locally
+but CI failed in ~1 minute because the workflow runs **`python -m mypy`** over
+`app`, `scripts` *and* `tests`. Widening the shared `claim_and_run` helper to
+`dict[str, Any] | None` therefore broke `union-attr`/`index` checks in three
+delivered Prompt 11 suites. Fixed by splitting it: `claim_and_run` keeps the
+strict return and raises when nothing is claimable; `claim_and_run_optional`
+carries the nullable variant. **Always run `make typecheck` / `python -m mypy`
+bare, never `mypy app`, before pushing.**
+
+Final state: PR #16 head `81e83359`, `MERGEABLE`, run `48913374616` green on all
+four jobs (`py3.11`, `py3.12`, `dependency audit`, `workflow syntax`).
+19-area PASS/FAIL report posted as a PR comment. **Not merged**; Prompt 13 not
+started.
 
 Do not merge the PR (owner review required), do not push to `main`, and do not
 start Prompt 13 from this branch.
