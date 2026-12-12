@@ -28,11 +28,19 @@ unregistered and unscheduled; `BOOKING_EXPIRE`'s relation to the funding window
 is documented as unresolved rather than aliased (D-12-10).
 
 Evidence: new suites `tests/unit/test_requests_contracts.py` (42) and
-`tests/integration/test_requests_{service,api,scheduler}.py` (32 + 12 + 7) on real
+`tests/integration/test_requests_{service,api,scheduler}.py` (38 + 13 + 9) on real
 PostgreSQL with independent sessions, real ASGI clients and the real scheduler
-claim→fence→complete path. Plus 3 pre-existing unit tests and the migration-head
-assertions updated for the new head/edges/catalogue. See the delivery report for
-the exact totals.
+claim→fence→complete path. Plus 2 pre-existing unit tests and the migration-head
+assertions updated for the new head/edges/catalogue.
+
+**Final merge gate (2026-12-12).** The owner's 19-area acceptance gate found and
+corrected three genuine defects — offered terms were complete but not immutable
+under the runtime role (D-12-13), a reopened listing could lose its expiry timer
+on the second cycle because the generation was hard-coded to `2` (D-12-14), and a
+terminal request made its listing unexpirable forever (D-12-15). New evidence:
+`test_requests_grants.py` (14), `test_requests_reopen.py` (7), and targeted
+additions to the service/scheduler/API suites and `test_migrations.py` (2).
+Final totals: **1137 passed, 0 skipped, 87.69%**; integration 602, unit 535.
 
 
 ## Prompt 11 — final merge gate (2026-12-11; PR #15 updated, awaiting owner approval)

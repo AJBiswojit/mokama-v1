@@ -322,7 +322,7 @@ async def claim_and_run(
     action_type: str,
     entity_id: uuid.UUID,
     settings: Any = None,
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     """Claim one due action exactly as the engine does, then run its handler.
 
     Business locks precede the fence inside the handler; completion commits
@@ -337,7 +337,27 @@ async def claim_and_run(
         rows = await scheduler_repository.claim_due(
             uow.session, now=clock.now(), limit=10, max_attempts=5, lease_seconds=60
         )
-    row = next(r for r in rows if r.entity_id == entity_id and r.action_type == action_type)
+        target = next(
+            (r for r in rows if r.entity_id == entity_id and r.action_type == action_type),
+            None,
+        )
+        # The engine claims a batch and then runs every row. This helper runs one
+        # row, so the rest of the batch is handed back untouched instead of being
+        # left leased: an idle claim would otherwise strand a sibling timer in
+        # ``running`` for the rest of the test.
+        for row in rows:
+            if row is target:
+                continue
+            row.status = "pending"
+            row.attempts -= 1
+            row.lease_token = None
+            row.lease_expires_at = None
+            row.claimed_at = None
+    if target is None:
+        # Nothing of that type is due for this entity: the action was cancelled or
+        # superseded before its deadline, which is the primary no-op path.
+        return None
+    row = target
     claim = Claim(
         action_id=row.id,
         action_type=row.action_type,

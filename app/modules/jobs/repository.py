@@ -301,19 +301,25 @@ async def add_status_event(session: TransactionSession, event: JobStatusEvent) -
 # --- commitment probes -------------------------------------------------------
 
 
+async def any_request_exists(session: TransactionSession, job_id: uuid.UUID) -> bool:
+    """Any request row, in any state. Used to refuse a term rewrite/erasure."""
+    return bool(
+        await session.scalar(select(JobRequest.id).where(JobRequest.job_id == job_id).limit(1))
+    )
+
+
 async def pending_request_exists(session: TransactionSession, job_id: uuid.UUID) -> bool:
+    """Whether the listing currently carries a *live* (``PENDING``) offer.
+
+    Terminal requests are permanent history, not obligations: only a pending one
+    may block closing the listing.
+    """
     return bool(
         await session.scalar(
             select(JobRequest.id)
             .where(JobRequest.job_id == job_id, JobRequest.status == "PENDING")
             .limit(1)
         )
-    )
-
-
-async def any_request_exists(session: TransactionSession, job_id: uuid.UUID) -> bool:
-    return bool(
-        await session.scalar(select(JobRequest.id).where(JobRequest.job_id == job_id).limit(1))
     )
 
 

@@ -48,7 +48,7 @@ from app.modules.requests.service import (
     WorkersNotEligible,
     request_deadline,
 )
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import Range
 
 from tests.integration.jobs_support import job_body
@@ -799,6 +799,7 @@ async def test_response_statistics_are_answered_only_and_duplicate_safe(
             )
         ).scalar_one()
         row.status = "EXPIRED"  # the handler applies exactly this write
+
     async with UnitOfWork(sessionmaker) as uow:
         average, count = await request_repository.answered_response_average(
             uow.session, worker_id=worker
@@ -1454,3 +1455,361 @@ async def test_validation_of_request_ttl_setting(
             clock=frozen_clock,
             service=service_for(frozen_clock, REQUEST_TTL_SECONDS=0),
         )
+
+
+# ---------------------------------------------------------------------------
+# Final merge gate evidence: configuration drift, lock waits, fairness
+# ---------------------------------------------------------------------------
+
+
+async def test_a_later_settings_change_cannot_rewrite_or_extend_a_deadline(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """§4: the deadline is captured once; a TTL change affects new offers only."""
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    now = frozen_clock.now()
+    employer, _ = await make_employer(sessionmaker, now=now, refs=refs)
+    worker, _ = await make_worker(sessionmaker, now=now, refs=refs)
+    job_id = await create_job(sessionmaker, employer_id=employer, refs=refs, clock=frozen_clock)
+    body = await send_request(
+        sessionmaker,
+        employer_id=employer,
+        job_id=job_id,
+        worker_id=worker,
+        clock=frozen_clock,
+        service=service_for(frozen_clock, REQUEST_TTL_SECONDS=600),
+    )
+    request_id = uuid.UUID(body["request"]["id"])
+    async with UnitOfWork(sessionmaker) as uow:
+        stored = (
+            await uow.session.execute(select(JobRequest).where(JobRequest.id == request_id))
+        ).scalar_one()
+        action_deadline = await uow.session.scalar(
+            select(ScheduledAction.run_at).where(
+                ScheduledAction.action_type == REQUEST_EXPIRE,
+                ScheduledAction.entity_id == request_id,
+            )
+        )
+    original_expiry = stored.expires_at
+    assert original_expiry == now + dt.timedelta(seconds=600)
+    assert action_deadline == original_expiry
+
+    # The operator raises the TTL. The outstanding offer is untouched: neither the
+    # row nor the timer moves, and a new offer would be the only thing affected.
+    drifted = service_for(frozen_clock, REQUEST_TTL_SECONDS=900)
+    frozen_clock.advance(seconds=601)
+    with pytest.raises(RequestNotAvailableError) as raised:
+        async with UnitOfWork(sessionmaker) as uow:
+            await drifted.accept(
+                uow.session, principal=Principal(worker, uuid.uuid4()), request_id=request_id
+            )
+    assert raised.value.details["reason"] == "request_expired"
+    async with UnitOfWork(sessionmaker) as uow:
+        again = (
+            await uow.session.execute(select(JobRequest).where(JobRequest.id == request_id))
+        ).scalar_one()
+        still_due = await uow.session.scalar(
+            select(ScheduledAction.run_at).where(
+                ScheduledAction.action_type == REQUEST_EXPIRE,
+                ScheduledAction.entity_id == request_id,
+            )
+        )
+    assert again.expires_at == original_expiry
+    assert still_due == original_expiry
+    assert again.status == "PENDING"  # a raised TTL is not a validity extension
+
+
+async def test_an_escrow_offer_stays_fail_closed_after_a_mode_change(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """§2: the change is refused in the other direction too (ESCROW -> RECORD_ONLY)."""
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    now = frozen_clock.now()
+    employer, _ = await make_employer(sessionmaker, now=now, refs=refs)
+    worker, _ = await make_worker(sessionmaker, now=now, refs=refs)
+    job_id = await create_job(sessionmaker, employer_id=employer, refs=refs, clock=frozen_clock)
+    body = await send_request(
+        sessionmaker,
+        employer_id=employer,
+        job_id=job_id,
+        worker_id=worker,
+        clock=frozen_clock,
+        service=service_for(frozen_clock, payment_mode="ESCROW"),
+    )
+    assert body["request"]["payment_mode"] == "ESCROW"
+    request_id = uuid.UUID(body["request"]["id"])
+
+    # The deployment is switched to RECORD_ONLY. The stored offer is the contract,
+    # so acceptance still refuses rather than silently booking a different mode.
+    with pytest.raises(EscrowUnavailableError) as raised:
+        async with UnitOfWork(sessionmaker) as uow:
+            await service_for(frozen_clock, payment_mode="RECORD_ONLY").accept(
+                uow.session, principal=Principal(worker, uuid.uuid4()), request_id=request_id
+            )
+    assert raised.value.details["offered_payment_mode"] == "ESCROW"
+    async with UnitOfWork(sessionmaker) as uow:
+        assert (await uow.session.execute(select(BookingAssignment))).scalars().all() == []
+        assert (await uow.session.execute(select(BookingReservation))).scalars().all() == []
+        request = (
+            await uow.session.execute(select(JobRequest).where(JobRequest.id == request_id))
+        ).scalar_one()
+    assert request.payment_mode == "ESCROW"
+    assert request.status == "PENDING"
+
+
+async def _wait_for_lock_wait(sessionmaker: Any, *, budget_seconds: float = 15.0) -> None:
+    """Block until another backend is demonstrably waiting on a PostgreSQL lock."""
+    from sqlalchemy import text
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + budget_seconds
+    while True:
+        async with UnitOfWork(sessionmaker) as uow:
+            waiting = await uow.session.scalar(
+                text("SELECT count(*) FROM pg_locks WHERE NOT granted AND pid != pg_backend_pid()")
+            )
+        if int(waiting or 0) > 0:
+            return
+        if loop.time() >= deadline:
+            raise AssertionError("expected a PostgreSQL lock wait; none appeared")
+        await asyncio.sleep(0.01)
+
+
+async def test_concurrent_acceptance_is_serialized_by_a_real_row_lock(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """§5: the loser is blocked on the job row lock before it is refused.
+
+    The synchronization condition is the observable: the probe raises if no
+    backend is ever seen waiting on a PostgreSQL lock, so this cannot pass by
+    both acceptances simply running one after the other.
+    """
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    now = frozen_clock.now()
+    employer, _ = await make_employer(sessionmaker, now=now, refs=refs)
+    worker, worker_session = await make_worker(sessionmaker, now=now, refs=refs)
+    job_id = await create_job(sessionmaker, employer_id=employer, refs=refs, clock=frozen_clock)
+    body = await send_request(
+        sessionmaker, employer_id=employer, job_id=job_id, worker_id=worker, clock=frozen_clock
+    )
+    request_id = uuid.UUID(body["request"]["id"])
+    svc = service_for(frozen_clock)
+
+    first_holds_lock = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def first() -> str:
+        try:
+            async with UnitOfWork(sessionmaker) as uow:
+                await svc.accept(
+                    uow.session,
+                    principal=Principal(worker, worker_session),
+                    request_id=request_id,
+                )
+                first_holds_lock.set()
+                # Hold the job/request locks open while the second attempt enters.
+                await asyncio.wait_for(release_first.wait(), timeout=15)
+            return "accepted"
+        except (RequestNotAvailableError, RequestConflict, InvalidStateTransition):
+            return "refused"
+
+    async def second() -> str:
+        try:
+            async with UnitOfWork(sessionmaker) as uow:
+                await svc.accept(
+                    uow.session,
+                    principal=Principal(worker, worker_session),
+                    request_id=request_id,
+                )
+            return "accepted"
+        except (RequestNotAvailableError, RequestConflict, InvalidStateTransition):
+            return "refused"
+
+    task_first = asyncio.create_task(first())
+    task_second: asyncio.Task[str] | None = None
+    try:
+        await asyncio.wait_for(first_holds_lock.wait(), timeout=15)
+        task_second = asyncio.create_task(second())
+        await _wait_for_lock_wait(sessionmaker)
+        assert not task_second.done(), "the second acceptance must be blocked on the job lock"
+    finally:
+        release_first.set()
+        assert await asyncio.wait_for(task_first, timeout=15) == "accepted"
+
+    assert task_second is not None
+    assert await asyncio.wait_for(task_second, timeout=15) == "refused"
+    async with UnitOfWork(sessionmaker) as uow:
+        assignments = (
+            (
+                await uow.session.execute(
+                    select(BookingAssignment).where(BookingAssignment.job_id == job_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        reservations = (await uow.session.execute(select(BookingReservation))).scalars().all()
+        job = (await uow.session.execute(select(Job).where(Job.id == job_id))).scalar_one()
+        request = (
+            await uow.session.execute(select(JobRequest).where(JobRequest.id == request_id))
+        ).scalar_one()
+    # The losing transaction left no partial effect at all.
+    assert len(assignments) == 1
+    assert len(reservations) == 1
+    assert job.status == "BOOKED"
+    assert request.status == "ACCEPTED"
+
+
+async def test_response_statistics_stay_exact_under_concurrent_responses(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """§8: two responses for one worker serialize on the profile row.
+
+    The statistic is recomputed from the request rows after each answer, so the
+    committed average must equal the mean of both measurements - neither a lost
+    update nor a double count.
+    """
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    now = frozen_clock.now()
+    employer, _ = await make_employer(sessionmaker, now=now, refs=refs)
+    worker, worker_session = await make_worker(sessionmaker, now=now, refs=refs)
+    job_a = await create_job(sessionmaker, employer_id=employer, refs=refs, clock=frozen_clock)
+    body_a = await send_request(
+        sessionmaker, employer_id=employer, job_id=job_a, worker_id=worker, clock=frozen_clock
+    )
+    frozen_clock.advance(seconds=60)
+    job_b = await create_job(sessionmaker, employer_id=employer, refs=refs, clock=frozen_clock)
+    body_b = await send_request(
+        sessionmaker, employer_id=employer, job_id=job_b, worker_id=worker, clock=frozen_clock
+    )
+    frozen_clock.advance(seconds=30)
+    svc = service_for(frozen_clock)
+    request_ids = [uuid.UUID(body_a["request"]["id"]), uuid.UUID(body_b["request"]["id"])]
+
+    async def reject(request_id: uuid.UUID) -> str:
+        async with UnitOfWork(sessionmaker) as uow:
+            await svc.reject(
+                uow.session,
+                principal=Principal(worker, worker_session),
+                request_id=request_id,
+            )
+        return "rejected"
+
+    outcomes = await asyncio.gather(*(reject(rid) for rid in request_ids))
+    assert outcomes == ["rejected", "rejected"]
+
+    from app.modules.requests import repository as request_repository
+
+    async with UnitOfWork(sessionmaker) as uow:
+        average, count = await request_repository.answered_response_average(
+            uow.session, worker_id=worker
+        )
+        profile = (
+            await uow.session.execute(select(WorkerProfile).where(WorkerProfile.user_id == worker))
+        ).scalar_one()
+        rows = (
+            await uow.session.execute(
+                select(JobRequest.response_seconds, JobRequest.responded_at).where(
+                    JobRequest.worker_id == worker
+                )
+            )
+        ).all()
+    measured = sorted(int(row[0]) for row in rows if row[0] is not None)
+    # 90s (request A) and 30s (request B): both answered, no observation lost.
+    assert measured == [30, 90]
+    assert count == 2
+    assert average == 60
+    assert profile.avg_response_seconds == 60
+    assert all(row[1] is not None for row in rows)
+
+
+async def test_acceptance_at_exactly_five_minutes_is_still_a_fast_accept(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """§9: the reward boundary is inclusive at 300 seconds and excludes 301."""
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    now = frozen_clock.now()
+    employer, _ = await make_employer(sessionmaker, now=now, refs=refs)
+    worker, _ = await make_worker(sessionmaker, now=now, refs=refs)
+    job_id = await create_job(sessionmaker, employer_id=employer, refs=refs, clock=frozen_clock)
+    body = await send_request(
+        sessionmaker, employer_id=employer, job_id=job_id, worker_id=worker, clock=frozen_clock
+    )
+    request_id = uuid.UUID(body["request"]["id"])
+    frozen_clock.advance(seconds=300)  # exactly the window
+    async with UnitOfWork(sessionmaker) as uow:
+        accepted = await service_for(frozen_clock).accept(
+            uow.session, principal=Principal(worker, uuid.uuid4()), request_id=request_id
+        )
+    assert accepted["honour"] is not None
+    assert accepted["honour"]["event"] == "fast_accept"
+    assert accepted["honour"]["effective_delta"] == 2
+    async with UnitOfWork(sessionmaker) as uow:
+        assignment = (
+            await uow.session.execute(
+                select(BookingAssignment).where(BookingAssignment.job_id == job_id)
+            )
+        ).scalar_one()
+        events = (
+            (
+                await uow.session.execute(
+                    select(HonourEvent).where(
+                        HonourEvent.event_type == HonourEventType.FAST_ACCEPT.value,
+                        HonourEvent.assignment_id == assignment.id,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        profile = (
+            await uow.session.execute(select(WorkerProfile).where(WorkerProfile.user_id == worker))
+        ).scalar_one()
+    assert len(events) == 1
+    assert events[0].assignment_id == assignment.id
+    assert events[0].job_id is None  # the scope is the assignment, not the listing
+    assert profile.honour_score == 52  # the neutral 50 plus the +2 reward
+
+
+async def test_a_second_active_assignment_for_one_listing_is_rejected(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """§6: ``uq_booking_assignments_active_job`` is the second database guard."""
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    now = frozen_clock.now()
+    employer, _ = await make_employer(sessionmaker, now=now, refs=refs)
+    worker, _ = await make_worker(sessionmaker, now=now, refs=refs)
+    job_id = await create_job(sessionmaker, employer_id=employer, refs=refs, clock=frozen_clock)
+    body = await send_request(
+        sessionmaker, employer_id=employer, job_id=job_id, worker_id=worker, clock=frozen_clock
+    )
+    async with UnitOfWork(sessionmaker) as uow:
+        await service_for(frozen_clock).accept(
+            uow.session,
+            principal=Principal(worker, uuid.uuid4()),
+            request_id=uuid.UUID(body["request"]["id"]),
+        )
+
+    # A bypassing writer tries to place a second *active* assignment on the same
+    # listing. The partial unique index - not the service - refuses it.
+    with pytest.raises(Exception) as raised:
+        async with UnitOfWork(sessionmaker) as uow:
+            await uow.session.execute(
+                text(
+                    "INSERT INTO booking_assignments (id, job_id, employer_id, worker_id, "
+                    "status, payment_mode, terms_snapshot, snapshot_version, accepted_at, "
+                    "booking_deadline, created_at, updated_at) "
+                    "SELECT gen_random_uuid(), job_id, employer_id, worker_id, 'booked', "
+                    "payment_mode, terms_snapshot, snapshot_version, accepted_at, "
+                    "booking_deadline, created_at, updated_at FROM booking_assignments "
+                    "WHERE job_id = :j"
+                ),
+                {"j": job_id},
+            )
+    assert "uq_booking_assignments_active_job" in str(raised.value)

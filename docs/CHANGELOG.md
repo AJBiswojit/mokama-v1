@@ -81,6 +81,48 @@ attendance, daily/hourly work units, disputes, provider calls, and any
 `BOOKING_EXPIRE` stay unregistered and unscheduled.
 
 
+### Final merge gate corrections (2026-12-12)
+
+Three genuine defects found while gathering the owner's 19 evidence areas, all
+corrected within the approved scope; no new framework, no new dependency, no
+second offer table (D-12-13, D-12-14, D-12-15).
+
+- **Offered-term immutability was completeness, not immutability.** `mokama_app`
+  holds column-level `UPDATE` on all fifteen `job_requests` columns, so the three
+  provenance columns could be rewritten after the worker saw the offer. Added
+  `guard_job_request_offer()` + `trg_job_request_offer_immutable`, mirroring
+  `guard_booking_assignment_terms()`: all `DELETE`s refused, one-time attach from
+  all-`NULL`, every later change to `offer_snapshot`/`payment_mode`/
+  `offer_version` refused — including clearing them or changing all three
+  together. Lifecycle columns stay writable.
+- **A reopened listing could lose its timer forever.** `_rearm_job_expiry`
+  hard-coded generation `2`; the second reopen cancelled the live `JOB_EXPIRE` and
+  could not recreate it, leaving the listing `OPEN` and unexpirable. It now
+  supersedes with `latest_generation() + 1`, refuses to arm a deadline that has
+  already passed, and closes the listing instead.
+- **A terminal request made its listing immortal.** `JOB_EXPIRE` treated any
+  request row as a commitment, so once an offer was rejected/withdrawn/expired the
+  handler no-opped forever. The probe is now `pending_request_exists`; the handler
+  also re-arms a listing it finds unarmed with a future deadline.
+- Documentation of the *effects* a later prompt must know: request rows can never be
+  deleted (the grant persists, the trigger refuses), and `any_request_exists`
+  remains the history test, not the commitment test.
+
+Evidence added under the gate (no behaviour change):
+`test_requests_grants.py` (14) proves each prohibited offer write as
+`mokama_app`, the accepted-assignment terms likewise, and the single offer home;
+`test_requests_reopen.py` (7) pins supersession, generation growth, unexpirable-
+listing repair and cancellation atomicity; `test_requests_service.py` adds lock-
+wait-synchronised concurrent acceptance, concurrent answered-response fairness,
+the exact 300-second Honour boundary, the ESCROW→RECORD_ONLY drift refusal, TTL
+drift not rewriting a deadline, and `uq_booking_assignments_active_job`;
+`test_requests_scheduler.py` adds the real `SchedulerEngine.tick()` path with a
+stale-fence rollback and a real `OutboxPublisher` materialization;
+`test_requests_api.py` adds a full log/diagnostic confidentiality sweep with
+synthetic markers; `test_migrations.py` adds the Prompt 12 upgrade/downgrade
+round-trip including the downgrade's own refusal path.
+
+
 ## Prompt 11 — final merge gate (2026-12-11)
 
 Owner acceptance review of PR #15 raised three questions and one evidence gap.

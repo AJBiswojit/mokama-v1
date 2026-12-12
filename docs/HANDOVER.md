@@ -32,12 +32,47 @@ partial index; 67 application tables; single head; `alembic check` clean;
 downgrade refuses once a request is accepted or carries an offer).
 
 Evidence: `tests/unit/test_requests_contracts.py` (42) and
-`tests/integration/test_requests_{service,api,scheduler}.py` (32/12/7) run on
+`tests/integration/test_requests_{service,api,scheduler}.py` (38/13/9) run on
 real PostgreSQL with independent sessions, real ASGI clients and the real
 scheduler claim→fence→complete path, including an accept-vs-reject race, an
 accept-vs-expiry race, the GiST exclusion proof and atomic rollback on an
 injected outbox failure. Delivery report carries the exact totals, CI run IDs and
 the merge recommendation.
+
+### Final merge gate (2026-12-12) — three defects corrected
+
+The owner's 19-area gate found three genuine defects, all fixed within the
+approved scope (D-12-13, D-12-14, D-12-15):
+
+1. **Offered terms were complete, not immutable.** `mokama_app` holds
+   column-level `UPDATE` on all fifteen `job_requests` columns, so the three
+   provenance columns could be rewritten after the worker saw the offer. Added
+   `guard_job_request_offer()` + `trg_job_request_offer_immutable`: every
+   `DELETE` refused, one-time attach from all-`NULL` for genuine legacy rows,
+   every later change to the three columns refused (alone, cleared, or together).
+2. **A reopened listing could lose its timer forever.** `_rearm_job_expiry`
+   hard-coded generation `2`; the second reopen cancelled the live `JOB_EXPIRE`
+   and could not recreate it, leaving the listing `OPEN` and unexpirable. It now
+   supersedes with `latest_generation() + 1`, refuses to arm a past deadline and
+   closes the listing instead.
+3. **A terminal request made its listing immortal.** `JOB_EXPIRE` counted any
+   request row as a commitment, so after a rejection/withdrawal/expiry the
+   handler no-opped forever. The probe is now `pending_request_exists`; a no-op
+   that leaves a future-deadline listing unarmed re-arms it.
+
+Gate-added suites: `test_requests_grants.py` (14),
+`test_requests_reopen.py` (7), plus new cases in `test_requests_service.py`
+(38, incl. lock-wait-synchronised concurrent acceptance and concurrent
+answered-response fairness), `test_requests_scheduler.py` (9, incl. the real
+`SchedulerEngine.tick()` path with a stale-fence rollback and a real
+`OutboxPublisher` materialization), `test_requests_api.py` (13, incl. a
+log/diagnostic confidentiality sweep) and `test_migrations.py` (+2, the Prompt 12
+upgrade/downgrade round-trip with the downgrade's own refusal path).
+
+Totals after the gate: **1137 passed, 0 skipped, 87.69%** coverage (floor 85);
+integration 602, unit 535. Ruff clean, format 231 files, strict mypy 139 source
+files, `check_docs` 9/9, docker + workflow validators PASS, both lockfile audits
+clean, `alembic check` clean at single head `f1c8d3a65b92` / 67 tables.
 
 Do not merge the PR (owner review required), do not push to `main`, and do not
 start Prompt 13 from this branch.

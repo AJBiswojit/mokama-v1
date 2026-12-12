@@ -1712,3 +1712,112 @@ carries the "your listing is live again" message instead.
 **Consequence.** Owners/recipients are explicit in each payload (`user_id`,
 `role`), and a missing template fails `validate_catalogue_completeness()` in CI
 rather than silently dropping a notification at runtime.
+
+## Prompt 12 — final merge gate (2026-12-12)
+
+Owner acceptance review of PR #16 asked for 19 evidence areas, reusing the
+delivered evidence and adding targeted regressions only where critical evidence
+was missing. Three genuine defects were found and corrected inside the approved
+scope. They are recorded here because each one changes a guarantee a later prompt
+must not quietly undo.
+
+## D-12-13 — The offer guard is a row guard, because the grants cannot be one (2026-12-12)
+
+**Context.** `offer_provenance_complete` proves the three provenance columns move
+*together*; it says nothing about whether they may move at all. Prompt 02 grants
+`mokama_app` table-level `INSERT`/`SELECT`/`UPDATE`/`DELETE` on every non-append
+table, and `information_schema.column_privileges` confirms column-level `UPDATE`
+on all fifteen `job_requests` columns — including `offer_snapshot`,
+`payment_mode` and `offer_version`. An offered wage, date, shift set, maximum
+payable hours or payment mode could therefore have been rewritten after the
+worker saw the offer: exactly the defect the snapshot exists to prevent.
+
+**Decision.** A `BEFORE UPDATE OR DELETE` row trigger,
+`trg_job_request_offer_immutable` → `guard_job_request_offer()`, mirroring the
+established `guard_booking_assignment_terms()` pattern:
+
+* any `DELETE` of a request row is refused (`job requests are permanent
+  solicitation history`, SQLSTATE `55000`) — a solicitation is durable history,
+  not scratch data;
+* a no-op is allowed when `ROW(offer_snapshot, payment_mode, offer_version)` is
+  not distinct;
+* a row that carries **no** offer may have one attached **once** (all three
+  `NULL` → all three populated), so a genuine pre-Prompt-12 row can be repaired;
+* every other change to the three columns is refused, including clearing them to
+  re-write them, and including changing all three together.
+
+Lifecycle columns (`status`, `responded_at`, `response_seconds`, `updated_at`,
+`expires_at`, `source`) stay writable.
+
+**Consequence — the runtime role's behaviour really did change.** `mokama_app`
+retains `DELETE` on `job_requests` (Prompt 02's grant set is untouched) but every
+delete is now refused by the trigger. That is intentional and is the one place
+where Prompt 12 tightened an existing grant in effect rather than in form: no
+application code deletes request rows (verified by inspection of the whole
+`app/` tree during the gate), so only an out-of-band writer is refused.
+
+**Verified by.** `tests/integration/test_requests_grants.py` — nine prohibited
+offer mutations parametrised, each over an authenticated `mokama_app`
+connection, each asserting the failure is *not* `permission denied` (proving the
+guard, not the grants, is the protection); the NULL-clear refusal; the
+legacy-row attach-once path on its own listing; the DELETE refusal; the trigger's
+existence alongside the retained `UPDATE`/`DELETE` privileges; and the single
+offer home (67 tables, `job_requests` the only request-shaped table).
+
+## D-12-14 — A reopen supersedes; the generation is never hard-coded (2026-12-12)
+
+**Context.** Rejection, withdrawal and request expiry all return the listing to
+`OPEN`, which must own a live `JOB_EXPIRE` obligation again. The delivered
+`_rearm_job_expiry` scheduled generation **2**. On the second reopen that
+generation already existed: `scheduler.supersede` cancelled the live timer and
+the insert could not recreate it, so the listing stayed `OPEN` with **no timer at
+all** and could solicit workers indefinitely. A probe reproduced it exactly:
+`[(cancelled, 1), (cancelled, 2)]` with `live_job_expiry = []` from cycle 2.
+
+**Decision.** `_rearm_job_expiry` now:
+
+1. recomputes the deadline from the *live* facts
+   (`expiry_deadline(start_date, created_at, last_activity_at, JOB_IDLE_EXPIRY_DAYS)`);
+2. if that deadline is already past, cancels the timer and reports "overdue" so the
+   caller closes the listing instead of re-arming a deadline that can never fire;
+3. otherwise calls `scheduler.supersede(..., reason="job_reopened")`, which links
+   the replaced generation through `superseded_by` and writes `cancel_reason`
+   starting `superseded:job_reopened`;
+4. on `InvalidActionStateError` (a completed or cancelled row already owns that
+   generation) schedules `latest_generation() + 1` after a `session.flush()`.
+
+**Consequence.** Every reopen yields a strictly newer pending generation whose
+row is claimable by the real handler, no matter how many cycles occur, and no
+completed generation's identity or result is ever rewritten.
+
+**Verified by.** `tests/integration/test_requests_reopen.py` — a live timer after
+every one of four reject cycles; supersession with the successor link; a completed
+no-op left byte-identical while the next generation is scheduled; and the recreated
+generation actually executing `OPEN → EXPIRED` through the production handler.
+
+## D-12-15 — A terminal request is history, not a commitment (2026-12-12)
+
+**Context.** `JOB_EXPIRE`'s commitment probe counted **any** request row. Once a
+request reached `REJECTED`/`WITHDRAWN`/`EXPIRED`, that row still answered "there
+is a commitment", so the handler no-opped forever. Combined with the reopen path
+re-arming the deadline, a listing whose new deadline had already passed (or whose
+offers had all ended) could never expire: it was permanently `OPEN`.
+
+**Decision.** The probe is `pending_request_exists` — an outstanding `PENDING`
+offer — OR'd with the live assignment, active reservation, escrow tranche and work
+record checks. `any_request_exists` is retained and documented as *history*
+(a terminal answer blocks a new solicitation of the same pair forever, D-12-02);
+it is no longer a commitment test. The handler additionally calls
+`_keep_reopened_listing_armed(ctx)`: when its re-read finds no pending generation
+and the payload deadline is still in the future, it schedules the next generation
+with the same payload so the engine re-evaluates later instead of silently
+dropping the obligation.
+
+**Consequence.** A terminal answer no longer makes its listing immortal, and the
+no-op cases stay honest: `state_moved_on` when the listing is no longer `OPEN`,
+`deadline_superseded` when the payload no longer matches the live anchor,
+`deadline_not_reached` when the timer fired early.
+
+**Verified by.** `test_pending_request_outliving_the_job_deadline_is_never_stranded`,
+`test_completed_expiry_noop_is_never_rewritten_by_a_reopen`, and the probe that
+reproduced the original state (`/tmp/dbg.py` → `{'expired_at': …}`, job `EXPIRED`).

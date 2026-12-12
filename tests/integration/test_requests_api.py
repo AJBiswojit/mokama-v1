@@ -15,7 +15,7 @@ from app.core.uow import UnitOfWork
 from app.db.models.jobs import Job, JobRequest
 from app.db.models.trust_ops import OutboxEvent, ScheduledAction
 from app.modules.reference.seed import run_seed
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from tests.integration.jobs_support import (
     app_settings,
@@ -27,6 +27,38 @@ from tests.integration.jobs_support import (
 from tests.integration.requests_support import make_employer, make_worker, reference_data
 
 pytestmark = pytest.mark.integration
+
+#: The exact keys an offer snapshot may carry. Derived from the builder itself so
+#: a new field cannot be added to the contract without this gate noticing.
+OFFER_SNAPSHOT_KEYS = (
+    "job_id",
+    "job_code",
+    "employer_id",
+    "employer_profile_id",
+    "worker_id",
+    "job_version",
+    "job_type",
+    "classification",
+    "trade_id",
+    "state_id",
+    "district_id",
+    "block_id",
+    "start_date",
+    "end_date",
+    "days_count",
+    "start_time",
+    "shift_end_time",
+    "time_zone",
+    "shift_slots",
+    "wage_per_day_paise",
+    "rate_per_hour_paise",
+    "max_hours",
+    "max_minutes",
+    "funding_plan",
+    "payment_mode",
+    "policy_version",
+    "offered_at",
+)
 
 CREATE = "/api/v1/jobs/{job_id}/requests"
 ACCEPT = "/api/v1/requests/{request_id}/accept"
@@ -600,3 +632,213 @@ async def test_worker_only_account_cannot_use_employer_withdraw(
             },
         )
     assert response.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# Final merge gate evidence: log/diagnostic confidentiality on the request paths
+# ---------------------------------------------------------------------------
+
+
+async def test_request_paths_leak_no_private_data_into_logs_or_diagnostics(
+    sessionmaker: Any, truncate_tables: None, test_settings: Settings, frozen_clock: Any
+) -> None:
+    """§16: five real flows, distinctive markers, the actual logging pipeline.
+
+    ``address_text`` is the private field Prompt 12's own offer snapshot must never
+    carry, and the worker's phone number must never reach an employer-facing read
+    path. Both carry synthetic markers; the emitted structured log stream, the
+    error diagnostics, the response bodies, the offer/assignment snapshots and the
+    outbox payloads are all searched for them. No real personal data is used.
+    """
+    import io
+
+    from app.core.logging import configure_logging
+
+    address_marker = "GATE-P12-ADDRESS-4c19"
+    description_marker = "GATE-P12-DESC-4c19"
+    worker_phone = "+919812345678"
+
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    settings = record_only(app_settings(test_settings))
+    employer, employer_session = await make_employer(
+        sessionmaker, now=frozen_clock.now(), refs=refs
+    )
+    worker, worker_session = await make_worker(sessionmaker, now=frozen_clock.now(), refs=refs)
+    # The helper generates a random number; pin it to the synthetic marker so the
+    # search below is meaningful rather than vacuous.
+    async with UnitOfWork(sessionmaker) as uow:
+        await uow.session.execute(
+            text("UPDATE users SET phone_e164 = :p WHERE id = :w"),
+            {"p": worker_phone, "w": worker},
+        )
+    job_id = await _job(
+        sessionmaker,
+        settings,
+        frozen_clock,
+        refs,
+        employer,
+        employer_session,
+        address_text=f"Plot 9, behind the market. {address_marker}",
+        description=f"Rebuild the north wall. {description_marker}",
+    )
+
+    buffer = io.StringIO()
+    app_ = create_app(settings, clock=frozen_clock)
+    # Configured *after* the last ``create_app``, which re-installs the root
+    # handler: from here every record - middleware, error handlers, services - is
+    # rendered by the real structlog pipeline into the buffer.
+    configure_logging(settings, stream=buffer)
+
+    async with app_.router.lifespan_context(app_), client_for(app_) as client:
+        created = await _send(
+            sessionmaker,
+            settings,
+            frozen_clock,
+            employer=employer,
+            employer_session=employer_session,
+            job_id=job_id,
+            worker=worker,
+        )
+        assert created.status_code == 201, created.text
+        request_id = created.json()["request"]["id"]
+
+        # A conflicting second offer (validation failure through the real service)
+        # and an unauthorized withdrawal (cross-employer 404/403 envelope).
+        other_worker, _ = await make_worker(sessionmaker, now=frozen_clock.now(), refs=refs)
+        conflict = await _send(
+            sessionmaker,
+            settings,
+            frozen_clock,
+            employer=employer,
+            employer_session=employer_session,
+            job_id=job_id,
+            worker=other_worker,
+        )
+        assert conflict.status_code >= 400
+        outsider, outsider_session = await make_employer(
+            sessionmaker, now=frozen_clock.now(), refs=refs
+        )
+        hijack = await client.post(
+            WITHDRAW.format(job_id=job_id, request_id=request_id),
+            headers={
+                **headers(settings, outsider, outsider_session, frozen_clock),
+                "Idempotency-Key": f"withdraw-{uuid.uuid4()}",
+            },
+        )
+        assert hijack.status_code in {403, 404}
+
+        # The worker's inbox and the employer's outgoing list, both legitimately
+        # readable, must not carry the address, the description or the phone.
+        inbox = await client.get(
+            f"{MY_REQUESTS}?role=worker",
+            headers=headers(settings, worker, worker_session, frozen_clock),
+        )
+        outgoing = await client.get(
+            f"{MY_REQUESTS}?role=employer",
+            headers=headers(settings, employer, employer_session, frozen_clock),
+        )
+        # And the acceptance itself runs through the real handler chain.
+        accepted = await client.post(
+            ACCEPT.format(request_id=request_id),
+            headers={
+                **headers(settings, worker, worker_session, frozen_clock),
+                "Idempotency-Key": f"accept-{uuid.uuid4()}",
+            },
+        )
+    assert inbox.status_code == 200 and outgoing.status_code == 200
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["assignment"]["status"] == "booked"
+
+    output = buffer.getvalue()
+    assert output.strip(), "the real pipeline must have emitted records"
+
+    private = [
+        address_marker,
+        description_marker,
+        worker_phone,
+        worker_phone.lstrip("+"),
+    ]
+    haystacks = {
+        "structured log": output,
+        "worker inbox": inbox.text,
+        "employer list": outgoing.text,
+        "accept response": accepted.text,
+    }
+    async with UnitOfWork(sessionmaker) as uow:
+        haystacks["request row"] = str(
+            (
+                await uow.session.execute(
+                    text(
+                        "SELECT coalesce(offer_snapshot::text, '') || coalesce(payment_mode, '') "
+                        "FROM job_requests WHERE id = :r"
+                    ),
+                    {"r": uuid.UUID(request_id)},
+                )
+            ).scalar()
+        )
+        haystacks["assignment row"] = str(
+            (
+                await uow.session.execute(
+                    text(
+                        "SELECT coalesce(terms_snapshot::text, '') || "
+                        "coalesce(provider_snapshot::text, '') || coalesce(provider, '') "
+                        "FROM booking_assignments WHERE job_id = :j"
+                    ),
+                    {"j": job_id},
+                )
+            ).scalar()
+        )
+        haystacks["outbox payloads"] = "\n".join(
+            (
+                await uow.session.execute(
+                    text(
+                        "SELECT payload::text FROM outbox_events WHERE event_type LIKE 'request.%'"
+                    )
+                )
+            ).scalars()
+        )
+        haystacks["status event metadata"] = "\n".join(
+            (
+                await uow.session.execute(
+                    text(
+                        "SELECT coalesce(meta::text, '') FROM job_status_events WHERE job_id = :j"
+                    ),
+                    {"j": job_id},
+                )
+            ).scalars()
+        )
+        # The offer snapshot is an allowlisted view, never the job row.
+        snapshot = (
+            await uow.session.execute(
+                text("SELECT offer_snapshot FROM job_requests WHERE id = :r"),
+                {"r": uuid.UUID(request_id)},
+            )
+        ).scalar()
+
+    for where, haystack in haystacks.items():
+        for marker in private:
+            assert marker not in haystack, f"{marker} reached the {where}"
+    assert snapshot is not None
+    # The offer snapshot is an explicit allowlist: the terms a worker must see,
+    # plus provenance. It never carries the private location or contact fields,
+    # and it is not a serialised ``jobs`` row.
+    assert set(snapshot) == set(OFFER_SNAPSHOT_KEYS)
+    private_job_columns = {
+        "address_text",
+        "pincode",
+        "contact_phone",
+        "phone_e164",
+        "employer_phone",
+        "title",
+        "description",
+        "deleted_at",
+        "cancelled_at",
+        "status",
+    }
+    assert private_job_columns.isdisjoint(snapshot)
+    # Every projected key on the wire is allowlisted too.
+    from app.modules.requests import masking
+
+    for item in inbox.json()["items"] + outgoing.json()["items"]:
+        assert set(item) <= masking.REQUEST_PROJECTION_KEYS

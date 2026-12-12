@@ -355,8 +355,10 @@ rows survive with `NULL` provenance and the service refuses to accept them
 | `offer_version_positive` | CHECK | `offer_version IS NULL OR offer_version > 0`. |
 | `offer_provenance_complete` | CHECK | The three columns are all `NULL` or all `NOT NULL`. A half-recorded contract — an offer with no disclosed mode, or a mode with no terms — cannot be stored. |
 | `ix_job_requests_worker_responded_at` | partial index `(worker_id, responded_at)` `WHERE responded_at IS NOT NULL` | Answered-response statistics (D-12-09). The lifetime mean walks answered history only, so expiries and withdrawals cost nothing and can never influence the average. |
+| `trg_job_request_offer_immutable` → `guard_job_request_offer()` | `BEFORE UPDATE OR DELETE` row trigger | Makes the offer actually immutable (D-12-13). `mokama_app` holds column-level `UPDATE` on all fifteen columns, so the CHECK constraints alone could not stop a rewrite of `offer_snapshot`/`payment_mode`/`offer_version`. Refuses every `DELETE` of a request row, permits one attach from all-`NULL` (genuine legacy repair), and refuses any later change to the three columns - alone, cleared, or all together. Lifecycle columns stay writable. |
 
-No new tables, no new grants, no new sequence. `booking_assignments` and
+No new tables, no new grants (the guard is the trigger, not a withdrawn
+privilege), no new sequence. `booking_assignments` and
 `booking_reservations` are reused unchanged: the accepted snapshot is written to
 `booking_assignments.terms_snapshot` and protected by the existing
 `trg_booking_assignment_terms_immutable` trigger, and the GiST constraint

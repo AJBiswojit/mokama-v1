@@ -493,6 +493,34 @@ registered; neither is scheduled. Prompt 14 owns the decision (D-12-10), and the
 assignment edge `accepted_awaiting_funding → expired` is already declared in
 `FUTURE_ASSIGNMENT_EDGES` with owner `14` so it has a named home.
 
+
+### Reopen, supersession and the commitment test (final merge gate)
+
+`JOB_EXPIRE` interacts with the request lifecycle in two ways a later prompt must
+preserve (D-12-14, D-12-15):
+
+* **Reopen always supersedes.** Rejection, withdrawal and request expiry return
+  the listing to `OPEN` via `RequestService._rearm_job_expiry`. The replacement is
+  `scheduler.supersede(..., reason="job_reopened")`, which links the replaced row
+  through `superseded_by` and writes `cancel_reason` beginning
+  `superseded:job_reopened`. When that generation is already terminal the
+  replacement is `latest_generation() + 1`. Generation numbers are never
+  hard-coded: a hard-coded `2` cancelled the live timer on the second reopen and
+  could not recreate it, leaving the listing `OPEN` and unexpirable.
+* **A past deadline is never re-armed.** If the recomputed deadline has already
+  passed, the reopen closes the listing (`EXPIRED`) through
+  `_expire_overdue_listing` instead of scheduling a timer that can never fire.
+* **"Commitment" means live.** The handler's refusal probe is
+  `pending_request_exists` plus the live assignment, active reservation, escrow
+  tranche and work record checks. Terminal requests are history, not obligations:
+  treating them as commitments made a listing unexpirable forever.
+  `any_request_exists` is retained as the *history* test (one solicitation per
+  job/worker, forever, D-12-02).
+* **A due claim always leaves the timer armed.** When the handler completes as a
+  no-op and finds no pending generation while its payload deadline is still in the
+  future, it schedules the next generation with the same payload
+  (`_keep_reopened_listing_armed`) rather than dropping the obligation.
+
 ### Owner corrections in the manifest
 
 `DISPUTE_DUE_REMINDER` → `17`, `REVIEW_EXPIRE` → `05/06`, `BOOKING_EXPIRE` → `14`

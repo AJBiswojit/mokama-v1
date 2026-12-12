@@ -863,37 +863,8 @@ class RequestService:
         is ever restarted (Prompt 11's blast is a one-generation action).
         """
         if not first_shift_not_started(job, now=now):
-            previous = job.status
-            job.status = "EXPIRED"
-            job.cancelled_by = None
-            job.version = int(job.version) + 1
-            job.updated_at = now
-            await session.flush()
-            await self._record_job_transition(
-                session,
-                job=job,
-                transition=Transition.REQUEST_EXPIRE,
-                actor_kind=JobActorKind.SYSTEM,
-                actor_id=None,
-                discriminator=f"request:{request.id}",
-                reason=f"{reason}:started",
-                meta={"request_id": str(request.id)},
-                now=now,
-                from_status=previous,
-            )
-            self._enqueue(
-                session,
-                event_key=f"job.expired:{job.id}:v{job.version}",
-                event_type="job.expired",
-                aggregate_type="job",
-                aggregate_id=job.id,
-                payload={
-                    "user_id": str(job.employer_id),
-                    "job_id": str(job.id),
-                    "origin": "expiry",
-                    "role": discovery_eligibility.EMPLOYER_ROLE,
-                },
-                now=now,
+            await self._expire_overdue_listing(
+                session, job=job, request=request, reason=f"{reason}:started", now=now
             )
             return
 
@@ -914,55 +885,154 @@ class RequestService:
             now=now,
             from_status=previous,
         )
-        await self._rearm_job_expiry(session, job=job, now=now)
+        if await self._rearm_job_expiry(session, job=job, now=now):
+            # The listing's own deadline had already passed; a reopen would hand
+            # out a listing that is dead on arrival. Close it in this transaction.
+            await self._expire_overdue_listing(
+                session, job=job, request=request, reason=reason, now=now
+            )
+
+    async def _expire_overdue_listing(
+        self,
+        session: TransactionSession,
+        *,
+        job: Job,
+        request: JobRequest,
+        reason: str,
+        now: dt.datetime,
+    ) -> None:
+        """Close a listing whose own validity has run out (never a reopen)."""
+        previous = job.status
+        job.status = "EXPIRED"
+        job.cancelled_by = None
+        job.version = int(job.version) + 1
+        job.updated_at = now
+        await session.flush()
+        await self._record_job_transition(
+            session,
+            job=job,
+            transition=Transition.REQUEST_EXPIRE,
+            actor_kind=JobActorKind.SYSTEM,
+            actor_id=None,
+            discriminator=f"request:{request.id}",
+            reason=reason,
+            meta={"request_id": str(request.id)},
+            now=now,
+            from_status=previous,
+        )
+        await self._cancel_expiry_action(session, job=job, now=now)
+        self._enqueue(
+            session,
+            event_key=f"job.expired:{job.id}:v{job.version}",
+            event_type="job.expired",
+            aggregate_type="job",
+            aggregate_id=job.id,
+            payload={
+                "user_id": str(job.employer_id),
+                "job_id": str(job.id),
+                "origin": "expiry",
+                "role": discovery_eligibility.EMPLOYER_ROLE,
+            },
+            now=now,
+        )
 
     async def _rearm_job_expiry(
         self, session: TransactionSession, *, job: Job, now: dt.datetime
-    ) -> None:
+    ) -> bool:
         """Keep the Prompt 10 expiry obligation alive across a reopen.
 
-        A reopen is a new lifecycle generation of the *same* durable identity, so
-        the existing action is superseded (never recreated under the same key,
-        which the unique index forbids) and a fresh generation is scheduled.
+        Returns ``True`` when the listing should already be expired: its
+        authoritative deadline is at or before ``now``. The caller refuses to
+        reopen in that case and closes the listing instead (D-12-08), because
+        scheduling a timer in the past would only mean the engine fires it later
+        and rewrites a listing a worker may already have been offered.
+
+        Three properties matter and each had a reachable failure mode:
+
+        * **Cancel is not supersession.** A cancel sets ``cancelled``, so a later
+          handler for that generation is refused by the fence instead of being
+          re-authorised -- and the scheduler's documented semantics are
+          supersession. A *pending* generation is therefore superseded
+          (cancelled + ``superseded_by``), which also bounds history to one live
+          row because it happens under the same ``active_by_entity`` row lock.
+        * **Generations must be monotonic.** ``2`` was hard-coded, so the second
+          reopen in a listing's life cancelled the live generation and could not
+          recreate it: the listing ended up permanently ``OPEN`` with no expiry
+          obligation and could solicit workers indefinitely. The next generation
+          is ``max(existing) + 1``, the rule ``JobService`` and
+          ``users/service.py`` already use.
+        * **A completed generation is never rewritten.** A ``done`` row keeps its
+          number and result; the reopen schedules a fresh generation instead.
         """
-        from app.modules.jobs.service import JOB_ENTITY, JOB_EXPIRE
+        from app.modules.jobs.service import JOB_ENTITY, JOB_EXPIRE, expiry_deadline
+        from app.modules.scheduler import repository as scheduler_repository
         from app.modules.scheduler import service as scheduler
-        from app.modules.scheduler.contracts import CancelResult
 
-        try:
-            outcome = await scheduler.cancel(
-                session,
-                action_type=JOB_EXPIRE,
-                entity_id=job.id,
-                reason="job_reopened",
-                now=now,
-            )
-        except scheduler.InvalidActionStateError:
-            outcome = CancelResult.CANCELLED
         idle_days = int(await self.settings.get("JOB_IDLE_EXPIRY_DAYS"))
-        from app.modules.jobs.service import expiry_deadline
-
         due = expiry_deadline(
             start_date=job.start_date,
             created_at=job.created_at,
             last_activity_at=job.last_activity_at,
             idle_days=idle_days,
         )
-        generation = 2 if outcome in {CancelResult.CANCELLED, CancelResult.ALREADY_CANCELLED} else 1
-        await scheduler.schedule(
-            session,
-            action_type=JOB_EXPIRE,
-            entity_type=JOB_ENTITY,
-            entity_id=job.id,
-            run_at=due,
-            payload={
-                "job_id": str(job.id),
-                "start_date": job.start_date.isoformat(),
-                "deadline": due.isoformat(),
-                "activity_anchor": (job.last_activity_at or job.created_at).isoformat(),
-            },
-            generation=generation,
-        )
+        if due <= now:
+            # The listing is already past its own deadline. Close it instead of
+            # arming a timer that could only fire against a dead listing.
+            await self._cancel_expiry_action(session, job=job, now=now)
+            return True
+        payload = {
+            "job_id": str(job.id),
+            "start_date": job.start_date.isoformat(),
+            "deadline": due.isoformat(),
+            "activity_anchor": (job.last_activity_at or job.created_at).isoformat(),
+        }
+        superseded = True
+        try:
+            await scheduler.supersede(
+                session,
+                action_type=JOB_EXPIRE,
+                entity_id=job.id,
+                run_at=due,
+                payload=payload,
+                reason="job_reopened",
+                now=now,
+            )
+        except scheduler.InvalidActionStateError:
+            # No pending generation to supersede (it already completed, failed or
+            # was cancelled): schedule a strictly newer one rather than silently
+            # leaving the listing without a deadline.
+            superseded = False
+        if not superseded:
+            generation = await scheduler_repository.latest_generation(session, JOB_EXPIRE, job.id)
+            await session.flush()
+            await scheduler.schedule(
+                session,
+                action_type=JOB_EXPIRE,
+                entity_type=JOB_ENTITY,
+                entity_id=job.id,
+                run_at=due,
+                payload=payload,
+                generation=generation + 1,
+            )
+        return False
+
+    async def _cancel_expiry_action(
+        self, session: TransactionSession, *, job: Job, now: dt.datetime
+    ) -> None:
+        """Retire any live listing timer; a closed listing owns no deadline."""
+        from app.modules.jobs.service import JOB_EXPIRE
+        from app.modules.scheduler import service as scheduler
+
+        try:
+            await scheduler.cancel(
+                session,
+                action_type=JOB_EXPIRE,
+                entity_id=job.id,
+                reason="job_closed",
+                now=now,
+            )
+        except scheduler.InvalidActionStateError:
+            return
 
     async def _record_job_transition(
         self,
