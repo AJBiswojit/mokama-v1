@@ -1741,8 +1741,9 @@ established `guard_booking_assignment_terms()` pattern:
   not scratch data;
 * a no-op is allowed when `ROW(offer_snapshot, payment_mode, offer_version)` is
   not distinct;
-* a row that carries **no** offer may have one attached **once** (all three
-  `NULL` → all three populated), so a genuine pre-Prompt-12 row can be repaired;
+* a row that carries **no** offer can **never** acquire one: an `UPDATE` may not
+  populate provenance from all-`NULL`, partially, or at all. Provenance is
+  created only by the `INSERT` that solicits the worker (see D-12-16);
 * every other change to the three columns is refused, including clearing them to
   re-write them, and including changing all three together.
 
@@ -1821,3 +1822,51 @@ no-op cases stay honest: `state_moved_on` when the listing is no longer `OPEN`,
 **Verified by.** `test_pending_request_outliving_the_job_deadline_is_never_stranded`,
 `test_completed_expiry_noop_is_never_rewritten_by_a_reopen`, and the probe that
 reproduced the original state (`/tmp/dbg.py` → `{'expired_at': …}`, job `EXPIRED`).
+
+## D-12-16 — A legacy request can never acquire offered terms (2026-12-12)
+
+**Context.** D-12-13's guard originally allowed one transition from all-`NULL`
+provenance to all-populated provenance, described as an "operator repair of a
+pre-Prompt-12 row". The final narrow integrity review asked whether that path
+lets ordinary runtime access *reconstruct* an employment agreement the worker was
+never offered. It does.
+
+**Probe result (before the correction), all over an authenticated `mokama_app`
+connection.** A genuine legacy `PENDING` request (all three provenance columns
+`NULL`) was updated with an arbitrary `offer_snapshot`, `payment_mode` and
+`offer_version`. That `UPDATE` succeeded, and the row was then **accepted** into
+`booking_assignments.status = 'booked'` with a `terms_snapshot` derived from the
+forged offer. `verify_offer_matches_job` did not help: it compares the offer with
+the *live job*, so a forger who copies the job's own terms passes it. The
+`NOT NULL` columns (`sent_at`, `expires_at`) are already on the legacy row, so
+nothing else refuses either. Only a deliberate mismatch (a different wage, or a
+funding plan that does not match) blocked the probe — that is not a guarantee, it
+is an obstacle.
+
+**Decision.** Remove the NULL → populated runtime path entirely. The guard now
+raises `a request without offered terms can never acquire them; its provenance is
+permanently incomplete` (SQLSTATE `55000`) on any attempt to change provenance on
+a row that carries none. Nothing else changes:
+
+* `INSERT` is untouched — the guard is `BEFORE UPDATE OR DELETE`, so a legitimate
+  new offer is created exactly as before;
+* lifecycle writes (`status`, `responded_at`, `response_seconds`, `updated_at`,
+  `expires_at`) are untouched;
+* existing legacy rows are preserved as they are, and stay **unacceptably
+  incomplete** rather than being supplied with invented terms;
+* no backfill or recovery workflow, no new table, no new dependency.
+
+**Consequence.** A legacy request without authoritative provenance is now
+permanently unusable for acceptance (`offer_provenance_missing`) — the honest
+outcome, and the one D-12-01 already promised. An operator who genuinely needs to
+solicit a worker re-issues the offer through the service, which captures real
+terms at `INSERT` time; history is never rewritten to fake one.
+
+**Verified by.** `test_a_legacy_request_can_never_acquire_offered_terms` in
+`tests/integration/test_requests_grants.py`: as `mokama_app`, a full forgery (a
+snapshot matching the live job), a payment-mode-only write and a
+version-only write are each refused with `permanently incomplete` and no
+`permission denied`; the row keeps all three columns `NULL` and stays `PENDING`;
+acceptance by a fully eligible worker is refused `offer_provenance_missing` with
+zero assignments; and the runtime-created offer on the same fixture is still
+intact, proving `INSERT` is unaffected.

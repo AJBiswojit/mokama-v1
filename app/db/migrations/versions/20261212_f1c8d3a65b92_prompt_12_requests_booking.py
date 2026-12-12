@@ -36,15 +36,24 @@ established ``guard_booking_assignment_terms()`` pattern rather than adding a
 second offer table. Legitimate lifecycle writes (``status``, ``responded_at``,
 ``response_seconds``, ``updated_at``, ``expires_at``) stay allowed.
 
-An offered row is immutable from the instant it is written, and a row that
-carries no offer at all may have one *attached* exactly once (all three columns
-``NULL`` -> all three populated), so an operator repair of a pre-Prompt-12 row
-stays possible while no existing contract can ever move.
+An offered row is immutable from the instant it is written, and there is **no**
+runtime path from "no offer" to "an offer": the three provenance columns can only
+ever be set by the ``INSERT`` that creates the request. The earlier shape allowed
+an update from all-``NULL`` to all-populated "just once" as a legacy repair path;
+a final gate probe showed that this was a contract-forgery hole rather than a
+repair. As ``mokama_app`` it was possible to attach an arbitrary snapshot,
+payment mode and version to an existing legacy ``PENDING`` request and then have
+it *accepted* into a booked assignment - a reconstructed employment agreement the
+worker was never demonstrably offered. That allowance is removed: an ``UPDATE``
+may never populate provenance (not from ``NULL``, not partially, not at all), so a
+legacy row without authoritative provenance stays permanently unacceptable.
 
 Additive only: existing rows are preserved. Legacy ``PENDING`` rows (there are
 none in a migrated application, but a restored or hand-seeded database may have
-them) keep ``offer_snapshot IS NULL`` and ``payment_mode IS NULL``; the service
-refuses to accept them rather than inventing terms they never carried.
+them) keep ``offer_snapshot IS NULL`` and ``payment_mode IS NULL`` for ever, and
+the service refuses to accept them rather than inventing terms they never
+carried. A legitimate new offer is unaffected: it arrives through ``INSERT``,
+which this guard (being ``BEFORE UPDATE OR DELETE``) never sees.
 
 Downgrade guard
 ---------------
@@ -134,14 +143,17 @@ def upgrade() -> None:
                ROW(NEW.offer_snapshot, NEW.payment_mode, NEW.offer_version) THEN
                 RETURN NEW;
             END IF;
-            -- A row that carries no offer may have one attached, once.
+            -- No runtime path from "no offer" to "an offer". An offered contract
+            -- is created only by the INSERT that solicits the worker; attaching
+            -- terms to a row that never carried them would fabricate an
+            -- employment agreement nobody was offered.
             IF OLD.offer_snapshot IS NULL
                AND OLD.payment_mode IS NULL
-               AND OLD.offer_version IS NULL
-               AND NEW.offer_snapshot IS NOT NULL
-               AND NEW.payment_mode IS NOT NULL
-               AND NEW.offer_version IS NOT NULL THEN
-                RETURN NEW;
+               AND OLD.offer_version IS NULL THEN
+                RAISE EXCEPTION
+                    'a request without offered terms can never acquire them; '
+                    'its provenance is permanently incomplete'
+                    USING ERRCODE = '55000';
             END IF;
             RAISE EXCEPTION
                 'offered request terms and payment mode are immutable once captured'

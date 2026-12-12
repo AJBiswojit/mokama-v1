@@ -108,6 +108,20 @@ second offer table (D-12-13, D-12-14, D-12-15).
   deleted (the grant persists, the trigger refuses), and `any_request_exists`
   remains the history test, not the commitment test.
 
+### Narrow integrity clarification (2026-12-12)
+
+The guard originally permitted one `NULL` → populated transition as a legacy
+repair path. A probe showed that ordinary runtime access could use it to attach an
+arbitrary offer to a legacy `PENDING` request and then **accept it into a booked
+assignment** — a reconstructed agreement the worker was never offered
+(`verify_offer_matches_job` compares the offer with the live job, so copying the
+job's terms passes it). That path is **removed** (D-12-16): a request without
+offered terms can never acquire them. `INSERT` of a new offer, lifecycle writes
+and existing legacy rows are unaffected; legacy rows stay permanently
+unacceptable. Regression:
+`test_a_legacy_request_can_never_acquire_offered_terms` (actual `mokama_app`
+credentials; 15 tests in `test_requests_grants.py`).
+
 Evidence added under the gate (no behaviour change):
 `test_requests_grants.py` (14) proves each prohibited offer write as
 `mokama_app`, the accepted-assignment terms likewise, and the single offer home;

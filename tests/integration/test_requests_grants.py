@@ -20,6 +20,7 @@ The guard is one row's guard, mirroring the established
 from __future__ import annotations
 
 import datetime as dt
+import json
 import uuid
 from typing import Any
 
@@ -34,7 +35,7 @@ from app.modules.jobs.service import Principal as JobPrincipal
 from app.modules.reference.seed import run_seed
 from app.modules.reference.settings_service import SettingsService
 from app.modules.requests import repository as request_repository
-from app.modules.requests.service import Principal, RequestService
+from app.modules.requests.service import Principal, RequestConflict, RequestService
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -239,10 +240,9 @@ async def test_a_captured_offer_can_never_be_cleared_or_replaced(
 ) -> None:
     """Once captured, the offer is frozen — including "clearing it to redo it".
 
-    The attach-once allowance exists for a pre-Prompt-12 row that never carried an
-    offer (proven below on a genuine ``NULL`` row). It must not become a laundering
-    path: erasing the three columns of a *captured* offer is itself a change of
-    offered terms, and is refused.
+    Erasing the three columns of a *captured* offer is itself a change of offered
+    terms, and is refused, so there is no laundering path back to a rewritable
+    row.
     """
     runtime_engine, _runtime_sessions, _job_id, request_id = await _runtime_offer(
         sessionmaker, test_database_url
@@ -261,22 +261,23 @@ async def test_a_captured_offer_can_never_be_cleared_or_replaced(
     finally:
         await runtime_engine.dispose()
 
-    # A genuine legacy row (a DISTINCT worker on a DISTINCT listing, no
-    # provenance) may be completed exactly once, and never re-versioned after.
-    # ``uq_job_requests_pending_job`` permits one pending offer per listing, so the
-    # legacy row needs its own listing - exactly as a real pre-Prompt-12 sweep
-    # would find it.
+
+async def _legacy_pending_request(
+    sessionmaker: Any,
+    *,
+    source_request_id: uuid.UUID,
+    source_job_id: uuid.UUID,
+    worker_id: uuid.UUID,
+) -> uuid.UUID:
+    """A genuine pre-Prompt-12 shaped row: PENDING, all provenance ``NULL``.
+
+    ``uq_job_requests_pending_job`` permits one pending offer per listing, so the
+    legacy row needs its own listing — exactly as a restored or hand-seeded
+    database would present it. The worker is a real, fully eligible account, so
+    nothing but the missing provenance can refuse the acceptance below.
+    """
     legacy_id = uuid.uuid4()
     async with UnitOfWork(sessionmaker) as uow:
-        other_worker = uuid.uuid4()
-        await uow.session.execute(
-            text(
-                "INSERT INTO users (id, phone_e164, phone_verified_at, language, status, "
-                "adult_eligibility_status, created_at, updated_at) "
-                "VALUES (:w, :p, now(), 'en', 'active', 'self_declared', now(), now())"
-            ),
-            {"w": other_worker, "p": f"+9196{other_worker.int % 10**8:08d}"},
-        )
         legacy_job = uuid.uuid4()
         await uow.session.execute(
             text(
@@ -288,10 +289,14 @@ async def test_a_captured_offer_can_never_be_cleared_or_replaced(
                 "SELECT :j, :c, employer_id, employer_profile_id, trade_id, state_id, "
                 "district_id, block_id, title, description, job_type, start_date, end_date, "
                 "days_count, start_time, shift_end_time, time_zone, wage_per_day_paise, "
-                "funding_plan, 'OPEN', 1, address_text, pincode, created_at, updated_at, "
-                "last_activity_at FROM jobs WHERE id = :src"
+                "funding_plan, 'REQUEST_PENDING', 1, address_text, pincode, created_at, "
+                "updated_at, last_activity_at FROM jobs WHERE id = :src"
             ),
-            {"j": legacy_job, "c": f"JOB-LEGACY-{legacy_job.int % 10**6:06d}", "src": _job_id},
+            {
+                "j": legacy_job,
+                "c": f"JOB-LEGACY-{legacy_job.int % 10**6:06d}",
+                "src": source_job_id,
+            },
         )
         await uow.session.execute(
             text(
@@ -300,38 +305,134 @@ async def test_a_captured_offer_can_never_be_cleared_or_replaced(
                 "SELECT :i, :j, :w, employer_id, 'PENDING', sent_at, expires_at, "
                 "'employer_search', created_at, updated_at FROM job_requests WHERE id = :r"
             ),
-            {"i": legacy_id, "j": legacy_job, "r": request_id, "w": other_worker},
+            {"i": legacy_id, "j": legacy_job, "r": source_request_id, "w": worker_id},
         )
         legacy = await request_repository.request(uow.session, legacy_id)
     assert legacy is not None
     assert legacy.offer_snapshot is None and legacy.payment_mode is None
     assert legacy.offer_version is None
+    return legacy_id
 
-    async with UnitOfWork(sessionmaker) as uow:
-        await uow.session.execute(
-            text(
-                "UPDATE job_requests SET offer_snapshot = '{}'::jsonb, payment_mode = "
-                "'RECORD_ONLY', offer_version = 1 WHERE id = :i"
-            ),
-            {"i": legacy_id},
+
+async def test_a_legacy_request_can_never_acquire_offered_terms(
+    sessionmaker: Any, truncate_tables: None, test_database_url: str
+) -> None:
+    """A reconstructed agreement is refused, so a legacy offer stays unusable.
+
+    Final gate probe result this pins: with the previous attach-once allowance, an
+    ordinary runtime connection could attach an arbitrary ``offer_snapshot``,
+    ``payment_mode`` and ``offer_version`` to a legacy ``PENDING`` request and then
+    have it **accepted** into a booked assignment — a reconstructed employment
+    agreement the worker was never demonstrably offered. There is now no runtime
+    path from "no offer" to "an offer", and the row stays permanently incomplete,
+    which the service already refuses (``offer_provenance_missing``).
+    """
+    runtime_engine, runtime_sessions, job_id, request_id = await _runtime_offer(
+        sessionmaker, test_database_url
+    )
+    try:
+        refs = await reference_data(sessionmaker)
+        legacy_worker, _ = await make_worker(
+            sessionmaker, now=dt.datetime(2026, 12, 12, 6, 0, tzinfo=dt.UTC), refs=refs
         )
-    with pytest.raises(DBAPIError) as raised:
-        async with UnitOfWork(sessionmaker) as uow:
-            await uow.session.execute(
-                text("UPDATE job_requests SET offer_version = 2 WHERE id = :i"),
+        legacy_id = await _legacy_pending_request(
+            sessionmaker,
+            source_request_id=request_id,
+            source_job_id=job_id,
+            worker_id=legacy_worker,
+        )
+
+        # A snapshot matching the live job exactly — the strongest forgery, and the
+        # one the probe used to obtain a booking.
+        forged = json.dumps(
+            {
+                "job_id": str(job_id),
+                "wage_per_day_paise": 60000,
+                "payment_mode": "RECORD_ONLY",
+                "snapshot_version": 1,
+            }
+        )
+        for label, statement, params in (
+            (
+                "full forgery",
+                "UPDATE job_requests SET offer_snapshot = CAST(:s AS jsonb), "
+                "payment_mode = 'RECORD_ONLY', offer_version = 1 WHERE id = :i",
+                {"s": forged, "i": legacy_id},
+            ),
+            (
+                "payment mode only",
+                "UPDATE job_requests SET payment_mode = 'RECORD_ONLY' WHERE id = :i",
                 {"i": legacy_id},
-            )
-    assert "immutable" in str(raised.value).lower()
-    # A half-attached row is impossible too: completeness is still enforced.
-    with pytest.raises(DBAPIError):
-        async with UnitOfWork(sessionmaker) as uow:
-            await uow.session.execute(
+            ),
+            (
+                "partial attach (version only)",
+                "UPDATE job_requests SET offer_version = 1 WHERE id = :i",
+                {"i": legacy_id},
+            ),
+        ):
+            with pytest.raises(DBAPIError) as refused:
+                async with runtime_engine.begin() as connection:
+                    assert await connection.scalar(text("SELECT current_user")) == "mokama_app"
+                    await connection.execute(text(statement), params)
+            message = str(refused.value).lower()
+            assert "permanently incomplete" in message, (label, message)
+            assert "permission denied" not in message, (label, message)
+
+        # The row is untouched and still carries no authoritative provenance.
+        async with UnitOfWork(runtime_sessions) as uow:
+            row = await request_repository.request(uow.session, legacy_id)
+            job_status = await uow.session.scalar(
                 text(
-                    "UPDATE job_requests SET offer_snapshot = NULL, payment_mode = NULL, "
-                    "offer_version = NULL WHERE id = :i"
+                    "SELECT status FROM jobs WHERE id = (SELECT job_id FROM job_requests "
+                    "WHERE id = :i)"
                 ),
                 {"i": legacy_id},
             )
+        assert row is not None
+        assert row.offer_snapshot is None and row.payment_mode is None
+        assert row.offer_version is None
+        assert row.status == "PENDING"
+
+        # Consequently it can never be accepted: the service refuses a row with no
+        # authoritative provenance rather than inventing terms (D-12-01).
+        clock = FrozenClock(dt.datetime(2026, 12, 12, 6, 1, tzinfo=dt.UTC))
+        service = RequestService(
+            runtime_sessions,
+            clock,
+            SettingsService(runtime_sessions),
+            deployment_payment_mode="RECORD_ONLY",
+        )
+        with pytest.raises(RequestConflict) as unusable:
+            async with UnitOfWork(runtime_sessions) as uow:
+                await service.accept(
+                    uow.session,
+                    principal=Principal(row.worker_id, uuid.uuid4()),
+                    request_id=legacy_id,
+                )
+        assert unusable.value.details["reason"] == "offer_provenance_missing"
+        async with UnitOfWork(runtime_sessions) as uow:
+            assignments = await uow.session.scalar(text("SELECT count(*) FROM booking_assignments"))
+        assert int(assignments or 0) == 0
+        assert job_status == "REQUEST_PENDING"
+
+        # A legitimate NEW offer is unaffected: provenance arrives through INSERT,
+        # which the row guard never sees.
+        async with UnitOfWork(runtime_sessions) as uow:
+            fresh = (
+                await uow.session.execute(
+                    text(
+                        "SELECT count(*) FROM job_requests WHERE offer_snapshot IS NOT NULL "
+                        "AND payment_mode IS NOT NULL AND offer_version IS NOT NULL"
+                    )
+                )
+            ).scalar()
+            fresh_status = await uow.session.scalar(
+                text("SELECT status FROM job_requests WHERE id = :r"), {"r": request_id}
+            )
+        assert int(fresh or 0) >= 1  # the runtime-created offer is intact
+        assert fresh_status == "PENDING"
+    finally:
+        await runtime_engine.dispose()
 
 
 async def test_offer_guard_is_present_and_not_a_grant_only_protection(
