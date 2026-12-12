@@ -33,7 +33,9 @@ from app.modules.requests import repository as request_repository
 from app.modules.requests.service import Principal, RequestService
 from sqlalchemy import select, text
 
-from tests.integration.discovery_support import claim_and_run
+from tests.integration.discovery_support import (
+    claim_and_run_optional as claim_and_run,
+)
 from tests.integration.jobs_support import job_body
 from tests.integration.requests_support import make_employer, make_worker, reference_data
 from tests.integration.test_requests_service import SettingsStub
@@ -101,6 +103,7 @@ async def _offer_and_reject(
         request = await request_repository.request_pair(
             uow.session, job_id=job_id, worker_id=refs_worker
         )
+    assert request is not None
     async with UnitOfWork(sessionmaker) as uow:
         await service.reject(
             uow.session, principal=Principal(refs_worker, uuid.uuid4()), request_id=request.id
@@ -202,6 +205,7 @@ async def test_completed_expiry_noop_is_never_rewritten_by_a_reopen(
         request = await request_repository.request_pair(
             uow.session, job_id=job_id, worker_id=worker
         )
+    assert request is not None
     request_id = request.id
 
     # The offer does not delete the job timer: it survives, and completes as a
@@ -300,6 +304,7 @@ async def test_pending_request_outliving_the_job_deadline_is_never_stranded(
         request = await request_repository.request_pair(
             uow.session, job_id=job_id, worker_id=worker
         )
+    assert request is not None
     request_id = request.id
 
     clock.advance(days=40)
@@ -367,6 +372,7 @@ async def test_job_cancellation_commits_withdraw_and_all_timer_effects_together(
         request = await request_repository.request_pair(
             uow.session, job_id=job_id, worker_id=worker
         )
+    assert request is not None
     request_id = request.id
 
     # Inject one failure at the mandatory-notification boundary.
@@ -426,6 +432,7 @@ async def test_cancellation_preserves_history_interest_and_statistics(
         request = await request_repository.request_pair(
             uow.session, job_id=job_id, worker_id=worker
         )
+    assert request is not None
     request_id = request.id
 
     jobs = JobService(sessions, clock, SettingsStub())

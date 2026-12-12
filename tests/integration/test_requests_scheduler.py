@@ -20,24 +20,11 @@ from app.modules.requests.service import REQUEST_EXPIRE, Principal, RequestServi
 from app.modules.scheduler.manifest import BY_TYPE
 from sqlalchemy import select
 
-from tests.integration.discovery_support import claim_and_run as _claim_and_run
+from tests.integration.discovery_support import (
+    claim_and_run_optional as _claim_and_run_optional,
+)
 from tests.integration.jobs_support import job_body
 from tests.integration.requests_support import make_employer, make_worker, reference_data
-
-
-async def claim_and_run(sessions: Any, clock: Any, **kwargs: Any) -> dict[str, Any] | None:
-    """Run a due action, or ``None`` when the engine would not claim it now.
-
-    A pending action that is not yet due (or that a business transition already
-    cancelled) is simply not claimable, which is the engine's own guard.
-    """
-    try:
-        return await _claim_and_run(sessions, clock, **kwargs)
-    except RuntimeError as error:  # ``next()`` on an empty claim list
-        if "StopIteration" not in str(error):
-            raise
-        return None
-
 
 pytestmark = pytest.mark.integration
 
@@ -108,7 +95,7 @@ async def test_expiry_closes_the_offer_and_reopens_the_listing(
     job_id, request_id = await _offer(sessionmaker, frozen_clock, refs, employer, worker)
 
     frozen_clock.advance(seconds=601)
-    outcome = await claim_and_run(
+    outcome = await _claim_and_run_optional(
         sessionmaker,
         frozen_clock,
         action_type=REQUEST_EXPIRE,
@@ -192,7 +179,7 @@ async def test_expiry_after_a_worker_responded_is_a_no_op(
             uow.session, principal=Principal(worker, uuid.uuid4()), request_id=request_id
         )
     frozen_clock.advance(seconds=601)
-    outcome = await claim_and_run(
+    outcome = await _claim_and_run_optional(
         sessionmaker,
         frozen_clock,
         action_type=REQUEST_EXPIRE,
@@ -216,7 +203,7 @@ async def test_expiry_does_not_rewrite_the_answered_statistic(
     worker, _ = await make_worker(sessionmaker, now=frozen_clock.now(), refs=refs)
     _, request_id = await _offer(sessionmaker, frozen_clock, refs, employer, worker)
     frozen_clock.advance(seconds=601)
-    await claim_and_run(
+    await _claim_and_run_optional(
         sessionmaker,
         frozen_clock,
         action_type=REQUEST_EXPIRE,
@@ -252,7 +239,7 @@ async def test_listing_expiry_after_the_first_shift_is_reported_as_expired(
 
     # Move well past the first shift, then let the offer expire.
     frozen_clock.advance(days=5)
-    outcome = await claim_and_run(
+    outcome = await _claim_and_run_optional(
         sessionmaker,
         frozen_clock,
         action_type=REQUEST_EXPIRE,
@@ -325,7 +312,7 @@ async def test_accept_racing_expiry_commits_exactly_one_outcome(
 
     async def expire() -> str:
         try:
-            await claim_and_run(
+            await _claim_and_run_optional(
                 sessionmaker,
                 frozen_clock,
                 action_type=REQUEST_EXPIRE,

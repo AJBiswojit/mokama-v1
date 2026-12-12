@@ -322,11 +322,41 @@ async def claim_and_run(
     action_type: str,
     entity_id: uuid.UUID,
     settings: Any = None,
-) -> dict[str, Any] | None:
+) -> dict[str, Any]:
     """Claim one due action exactly as the engine does, then run its handler.
 
     Business locks precede the fence inside the handler; completion commits
     with the business effect in one caller-owned transaction.
+
+    Raises ``RuntimeError`` when nothing of that type is claimable for the
+    entity (already cancelled or superseded). Use
+    :func:`claim_and_run_optional` when "not claimable" is an expected outcome.
+    """
+    outcome = await claim_and_run_optional(
+        sessions,
+        clock,
+        action_type=action_type,
+        entity_id=entity_id,
+        settings=settings,
+    )
+    if outcome is None:
+        raise RuntimeError(f"no claimable {action_type} action for {entity_id}")
+    return outcome
+
+
+async def claim_and_run_optional(
+    sessions: Any,
+    clock: Any,
+    *,
+    action_type: str,
+    entity_id: uuid.UUID,
+    settings: Any = None,
+) -> dict[str, Any] | None:
+    """Like :func:`claim_and_run`, but ``None`` when nothing is claimable.
+
+    The engine only ever claims rows that are due and still current, so "no row"
+    is a real, expected answer: the business transition already cancelled or
+    superseded the action.
     """
     from app.modules.scheduler import repository as scheduler_repository
     from app.modules.scheduler import service as scheduler_service

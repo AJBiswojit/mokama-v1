@@ -227,6 +227,7 @@ async def test_legitimate_request_lifecycle_writes_still_succeed(
         assert row.response_seconds is not None
         assert job == "OPEN"  # the reopen path wrote the jobs row and its timer
         # The offer is untouched by the transition.
+        assert row.offer_snapshot is not None
         assert row.offer_snapshot["wage_per_day_paise"] == 60000
         assert row.payment_mode == "RECORD_ONLY"
     finally:
