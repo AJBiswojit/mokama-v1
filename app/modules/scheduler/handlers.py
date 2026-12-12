@@ -599,6 +599,20 @@ def production_registry() -> HandlerRegistry:
             ),
         )
     )
+    from app.modules.requests.handlers import request_expire
+
+    registry.register(
+        Handler(
+            action_type="REQUEST_EXPIRE",
+            mode=HandlerMode.TRANSACTIONAL,
+            run=request_expire,
+            description=(
+                "Prompt 12: expire an unanswered job request at "
+                "min(sent_at + REQUEST_TTL_SECONDS, first shift start), reopening the "
+                "listing only while reopening remains valid"
+            ),
+        )
+    )
     registry.register(
         Handler(
             action_type="RETENTION_JOBS",

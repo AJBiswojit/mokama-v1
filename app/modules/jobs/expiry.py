@@ -113,8 +113,12 @@ async def job_expire(ctx: HandlerContext) -> HandlerResult:
     if ctx.clock.now() < current_deadline:
         return ctx.noop("deadline_not_reached")
 
-    # 4. Never expire a job that carries another prompt's commitment.
+    # 4. Never expire a job that carries a *live* commitment. A terminal request
+    #    (REJECTED/WITHDRAWN/EXPIRED) is history, not an obligation: refusing on it
+    #    made the listing unexpirable forever, because the reopen path re-armed the
+    #    deadline and the next claim no-opped on the same old rows.
     if await _has_commitment(ctx.session, job.id):
+        await _keep_reopened_listing_armed(ctx)
         return ctx.noop("outstanding_commitment")
 
     # 5. The authorized transition plus its immutable history and outbox intent.
@@ -159,12 +163,53 @@ async def job_expire(ctx: HandlerContext) -> HandlerResult:
 
 
 async def _has_commitment(session: Any, job_id: uuid.UUID) -> bool:
+    """Whether any *live* obligation currently blocks closing the listing.
+
+    A pending request is a live obligation. Terminal requests are not: they are
+    permanently retained history, and treating them as live made the expiry
+    obligation unsatisfiable.
+    """
     return bool(
-        await job_repository.any_request_exists(session, job_id)
+        await job_repository.pending_request_exists(session, job_id)
         or await job_repository.live_assignment_exists(session, job_id)
         or await job_repository.active_reservation_exists(session, job_id)
         or await job_repository.tranche_exists(session, job_id)
         or await job_repository.work_record_exists(session, job_id)
+    )
+
+
+async def _keep_reopened_listing_armed(ctx: HandlerContext) -> None:
+    """Leave a still-eligible ``OPEN`` listing owning a live expiry timer.
+
+    A job can be ``OPEN`` with a terminal request history and an already-completed
+    generation -- exactly what a reopen produces when the new deadline had already
+    passed. Completing this generation without arming another would make the
+    listing immortal: no timer, no reopen, no expiry. This schedules the next
+    generation for the *same* authoritative deadline so the engine re-evaluates it
+    later instead of looping now.
+    """
+    from app.modules.scheduler import repository as scheduler_repository
+    from app.modules.scheduler import service as scheduler
+
+    job_id = ctx.claim.entity_id
+    live = await scheduler_repository.pending_exists(ctx.session, JOB_EXPIRE, job_id)
+    if live:
+        return
+    due = _parse_instant(ctx.claim.payload.get("deadline"), "deadline")
+    if due <= ctx.clock.now():
+        # Never schedule into the past: the next tick would claim it and rewrite a
+        # listing that may have been offered out in the meantime. The reopen path
+        # closes an overdue listing instead of re-arming it.
+        return
+    generation = await scheduler_repository.latest_generation(ctx.session, JOB_EXPIRE, job_id)
+    await scheduler.schedule(
+        ctx.session,
+        action_type=JOB_EXPIRE,
+        entity_type=ctx.claim.entity_type,
+        entity_id=job_id,
+        run_at=due,
+        payload=dict(ctx.claim.payload),
+        generation=generation + 1,
     )
 
 

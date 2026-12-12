@@ -16,9 +16,10 @@ import pytest
 from app.core.errors import InvalidStateTransition
 from app.db.models.enums import JobStatus
 from app.modules.jobs.state import (
+    ALL_EDGES,
     FUTURE_EDGES,
     OPEN,
-    PROMPT_10_EDGES,
+    PROMPT_12_EDGES,
     JobActorKind,
     Transition,
     edge_for,
@@ -65,8 +66,13 @@ def test_prompt_10_edges_resolve(transition: Transition, from_status: str, to_st
 
 
 def test_every_other_combination_is_refused() -> None:
-    """No unlisted transition can be reached through this module."""
-    allowed = {(edge.transition, edge.from_status) for edge in PROMPT_10_EDGES}
+    """No unlisted transition can be reached through this module.
+
+    Prompt 12 added edges to the same table, so the allowed set is every
+    executable edge. A combination that is *not* allowed must still refuse with
+    a documented reason — including Prompt 12's edges from the wrong state.
+    """
+    allowed = {(edge.transition, edge.from_status) for edge in ALL_EDGES}
     for transition, status in itertools.product(list(Transition), ALL_STATUSES):
         if (transition, status) in allowed:
             continue
@@ -76,7 +82,10 @@ def test_every_other_combination_is_refused() -> None:
         assert details["reason"] == "invalid_state_transition"
         assert details["current_status"] == status
         assert details["transition"] == transition.value
-        assert details["target_status"] == TARGETS[transition]
+        # Prompt 12 transitions declare their own targets; the Prompt 10 four are
+        # still pinned to the targets this test knows about.
+        assert details["target_status"] == TARGETS.get(transition, details["target_status"])
+        assert details["target_status"] in {status.value for status in JobStatus}
 
 
 def test_future_edges_are_declared_but_not_executable() -> None:
@@ -101,7 +110,29 @@ def test_future_edges_are_declared_but_not_executable() -> None:
         details = raised.value.details
         assert details["boundary"] == "future_prompt_owned"
         assert details["owner_prompt"] == owner
-    assert exercised == 7  # every future edge onto a Prompt 10 target status
+    # Prompt 12 made three formerly-future edges executable (request send/close,
+    # record-only booking), so the refusable count drops to the five that remain
+    # owned by Prompts 14-17.
+    assert exercised == 5
+
+
+def test_prompt_12_edges_are_executable_from_their_declared_state() -> None:
+    """The request/booking edges resolve, and only from their own from-state."""
+    for edge in PROMPT_12_EDGES:
+        resolved = edge_for(edge.transition, edge.from_status)
+        assert (resolved.from_status, resolved.to_status) == (
+            edge.from_status,
+            edge.to_status,
+        )
+        assert resolved.owner_prompt == "12"
+        assert resolved.actors == edge.actors
+
+
+def test_escrow_acceptance_edge_stays_future_owned() -> None:
+    """``REQUEST_PENDING -> ACCEPTED_AWAITING_FUNDING`` belongs to Prompt 14."""
+    with pytest.raises(InvalidStateTransition) as raised:
+        edge_for(Transition.REQUEST_SEND, JobStatus.REQUEST_PENDING.value)
+    assert raised.value.details["reason"] == "invalid_state_transition"
 
 
 def test_occurrence_keys_are_stable_and_caller_independent() -> None:

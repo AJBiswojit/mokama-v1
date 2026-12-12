@@ -83,6 +83,65 @@ async def active_by_entity(
     )
 
 
+async def latest_generation(
+    session: TransactionSession, action_type: str, entity_id: uuid.UUID
+) -> int:
+    """The highest generation ever created for one durable business identity.
+
+    Read-only, and deliberately *not* filtered by status: a completed, failed or
+    cancelled generation still owns its number, so a reopen always schedules a
+    strictly newer generation. Reusing a number can never work (the logical key is
+    unique) and picking a fixed ``2`` silently stops the obligation existing after
+    the second reopen. Returns ``0`` when this entity has no action of that type.
+    """
+    value = await session.raw.scalar(
+        select(func.max(ScheduledAction.generation)).where(
+            ScheduledAction.action_type == action_type,
+            ScheduledAction.entity_id == entity_id,
+        )
+    )
+    return int(value or 0)
+
+
+async def latest_row(
+    session: TransactionSession, action_type: str, entity_id: uuid.UUID
+) -> ScheduledAction | None:
+    """The newest generation of one durable business action, in any state.
+
+    Read-only. Used by a handler that must decide a *business* question ("is this
+    listing's deadline already overdue?") from the obligation that was actually
+    created, rather than assuming one generation is always live.
+    """
+    return cast(
+        ScheduledAction | None,
+        await session.raw.scalar(
+            select(ScheduledAction)
+            .where(
+                ScheduledAction.action_type == action_type,
+                ScheduledAction.entity_id == entity_id,
+            )
+            .order_by(ScheduledAction.generation.desc())
+            .limit(1)
+        ),
+    )
+
+
+async def pending_exists(
+    session: TransactionSession, action_type: str, entity_id: uuid.UUID
+) -> bool:
+    """Whether one durable business identity currently owns a live obligation."""
+    found = await session.raw.scalar(
+        select(ScheduledAction.id)
+        .where(
+            ScheduledAction.action_type == action_type,
+            ScheduledAction.entity_id == entity_id,
+            ScheduledAction.status == "pending",
+        )
+        .limit(1)
+    )
+    return bool(found)
+
+
 async def lock_action(session: TransactionSession, action_id: uuid.UUID) -> ScheduledAction | None:
     """Lock one action row for fence validation or state recording."""
     return cast(

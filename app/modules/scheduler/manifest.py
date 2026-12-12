@@ -106,6 +106,21 @@ class InterestBatchPayload(BaseModel):
     window_end: str = Field(description="ISO UTC exclusive end of the ten-minute window")
 
 
+class RequestExpirePayload(BaseModel):
+    """Deadline provenance for ``REQUEST_EXPIRE`` (Prompt 12).
+
+    The deadline is ``min(sent_at + REQUEST_TTL_SECONDS, first_shift_start)`` and
+    is captured once at request creation. The handler revalidates it against the
+    persisted row rather than trusting either the payload or current settings, so
+    a superseded or re-timed generation is an explicit safe no-op.
+    """
+
+    request_id: str = Field(description="Job request UUID (must equal the entity id)")
+    job_id: str = Field(description="Owning job UUID")
+    sent_at: str = Field(description="ISO UTC request creation instant this generation belongs to")
+    deadline: str = Field(description="ISO UTC authoritative expiry instant for this generation")
+
+
 @dataclass(frozen=True, slots=True)
 class RecurrenceSpec:
     """Daily recurrence in Asia/Kolkata with bounded catch-up (decision a)."""
@@ -201,10 +216,15 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "REQUEST_EXPIRE",
         "12",
         "job_request",
-        "min(sent_at + 10 minutes, job start) (Part M1)",
-        "request still awaiting response; now >= expires_at means expired even if late",
-        "expire request, honour unchanged, reopen job",
-        "request_expired notification via outbox; job_status audit event",
+        "min(sent_at + REQUEST_TTL_SECONDS, first shift start) (Part M1)",
+        "request still PENDING; now >= expires_at means expired even if the handler is late",
+        (
+            "expire request, honour unchanged, reopen job or expire it once the first "
+            "shift has begun"
+        ),
+        "request.expired plus job.reopened intents via outbox; job_status audit event",
+        payload=RequestExpirePayload,
+        readiness="implemented",
     ),
     _business(
         "FUNDING_WINDOW_EXPIRE",
@@ -642,8 +662,12 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "admin alert + audit",
     ),
     _business(
+        # DISPUTE_DUE_REMINDER was legacy-declared for owner prompt 12, but a
+        # dispute timer is a Prompt 17 concern and its identity overlaps the
+        # unresolved DISPUTE_RESPONSE_DUE name. Prompt 12 does not implement or
+        # activate it; the owner is corrected here rather than left misleading.
         "DISPUTE_DUE_REMINDER",
-        "12",
+        "17",
         "dispute",
         "before response SLA deadline",
         "dispute open",
@@ -651,8 +675,10 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "notification; audit",
     ),
     _business(
+        # Verification/profile review expiry belongs to the admin review queue
+        # (Prompts 05/06), not to requests and booking.
         "REVIEW_EXPIRE",
-        "12",
+        "05/06",
         "document_review",
         "review deadline",
         "review still pending",
@@ -660,13 +686,20 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "notification; audit",
     ),
     _business(
+        # Declared by the legacy pack for owner prompt 12 and deliberately NOT
+        # activated. Its distinction from FUNDING_WINDOW_EXPIRE (Prompt 14) is
+        # *unresolved*: both would fire on the booking deadline for an unfunded
+        # ESCROW commitment, and a duplicate timer for one obligation is exactly
+        # what Part M8 forbids. D-12-05 records the equivalent-effect analysis and
+        # keeps this entry manifest-only until Prompt 14 owns the funding
+        # obligation and can prove which single identity is authoritative.
         "BOOKING_EXPIRE",
-        "12",
+        "14",
         "booking",
-        "booking deadline",
+        "booking deadline (equivalence with FUNDING_WINDOW_EXPIRE unresolved)",
         "booking still pending",
-        "expire the booking",
-        "notification; audit",
+        "no handler: superseded by the Prompt 14 funding obligation",
+        "none until resolved",
     ),
     _business(
         "FUNDING_DEADLINE",

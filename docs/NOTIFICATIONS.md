@@ -11,7 +11,7 @@ transaction writes its existing event intent atomically; this feature does not
 invent new workflow producers, rewrite event keys, or route OTP/PIN material
 through notifications.
 
-The catalogue contains the 39 approved notification codes in each of `en`,
+The catalogue began with the 39 approved notification codes in each of `en`,
 `hi`, and `or`, plus five integrations for existing verification/profile/
 recovery events and one Prompt 08 integration (`honour_appeal_decided`,
 covering both appeal outcomes and any resulting correction in a single
@@ -21,7 +21,8 @@ old rows are never re-rendered against a changed catalogue. The current
 catalogues have no user-controlled HTML or expression evaluation. Hindi and
 Odia are unreviewed machine translations; no production template registration
 IDs are claimed. Six administrative-only codes cannot be materialized into a
-user inbox.
+user inbox. (Prompts 08-12 extended the catalogue; the current totals are 50
+types, 44 required — see the Prompt 12 section at the end of this document.)
 
 Production SMS, WhatsApp and email adapters are not registered. The disabled
 adapter never reports success; production rejects test-only adapters. No
@@ -180,3 +181,53 @@ DB, run `alembic check`, exercise restricted `mokama_app` permissions for every
 new DML path, and verify provider acceptance/receipt and ambiguous-crash cases
 against deterministic adapters. No production secret belongs in this repo or a
 request URL.
+
+---
+
+# Prompt 12 additions: request and booking notices
+
+Six types added end to end, so the catalogue is now **50 types / 44 required**
+(D-12-12). Each is present in `templates/en.json`, `hi.json` and `or.json`, in
+`catalogue.REQUIRED_TYPES`, in the outbox→notification map
+(`EVENT_NOTIFICATION_TYPES`) and in `EVENT_FIELDS`. `validate_catalogue_completeness()`
+fails CI if any of those four places disagrees.
+
+| Type | Event key | Recipient | Trigger |
+| --- | --- | --- | --- |
+| `request_received` | `request.sent:{request_id}` | worker | employer sends an offer |
+| `request_accepted` | `request.accepted:{request_id}` | employer | worker accepts (RECORD_ONLY booking) |
+| `request_rejected` | `request.rejected:{request_id}` | employer | worker declines |
+| `request_withdrawn` | `request.withdrawn:{request_id}` | worker | employer withdraws, or the listing is cancelled |
+| `request_expired` | `request.expired:{request_id}` | worker | `REQUEST_EXPIRE` handler, or expiry during a closing transition |
+| `job_reopened` | `job.reopened:{job_id}:v{version}` | employer | an offer ended and the listing is live again |
+
+## Payload discipline
+
+Every payload carries exactly the routing minimum — `user_id`, `role`, and the
+`request_id`/`job_id` identifiers — plus `payment_mode` on acceptance (it is
+already disclosed to both parties, so repeating it leaks nothing new). No phone
+number, address, offer terms, wage, token, or provider reference appears in any
+notification payload or rendered body. Contact details are revealed only through
+the authorized `GET /me/requests` projection at `booked`/`in_progress`, never
+through a notification.
+
+## Why `booking_funded` is never used here
+
+A RECORD_ONLY booking involves no funding event. Emitting `booking_funded` would
+tell both parties a financial operation happened when none did, and would poison
+the later audit trail that Prompt 14 must be able to trust. `job_reopened` and
+`request_accepted` carry the truthful message instead (D-12-12).
+
+## Deduplication
+
+Keys are derived from durable business identity, so a retried transition or a
+replayed HTTP request cannot produce a second notification: `request.accepted:{id}`
+is the same key on the first attempt and on any retry, and the outbox unique
+constraint rejects the duplicate rather than sending twice. `job_reopened`
+includes the job version so a genuine second reopening is a distinct occurrence.
+
+## Localization status
+
+The three new Prompt 12-specific bodies exist in `en`, `hi` and `or`. The Hindi
+and Odia strings are unreviewed machine translations, exactly like the rest of the
+catalogue; no production template registration IDs are claimed.

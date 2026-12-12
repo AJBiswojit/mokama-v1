@@ -41,6 +41,7 @@ from app.modules.honour.router import router as honour_router
 from app.modules.jobs.router import router as jobs_router
 from app.modules.notifications.router import router as notifications_router
 from app.modules.reference.settings_service import SettingsService
+from app.modules.requests.router import router as requests_router
 from app.modules.users.file_router import router as files_router
 from app.modules.users.recovery_router import router as recovery_router
 from app.modules.users.router import router as users_router
@@ -146,6 +147,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     # Discovery precedes jobs so GET /jobs/feed is not shadowed by /jobs/{id}.
     app.include_router(discovery_router, prefix="/api/v1")
     app.include_router(jobs_router, prefix="/api/v1")
+    app.include_router(requests_router, prefix="/api/v1")
     app.include_router(users_router, prefix="/api/v1")
     app.include_router(files_router, prefix="/api/v1")
     app.include_router(recovery_router, prefix="/api/v1")
