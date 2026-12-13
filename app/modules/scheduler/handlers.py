@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import uuid
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, cast
@@ -22,8 +23,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.uow import UnitOfWork
 from app.db.models.enums import LedgerAccount
 from app.db.models.identity import ApprovalRequest, OTPEvent
-from app.db.models.payments import EscrowTranche, LedgerEntry
-from app.db.models.trust_ops import AuditLog, Notification, NotificationDelivery
+from app.db.models.jobs import BookingAssignment
+from app.db.models.payments import (
+    EscrowTranche,
+    ExternalPaymentDeclaration,
+    ExternalPaymentRecord,
+    LedgerEntry,
+)
+from app.db.models.trust_ops import AuditLog, Notification, NotificationDelivery, OutboxEvent
 from app.modules.notifications.channels import MANDATORY_SECURITY_TYPES
 from app.modules.scheduler.contracts import (
     Handler,
@@ -31,6 +38,7 @@ from app.modules.scheduler.contracts import (
     HandlerMode,
     HandlerRegistry,
     HandlerResult,
+    RetryableInfraError,
     SchedulerError,
     SelfManagedContext,
     StaleClaimError,
@@ -501,6 +509,80 @@ async def retention_jobs(ctx: HandlerContext) -> HandlerResult:
     )
 
 
+async def external_declaration_expire(ctx: HandlerContext) -> HandlerResult:
+    """Expire one pending declaration at its immutable 24-hour deadline."""
+    try:
+        declaration_id = uuid.UUID(str(ctx.claim.payload["declaration_id"]))
+        expires_at = dt.datetime.fromisoformat(ctx.claim.payload["expires_at"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("invalid external declaration expiry payload") from exc
+    if declaration_id != ctx.claim.entity_id or expires_at.tzinfo is None:
+        raise ValueError("external declaration expiry identity mismatch")
+
+    # Read the foreign identity first, then acquire business locks in the stable
+    # assignment -> record -> declaration order before the action fence.
+    declaration_ref = await ctx.session.scalar(
+        select(ExternalPaymentDeclaration).where(ExternalPaymentDeclaration.id == declaration_id)
+    )
+    if declaration_ref is None:
+        await ctx.fence()
+        return ctx.noop("declaration_missing")
+    record_ref = await ctx.session.scalar(
+        select(ExternalPaymentRecord).where(ExternalPaymentRecord.id == declaration_ref.record_id)
+    )
+    if record_ref is None:
+        raise ValueError("external payment record missing")
+    assignment_result = await ctx.session.lock_row(
+        select(BookingAssignment).where(BookingAssignment.id == record_ref.assignment_id)
+    )
+    assignment = assignment_result.scalar_one_or_none()
+    if assignment is None:
+        raise ValueError("external payment assignment missing")
+    record_result = await ctx.session.lock_row(
+        select(ExternalPaymentRecord).where(ExternalPaymentRecord.id == declaration_ref.record_id)
+    )
+    record = record_result.scalar_one_or_none()
+    if record is None or record.assignment_id != assignment.id:
+        raise ValueError("external payment record changed")
+    declaration_result = await ctx.session.lock_row(
+        select(ExternalPaymentDeclaration).where(ExternalPaymentDeclaration.id == declaration_id)
+    )
+    declaration = declaration_result.scalar_one_or_none()
+    await ctx.fence()
+    if declaration is None or declaration.status != "PENDING":
+        return ctx.noop("declaration_not_pending")
+    if declaration.expires_at != expires_at:
+        return ctx.noop("declaration_deadline_superseded")
+    now = ctx.clock.now()
+    if now < expires_at:
+        raise RetryableInfraError("external declaration expiry was claimed before its deadline")
+
+    declaration.status = "EXPIRED"
+    declaration.responded_at = now
+    ctx.session.raw.add(
+        AuditLog(
+            actor_type="system",
+            actor_id=None,
+            action="payment.external_declaration_expired",
+            entity_type="external_payment_declaration",
+            entity_id=declaration.id,
+            before={"status": "PENDING"},
+            after={"status": "EXPIRED"},
+        )
+    )
+    for user_id in (assignment.employer_id, assignment.worker_id):
+        ctx.session.raw.add(
+            OutboxEvent(
+                event_key=f"external-declaration:{declaration.id}:expired:{user_id}",
+                event_type="external_payment.expired",
+                aggregate_type="external_payment_declaration",
+                aggregate_id=declaration.id,
+                payload={"user_id": str(user_id)},
+            )
+        )
+    return ctx.done(status="EXPIRED")
+
+
 # --------------------------------------------------------------------------
 # Production registry
 # --------------------------------------------------------------------------
@@ -619,6 +701,14 @@ def production_registry() -> HandlerRegistry:
             mode=HandlerMode.TRANSACTIONAL,
             run=retention_jobs,
             description="12-month (fixed 365-day) notification retention (evidence preserved)",
+        )
+    )
+    registry.register(
+        Handler(
+            action_type="EXTERNAL_DECLARATION_EXPIRE",
+            mode=HandlerMode.TRANSACTIONAL,
+            run=external_declaration_expire,
+            description="Expire a pending RECORD_ONLY declaration at its immutable deadline",
         )
     )
     from app.modules.scheduler.manifest import ALIAS_TO_CANONICAL

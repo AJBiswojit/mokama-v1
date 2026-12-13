@@ -137,13 +137,14 @@ async def test_catalogue_channel_policy_and_inbox_service(
     # adds job_expired (job_cancelled already existed and is now reason-aware);
     # Prompt 11 adds the batched interest_batch_summary; Prompt 12 adds the
     # request/booking lifecycle notices: four request outcomes plus the two
-    # notices withdrawal and reopening need (request_withdrawn, job_reopened).
-    assert len(REQUIRED_TYPES) == 44
-    # 44 required messages + the six optional/admin-only types:
+    # notices withdrawal and reopening need (request_withdrawn, job_reopened);
+    # Prompt 13 adds the external_payment_update status notice.
+    assert len(REQUIRED_TYPES) == 45
+    # 45 required messages + the optional/admin-only types:
     # honour_appeal_decided, profile_change_decided, recovery_completed,
     # recovery_old_phone_notice, recovery_review_rejected,
     # verification_document_decided.
-    assert len(ALL_TYPES) == 50
+    assert len(ALL_TYPES) == 51
     assert render_template("account_approved", "xx", {"role": "worker"}).language == "en"
     assert "worker" in render_template("account_approved", "en", {"role": "worker"}).body
     with pytest.raises(ValueError):

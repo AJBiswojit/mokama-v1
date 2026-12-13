@@ -106,6 +106,13 @@ class InterestBatchPayload(BaseModel):
     window_end: str = Field(description="ISO UTC exclusive end of the ten-minute window")
 
 
+class ExternalDeclarationExpirePayload(BaseModel):
+    """Immutable response deadline provenance for one RECORD_ONLY declaration."""
+
+    declaration_id: str = Field(description="Declaration UUID matching the action entity")
+    expires_at: str = Field(description="Original declaration deadline; retries never extend it")
+
+
 class RequestExpirePayload(BaseModel):
     """Deadline provenance for ``REQUEST_EXPIRE`` (Prompt 12).
 
@@ -569,6 +576,8 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "declaration still PENDING; expiry never deems payment",
         "expire declaration with no deemed payment",
         "notification via outbox; audit",
+        payload=ExternalDeclarationExpirePayload,
+        readiness="implemented",
     ),
     _business(
         "AVAILABILITY_EXPIRE",

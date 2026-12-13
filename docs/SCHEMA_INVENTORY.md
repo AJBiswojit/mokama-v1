@@ -15,14 +15,18 @@ approved overrides and exact policy wording are in `docs/DECISIONS.md`.
 | `0003_runtime_permissions` | `e1c2efb7c74c` | Non-owner `mokama_app` grants and deferred append-only/balanced ledger protections. |
 | `0004_schema_integrity` | `0003_runtime_permissions` | Immutable accepted-assignment and escrow-tranche terms; use persisted employment timezone rather than constraining every job to one timezone. |
 
-At the end of Prompt 02 the linear head was `0004_schema_integrity`; Prompt 06
-advanced it to `0008_admin_security`, Prompt 07 to `1bd7c0ba45f3`, Prompt 08 to
-`e4a17c92d5b8`, Prompt 09 to `a7c3f5e82b41`, and the current sole head is
-`b4d19c73ae62` (Prompt 10 below, 66 tables — Prompt 10 adds no table). Historical
-revisions contain literal DDL and do not import mutable application models or
-enums. Downgrading Prompt 02 drops only Prompt 02 tables and database-scoped
-objects; `0001` remains independently reversible. The extension downgrade is a
-no-op by design because shared extensions may be used by unrelated objects.
+At the end of Prompt 02 the linear head was `0004_schema_integrity`; later
+prompts advanced it through `0005_reference_data_contract`, `0006_auth_sessions`,
+`0007_profiles_verification`, `0008_admin_security`, notification/Honour/scheduler
+revisions, `a7c3f5e82b41`, `e91f4d0a72c3`, and Prompt 12's
+`f1c8d3a65b92`. The current sole head is `0005_payment_integrity`, extending
+`f1c8d3a65b92` without adding tables (67 application tables). Its downgrade is
+data-protective: it refuses while payment identity or external-declaration data
+exists. Historical revisions contain literal DDL and do not import mutable
+application models or enums. Downgrading Prompt 02 drops only Prompt 02 tables
+and database-scoped objects; `0001` remains independently reversible. The
+extension downgrade is a no-op by design because shared extensions may be used
+by unrelated objects.
 
 ## Domain-to-table traceability
 
@@ -369,6 +373,29 @@ New setting rows: none. Prompt 12 reads two existing keys —
 rather than a configuration value, so no mode key was added (and
 `jobs.payment_mode` remains forbidden).
 
-Verified: `alembic heads` → single head `f1c8d3a65b92`; `alembic check` → "No new
-upgrade operations detected"; `information_schema` → 67 application tables,
-306 indexes across 67 tables; full migration round-trip suite green.
+Verified at the Prompt 12 head: `alembic heads` → single head
+`f1c8d3a65b92`; `alembic check` → "No new upgrade operations detected";
+`information_schema` → 67 application tables, 306 indexes across 67 tables.
+
+## Prompt 13 — payment identity and lifecycle integrity (`0005_payment_integrity`)
+
+This additive migration extends `f1c8d3a65b92`; it creates no table or index.
+The existing payment schema and RECORD_ONLY declaration tables remain the source
+of truth. Before downgrading, it checks every payment identity table and refuses
+if finance/declaration records exist, preserving the guards and runtime grants.
+
+| Protection | Contract |
+| --- | --- |
+| `guard_payment_identity()` triggers on payment accounts, funding orders, captures, payment operations/events, provider calls, external-payment records and declarations | Immutable identities cannot be rewritten; terminal provider/payment states cannot be edited; lifecycle transitions are allowlisted; verified payout state cannot regress; external declared totals/version cannot regress. |
+| Runtime `mokama_app` grants | DELETE is revoked on all payment identity tables. Table-level UPDATE is revoked; only named lifecycle columns are granted back. Event inbox and provider-call tables retain their pre-existing stricter baseline. |
+| Downgrade | Refuses while payment accounts, funding orders, captures, operations, events, provider calls, external-payment records or declarations contain rows. |
+
+No ledger posting occurs from a provider acknowledgement or from the mock adapter.
+RECORD_ONLY declarations record external statements and worker responses;
+expiry never implies a payment, and a contest freezes further declarations until
+an authorized resolution flow exists. Partial confirmations update only the
+RECORD_ONLY acknowledgment totals; they are not provider settlement evidence.
+Prompt 13 does not activate live ESCROW or authorize real-money movement.
+
+Verified locally: migration upgrade and drift check pass; migration tests prove
+empty-data downgrade/grant restoration and populated-finance downgrade refusal.

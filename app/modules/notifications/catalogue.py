@@ -70,6 +70,7 @@ REQUIRED_TYPES: Final[frozenset[str]] = frozenset(
         # Prompt 12: an unanswered request that expires reopens the listing. The
         # message describes the reopening, never a cancellation.
         "job_reopened",
+        "external_payment_update",
     }
     | ADMIN_ONLY_TYPES
 )

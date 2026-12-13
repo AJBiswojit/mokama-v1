@@ -199,6 +199,10 @@
     "worker_arrived": {
       "body": "The worker reported arrival for the booking.",
       "title": "Worker arrival reported"
+    },
+    "external_payment_update": {
+      "title": "External payment update",
+      "body": "There is an update to an external payment declaration. Check the payment details in the app."
     }
   },
   "version": 1

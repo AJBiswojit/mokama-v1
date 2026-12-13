@@ -1,0 +1,538 @@
+"""Payment infrastructure primitives and RECORD_ONLY declarations (Prompt 13).
+
+This module deliberately does not activate ESCROW funding or move real money.
+All external-provider operations require durable identities and remain pending
+until a workflow owned by the appropriate prompt supplies authoritative proof.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import hmac
+import json
+import uuid
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.core.clock import Clock
+from app.core.config import AppEnv, Settings
+from app.core.errors import Conflict, Forbidden, NotFound, ServiceUnavailable, ValidationFailed
+from app.core.uow import TransactionSession, UnitOfWork
+from app.db.models.enums import AssignmentStatus, PaymentMode
+from app.db.models.jobs import BookingAssignment
+from app.db.models.payments import (
+    ExternalPaymentDeclaration,
+    ExternalPaymentRecord,
+    PaymentAccount,
+    PaymentEvent,
+)
+from app.db.models.trust_ops import AuditLog, OutboxEvent
+from app.db.models.work import HourlySession, WorkDay
+from app.modules.payments.schemas import ExternalDeclarationCreate
+from app.modules.scheduler import service as scheduler
+
+WEBHOOK_MAX_BYTES = 256 * 1024
+WEBHOOK_FRESHNESS_SECONDS = 300
+WEBHOOK_DOMAIN = b"mokama.mock-payment-webhook.v1\n"
+
+
+def _outbox(
+    session: TransactionSession,
+    *,
+    event_key: str,
+    event_type: str,
+    aggregate_id: uuid.UUID,
+    user_id: uuid.UUID,
+) -> None:
+    session.raw.add(
+        OutboxEvent(
+            event_key=event_key,
+            event_type=event_type,
+            aggregate_type="external_payment_declaration",
+            aggregate_id=aggregate_id,
+            payload={"user_id": str(user_id)},
+        )
+    )
+
+
+def _audit(
+    session: TransactionSession,
+    *,
+    actor_id: uuid.UUID | None,
+    action: str,
+    entity_type: str,
+    entity_id: uuid.UUID,
+    before: dict[str, Any] | None,
+    after: dict[str, Any] | None,
+) -> None:
+    session.raw.add(
+        AuditLog(
+            actor_type="user" if actor_id is not None else "system",
+            actor_id=actor_id,
+            action=action,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            before=before,
+            after=after,
+        )
+    )
+
+
+async def payout_account_start(
+    session: TransactionSession,
+    *,
+    user_id: uuid.UUID,
+    payout_type: str,
+    masked_identifier: str,
+    now: dt.datetime,
+) -> dict[str, Any]:
+    # No bank, UPI address, PIN, token, or onboarding secret is accepted/stored.
+    account = await session.scalar(
+        select(PaymentAccount)
+        .where(
+            PaymentAccount.user_id == user_id,
+            PaymentAccount.provider == "mock",
+        )
+        .with_for_update()
+    )
+    if account is None:
+        account = PaymentAccount(
+            user_id=user_id,
+            provider="mock",
+            provider_account_id="mock_onboarding_"
+            + hashlib.sha256(f"{user_id}:{payout_type}:{masked_identifier}".encode()).hexdigest()[
+                :24
+            ],
+            payout_type=payout_type,
+            masked_identifier=masked_identifier,
+            kyc_status="pending",
+            kyc_reason="provider_onboarding_pending",
+        )
+        session.raw.add(account)
+        await session.flush()
+    elif account.payout_type != payout_type or account.masked_identifier != masked_identifier:
+        raise Conflict(details={"reason": "payout_account_identity_conflict"})
+    # An onboarding acknowledgment is only pending, never verified.
+    return payout_account_view(account)
+
+
+def payout_account_view(account: PaymentAccount) -> dict[str, Any]:
+    return {
+        "id": account.id,
+        "provider": account.provider,
+        "payout_type": account.payout_type,
+        "masked_identifier": account.masked_identifier,
+        "status": account.kyc_status,
+        "verified_at": account.verified_at,
+    }
+
+
+async def payout_account_get(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    user_id: uuid.UUID,
+) -> dict[str, Any] | None:
+    result: dict[str, Any] | None = None
+    async with UnitOfWork(sessions) as uow:
+        account = await uow.session.scalar(
+            select(PaymentAccount)
+            .where(PaymentAccount.user_id == user_id)
+            .order_by(PaymentAccount.created_at.desc())
+            .limit(1)
+        )
+        result = payout_account_view(account) if account else None
+    return result
+
+
+async def payout_account_refresh(
+    session: TransactionSession,
+    *,
+    user_id: uuid.UUID,
+) -> dict[str, Any] | None:
+    account = await session.scalar(
+        select(PaymentAccount)
+        .where(
+            PaymentAccount.user_id == user_id,
+            PaymentAccount.provider == "mock",
+        )
+        .with_for_update()
+    )
+    if account is None:
+        return None
+    # The synthetic adapter has no independent verification oracle. In particular,
+    # local onboarding state cannot turn into provider-confirmed verification.
+    return payout_account_view(account)
+
+
+def webhook_signature(secret: str, *, timestamp: str, environment: str, body: bytes) -> str:
+    """The approved HMAC-SHA256 mock-only envelope; exact bytes are authenticated."""
+    scoped = (
+        WEBHOOK_DOMAIN
+        + timestamp.encode("ascii")
+        + b"\nmock:"
+        + environment.encode("ascii")
+        + b"\n"
+        + body
+    )
+    return hmac.new(secret.encode("utf-8"), scoped, hashlib.sha256).hexdigest()
+
+
+def _event_payload(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValidationFailed(details={"reason": "webhook_json_object_required"})
+    allowed = {
+        "event_id",
+        "event_type",
+        "provider_reference",
+        "operation_key",
+        "occurred_at",
+        "amount_paise",
+        "currency",
+        "status",
+    }
+    if set(value) - allowed or not {"event_id", "event_type"}.issubset(value):
+        raise ValidationFailed(details={"reason": "webhook_fields_invalid"})
+    if not isinstance(value["event_id"], str) or not 1 <= len(value["event_id"]) <= 200:
+        raise ValidationFailed(details={"reason": "webhook_event_identity_invalid"})
+    if not isinstance(value["event_type"], str) or not 1 <= len(value["event_type"]) <= 100:
+        raise ValidationFailed(details={"reason": "webhook_event_type_invalid"})
+    amount = value.get("amount_paise")
+    if amount is not None and (type(amount) is not int or amount <= 0):
+        raise ValidationFailed(details={"reason": "webhook_amount_invalid"})
+    if value.get("currency", "INR") != "INR":
+        raise ValidationFailed(details={"reason": "webhook_currency_invalid"})
+    for key in ("provider_reference", "operation_key", "occurred_at", "status"):
+        item = value.get(key)
+        if item is not None and (not isinstance(item, str) or len(item) > 255):
+            raise ValidationFailed(details={"reason": "webhook_field_invalid"})
+    return value
+
+
+async def receive_webhook(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    settings: Settings,
+    clock: Clock,
+    timestamp: str,
+    signature: str,
+    body: bytes,
+) -> dict[str, Any]:
+    if AppEnv(settings.app_env) is AppEnv.PROD:
+        raise NotFound()
+    secret = settings.payment_webhook_secret
+    if secret is None:
+        raise ServiceUnavailable(details={"reason": "mock_webhook_not_configured"})
+    if len(body) > WEBHOOK_MAX_BYTES:
+        raise ValidationFailed(details={"reason": "webhook_body_too_large"})
+    if not timestamp.isascii() or not timestamp.isdigit() or len(signature) != 64:
+        raise Forbidden(details={"reason": "webhook_signature_invalid"})
+    try:
+        epoch = int(timestamp)
+    except ValueError as exc:
+        raise Forbidden(details={"reason": "webhook_signature_invalid"}) from exc
+    now_epoch = int(clock.now().timestamp())
+    if abs(now_epoch - epoch) > WEBHOOK_FRESHNESS_SECONDS:
+        raise Forbidden(details={"reason": "webhook_timestamp_stale"})
+    expected = webhook_signature(
+        secret.get_secret_value(),
+        timestamp=timestamp,
+        environment=settings.app_env.value,
+        body=body,
+    )
+    if not hmac.compare_digest(expected, signature.lower()):
+        raise Forbidden(details={"reason": "webhook_signature_invalid"})
+    try:
+        decoded = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValidationFailed(details={"reason": "webhook_json_invalid"}) from exc
+    payload = _event_payload(decoded)
+    fingerprint = hashlib.sha256(body).hexdigest()
+    result: dict[str, Any]
+    async with UnitOfWork(sessions) as uow:
+        statement = (
+            pg_insert(PaymentEvent)
+            .values(
+                provider="mock",
+                provider_event_id=payload["event_id"],
+                event_type=payload["event_type"],
+                payload={**payload, "body_fingerprint": fingerprint},
+                signature_valid=True,
+                provider_reference=payload.get("provider_reference"),
+                status="received",
+            )
+            .on_conflict_do_nothing(index_elements=["provider", "provider_event_id"])
+        )
+        inserted = (
+            await uow.session.execute(statement.returning(PaymentEvent.id))
+        ).scalar_one_or_none()
+        if inserted is not None:
+            result = {"accepted": True, "duplicate": False}
+        else:
+            existing = await uow.session.scalar(
+                select(PaymentEvent)
+                .where(
+                    PaymentEvent.provider == "mock",
+                    PaymentEvent.provider_event_id == payload["event_id"],
+                )
+                .with_for_update()
+            )
+            if existing is None:
+                raise Conflict(details={"reason": "webhook_identity_race"})
+            existing_fingerprint = existing.payload.get("body_fingerprint")
+            if existing_fingerprint != fingerprint:
+                _audit(
+                    uow.session,
+                    actor_id=None,
+                    action="payment.webhook_identity_conflict",
+                    entity_type="payment_event",
+                    entity_id=existing.id,
+                    before={"body_fingerprint": existing_fingerprint},
+                    after={"body_fingerprint": fingerprint},
+                )
+                result = {"accepted": True, "duplicate": False, "conflict": True}
+            else:
+                result = {"accepted": True, "duplicate": True}
+    return result
+
+
+def _eligible_obligation(unit: WorkDay | HourlySession) -> int:
+    if isinstance(unit, WorkDay):
+        if not (
+            unit.status in {"APPROVED", "AUTO_APPROVED"}
+            and unit.approved_at is not None
+            and unit.approved_by is not None
+            and unit.work_finished_at is not None
+            and unit.payment_state in {"DUE", "PARTIALLY_PAID", "OUTSTANDING"}
+        ):
+            return 0
+        # Prompt 15 owns accepted wage-adjustment semantics. Until it supplies
+        # authoritative adjustment evidence, Prompt 13 refuses to derive a
+        # reduced payable amount from this placeholder column.
+        if unit.wage_adjustment_paise != 0:
+            return 0
+        return unit.agreed_wage_paise
+    if not (
+        unit.status in {"APPROVED", "AUTO_APPROVED"}
+        and unit.approved_at is not None
+        and unit.approved_by is not None
+        and unit.clock_out_at is not None
+        and unit.payment_state in {"DUE", "PARTIALLY_PAID", "OUTSTANDING"}
+        and unit.final_amount_paise is not None
+    ):
+        return 0
+    return max(0, unit.final_amount_paise)
+
+
+async def declare_external_payment(
+    session: TransactionSession,
+    *,
+    actor_id: uuid.UUID,
+    unit_id: uuid.UUID,
+    unit_type: str,
+    body: ExternalDeclarationCreate,
+    now: dt.datetime,
+) -> dict[str, Any]:
+    model = WorkDay if unit_type == "work_day" else HourlySession
+    # Resolve assignment first and lock in the established job -> assignment -> work-unit order.
+    unit0 = await session.scalar(select(model).where(model.id == unit_id))
+    if unit0 is None:
+        raise NotFound()
+    assignment = await session.scalar(
+        select(BookingAssignment)
+        .where(BookingAssignment.id == unit0.assignment_id)
+        .with_for_update()
+    )
+    if assignment is None or assignment.payment_mode != PaymentMode.RECORD_ONLY.value:
+        raise Conflict(details={"reason": "record_only_assignment_required"})
+    if assignment.status not in {
+        AssignmentStatus.BOOKED.value,
+        AssignmentStatus.IN_PROGRESS.value,
+        AssignmentStatus.COMPLETED.value,
+    }:
+        raise Conflict(details={"reason": "active_booking_required"})
+    if actor_id != assignment.employer_id:
+        raise Forbidden(details={"reason": "employer_declaration_only"})
+    unit = await session.scalar(select(model).where(model.id == unit_id).with_for_update())
+    if unit is None or unit.assignment_id != assignment.id:
+        raise NotFound()
+    due = _eligible_obligation(unit)
+    if due <= 0:
+        raise Conflict(details={"reason": "earned_payable_obligation_required"})
+    record = await session.scalar(
+        select(ExternalPaymentRecord)
+        .where(
+            ExternalPaymentRecord.work_day_id == unit_id
+            if unit_type == "work_day"
+            else ExternalPaymentRecord.session_id == unit_id
+        )
+        .with_for_update()
+    )
+    if record is None:
+        record = ExternalPaymentRecord(
+            assignment_id=assignment.id,
+            work_day_id=unit_id if unit_type == "work_day" else None,
+            session_id=unit_id if unit_type == "session" else None,
+            agreed_due_paise=due,
+            balance_paise=due,
+            state="OUTSTANDING",
+        )
+        session.raw.add(record)
+        await session.flush()
+    elif record.agreed_due_paise != due:
+        raise Conflict(details={"reason": "obligation_amount_changed"})
+    if record.state == "CONTESTED":
+        raise Conflict(details={"reason": "external_payment_record_contested"})
+    pending = await session.scalar(
+        select(ExternalPaymentDeclaration)
+        .where(
+            ExternalPaymentDeclaration.record_id == record.id,
+            ExternalPaymentDeclaration.status == "PENDING",
+        )
+        .with_for_update()
+    )
+    if pending is not None:
+        raise Conflict(details={"reason": "pending_declaration_exists"})
+    if body.amount_paise > record.balance_paise:
+        raise Conflict(details={"reason": "declaration_exceeds_outstanding_balance"})
+    expires_at = now + dt.timedelta(hours=24)
+    declaration = ExternalPaymentDeclaration(
+        record_id=record.id,
+        declared_by=actor_id,
+        amount_paise=body.amount_paise,
+        method=body.method,
+        masked_reference=body.masked_reference,
+        declaration_key="external-declaration:v1:" + str(uuid.uuid4()),
+        declared_at=now,
+        status="PENDING",
+        expires_at=expires_at,
+    )
+    session.raw.add(declaration)
+    await session.flush()
+    await scheduler.schedule(
+        session,
+        action_type="EXTERNAL_DECLARATION_EXPIRE",
+        entity_type="external_payment_declaration",
+        entity_id=declaration.id,
+        run_at=expires_at,
+        payload={"declaration_id": str(declaration.id), "expires_at": expires_at.isoformat()},
+    )
+    _audit(
+        session,
+        actor_id=actor_id,
+        action="payment.external_declaration_created",
+        entity_type="external_payment_declaration",
+        entity_id=declaration.id,
+        before=None,
+        after={"status": "PENDING", "method": body.method},
+    )
+    _outbox(
+        session,
+        event_key=f"external-declaration:{declaration.id}:declared:{assignment.worker_id}",
+        event_type="external_payment.declared",
+        aggregate_id=declaration.id,
+        user_id=assignment.worker_id,
+    )
+    return declaration_view(declaration)
+
+
+def declaration_view(row: ExternalPaymentDeclaration) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "amount_paise": row.amount_paise,
+        "method": row.method,
+        "masked_reference": row.masked_reference,
+        "status": row.status,
+        "declared_at": row.declared_at,
+        "expires_at": row.expires_at,
+    }
+
+
+async def respond_external_payment(
+    session: TransactionSession,
+    *,
+    actor_id: uuid.UUID,
+    declaration_id: uuid.UUID,
+    decision: str,
+    now: dt.datetime,
+) -> dict[str, Any]:
+    declaration = await session.scalar(
+        select(ExternalPaymentDeclaration).where(ExternalPaymentDeclaration.id == declaration_id)
+    )
+    if declaration is None:
+        raise NotFound()
+    record_ref = await session.scalar(
+        select(ExternalPaymentRecord).where(ExternalPaymentRecord.id == declaration.record_id)
+    )
+    if record_ref is None:
+        raise NotFound()
+    assignment = await session.scalar(
+        select(BookingAssignment)
+        .where(BookingAssignment.id == record_ref.assignment_id)
+        .with_for_update()
+    )
+    if assignment is None or actor_id != assignment.worker_id:
+        raise Forbidden(details={"reason": "counterparty_response_only"})
+    record = await session.scalar(
+        select(ExternalPaymentRecord)
+        .where(ExternalPaymentRecord.id == declaration.record_id)
+        .with_for_update()
+    )
+    if record is None or record.assignment_id != assignment.id:
+        raise NotFound()
+    declaration = await session.scalar(
+        select(ExternalPaymentDeclaration)
+        .where(ExternalPaymentDeclaration.id == declaration_id)
+        .with_for_update()
+    )
+    if declaration is None or declaration.declared_by == actor_id:
+        raise Forbidden(details={"reason": "self_confirmation_forbidden"})
+    if (
+        declaration.status != "PENDING"
+        or declaration.expires_at is None
+        or now >= declaration.expires_at
+    ):
+        raise Conflict(details={"reason": "declaration_not_respondable"})
+    before = declaration.status
+    declaration.status = "CONFIRMED" if decision == "confirm" else "CONTESTED"
+    declaration.responded_at = now
+    declaration.responded_by = actor_id
+    if decision == "confirm":
+        if declaration.amount_paise > record.balance_paise:
+            raise Conflict(details={"reason": "receipt_exceeds_outstanding_balance"})
+        record.confirmed_total_paise += declaration.amount_paise
+        record.balance_paise -= declaration.amount_paise
+        record.version += 1
+        record.state = "SETTLED" if record.balance_paise == 0 else "PARTIALLY_PAID"
+    else:
+        record.state = "CONTESTED"
+        record.version += 1
+    await scheduler.cancel(
+        session,
+        action_type="EXTERNAL_DECLARATION_EXPIRE",
+        entity_id=declaration.id,
+        reason="declaration_resolved_before_expiry",
+        now=now,
+    )
+    _audit(
+        session,
+        actor_id=actor_id,
+        action="payment.external_declaration_responded",
+        entity_type="external_payment_declaration",
+        entity_id=declaration.id,
+        before={"status": before},
+        after={"status": declaration.status},
+    )
+    _outbox(
+        session,
+        event_key=f"external-declaration:{declaration.id}:{declaration.status}:{assignment.employer_id}",
+        event_type="external_payment.confirmed"
+        if decision == "confirm"
+        else "external_payment.contested",
+        aggregate_id=declaration.id,
+        user_id=assignment.employer_id,
+    )
+    return declaration_view(declaration)

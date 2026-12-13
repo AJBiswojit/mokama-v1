@@ -65,6 +65,10 @@ EVENT_NOTIFICATION_TYPES: dict[str, str] = {
     "request.expired": "request_expired",
     "request.withdrawn": "request_withdrawn",
     "job.reopened": "job_reopened",
+    "external_payment.declared": "external_payment_update",
+    "external_payment.confirmed": "external_payment_update",
+    "external_payment.contested": "external_payment_update",
+    "external_payment.expired": "external_payment_update",
 }
 EVENT_FIELDS: dict[str, frozenset[str]] = {
     "account_approved": frozenset({"user_id", "role", "state", "language"}),
@@ -87,6 +91,10 @@ EVENT_FIELDS: dict[str, frozenset[str]] = {
     "request.expired": frozenset({"user_id", "request_id", "job_id", "role"}),
     "request.withdrawn": frozenset({"user_id", "request_id", "job_id", "role"}),
     "job.reopened": frozenset({"user_id", "job_id", "role"}),
+    "external_payment.declared": frozenset({"user_id"}),
+    "external_payment.confirmed": frozenset({"user_id"}),
+    "external_payment.contested": frozenset({"user_id"}),
+    "external_payment.expired": frozenset({"user_id"}),
 }
 
 
