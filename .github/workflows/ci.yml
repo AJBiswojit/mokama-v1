@@ -42,9 +42,9 @@ jobs:
   test:
     name: py${{ matrix.python }} / lint+types+tests
     runs-on: ubuntu-24.04
-    # Integration, unit and full-suite gates run sequentially; give the slower
-    # Python matrix leg enough headroom to finish all three instead of timing out.
-    timeout-minutes: 45
+    # Integration, unit and full-suite gates run sequentially. The Python 3.11
+    # full-suite leg exceeded 45 minutes on CI; allow all three gates to finish.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
