@@ -16,9 +16,8 @@ provider settlement. The synthetic provider is non-production only. Do not enabl
 live ESCROW or move real money. Prompt 14 remains out of scope. Local validation
 passed: Ruff/format/mypy, docs and Docker checks, Alembic upgrade/check, focused
 payment tests (29), and `make ci-tests` (613 integration, 555 unit, 1168 total,
-0 skipped, 86.95% coverage). No Prompt 13 push or PR exists yet; prior
-authorization allows pushing this branch and opening one PR against `main`, but
-merging is not authorized.
+0 skipped, 86.97% coverage). Commit `0338690` is pushed and PR #17 is open
+against `main`. Do not merge; owner approval is required.
 
 ## Previous task — Prompt 12: Requests and booking (merged into this branch's base)
 

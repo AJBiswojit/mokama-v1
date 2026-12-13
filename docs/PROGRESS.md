@@ -19,8 +19,8 @@ acknowledgements remain non-settlement evidence. Prompt 14 is out of scope.
 Verification on the local sandbox: Ruff, format and strict mypy passed; docs and
 Docker configuration checks passed; Alembic upgrade/head/check passed; payment
 focused suite 29 passed; `make ci-tests` passed with **613 integration + 555
-unit tests** and **1168 total**, 0 skipped, **86.95%** coverage. This is local
-validation only; no Prompt 13 commit, push or PR has been made yet.
+unit tests** and **1168 total**, 0 skipped, **86.97%** coverage. Commit
+`0338690` is pushed and PR #17 is open against `main`; merge is not authorized.
 
 ## Prompt 12 — Requests and booking (2026-12-12; merged into this branch's base)
 
@@ -591,7 +591,7 @@ Status options: PLANNED / IN_PROGRESS / IMPLEMENTED / SANDBOX_VERIFIED / CI_VERI
 | 10 | Jobs | PLANNED | — |
 | 11 | Discovery, ranking, match blasts, job feed | PLANNED | — |
 | 12 | Job requests and booking steps | IMPLEMENTED | Branch `arena/d5bd41c9-mokama-v1`, base `0c4f783c`. Migration `20261212_f1c8d3a65b92` (single head, 67 tables). Five endpoints; RECORD_ONLY booking; ESCROW acceptance fails closed (`owner_prompt: 14`); real `REQUEST_EXPIRE` handler; offered-terms provenance + immutability; answered-response statistics; blocking; authorized contact disclosure at booked/in_progress only. See the Prompt 12 section and DECISIONS D-12-01..12. |
-| 13 | Payments core (ledger, provider interface, mock provider, webhooks) | IN PROGRESS | Payment API, signed webhook inbox, column-scoped integrity migration, RECORD_ONLY declaration lifecycle. Local CI gates PASS; no push/PR yet. No live ESCROW or real-money movement. |
+| 13 | Payments core (ledger, provider interface, mock provider, webhooks) | IN PROGRESS | Payment API, signed webhook inbox, column-scoped integrity migration, RECORD_ONLY declaration lifecycle. Local CI gates PASS; PR #17 open. No live ESCROW or real-money movement. |
 | 14 | Escrow flows (fund, release, refund, compensation, top-up, reconciliation) | PLANNED | — |
 | 15 | Per-day work execution | PLANNED | — |
 | 16 | Hourly work execution | PLANNED | — |
