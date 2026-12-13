@@ -327,6 +327,36 @@ async def claim_and_run(
 
     Business locks precede the fence inside the handler; completion commits
     with the business effect in one caller-owned transaction.
+
+    Raises ``RuntimeError`` when nothing of that type is claimable for the
+    entity (already cancelled or superseded). Use
+    :func:`claim_and_run_optional` when "not claimable" is an expected outcome.
+    """
+    outcome = await claim_and_run_optional(
+        sessions,
+        clock,
+        action_type=action_type,
+        entity_id=entity_id,
+        settings=settings,
+    )
+    if outcome is None:
+        raise RuntimeError(f"no claimable {action_type} action for {entity_id}")
+    return outcome
+
+
+async def claim_and_run_optional(
+    sessions: Any,
+    clock: Any,
+    *,
+    action_type: str,
+    entity_id: uuid.UUID,
+    settings: Any = None,
+) -> dict[str, Any] | None:
+    """Like :func:`claim_and_run`, but ``None`` when nothing is claimable.
+
+    The engine only ever claims rows that are due and still current, so "no row"
+    is a real, expected answer: the business transition already cancelled or
+    superseded the action.
     """
     from app.modules.scheduler import repository as scheduler_repository
     from app.modules.scheduler import service as scheduler_service
@@ -337,7 +367,27 @@ async def claim_and_run(
         rows = await scheduler_repository.claim_due(
             uow.session, now=clock.now(), limit=10, max_attempts=5, lease_seconds=60
         )
-    row = next(r for r in rows if r.entity_id == entity_id and r.action_type == action_type)
+        target = next(
+            (r for r in rows if r.entity_id == entity_id and r.action_type == action_type),
+            None,
+        )
+        # The engine claims a batch and then runs every row. This helper runs one
+        # row, so the rest of the batch is handed back untouched instead of being
+        # left leased: an idle claim would otherwise strand a sibling timer in
+        # ``running`` for the rest of the test.
+        for row in rows:
+            if row is target:
+                continue
+            row.status = "pending"
+            row.attempts -= 1
+            row.lease_token = None
+            row.lease_expires_at = None
+            row.claimed_at = None
+    if target is None:
+        # Nothing of that type is due for this entity: the action was cancelled or
+        # superseded before its deadline, which is the primary no-op path.
+        return None
+    row = target
     claim = Claim(
         action_id=row.id,
         action_type=row.action_type,

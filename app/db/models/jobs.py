@@ -181,6 +181,20 @@ class JobStatusEvent(UUIDPrimaryKey, CreatedAt, Base):
 
 
 class JobRequest(UUIDPrimaryKey, Timestamped, Base):
+    """One employer solicitation of one worker for one listing (Prompt 12).
+
+    ``UNIQUE (job_id, worker_id)`` is the durable relationship identity: a worker
+    is solicited for a given listing exactly once, so a terminal request is never
+    silently reopened. The partial unique index on ``job_id`` where the status is
+    ``PENDING`` is the single-outstanding-offer rule. Neither is relaxed by the
+    HTTP idempotency window, which is a separate, expiring replay mechanism.
+
+    ``offer_snapshot``/``payment_mode``/``offer_version`` are the authoritative
+    *offered* terms captured at creation (D-12-01). Acceptance copies them into
+    ``booking_assignments.terms_snapshot`` unchanged; a later settings or
+    environment change therefore cannot rewrite what the worker accepted.
+    """
+
     __tablename__ = "job_requests"
     __table_args__ = (
         ForeignKeyConstraint(
@@ -192,6 +206,24 @@ class JobRequest(UUIDPrimaryKey, Timestamped, Base):
         UniqueConstraint("job_id", "worker_id"),
         enum_check(JobRequestStatus, column="status", name="status_valid"),
         enum_check(RequestSource, column="source", name="source_valid"),
+        CheckConstraint(
+            "offer_snapshot IS NULL OR jsonb_typeof(offer_snapshot) = 'object'",
+            name="offer_snapshot_object",
+        ),
+        CheckConstraint(
+            "payment_mode IS NULL OR payment_mode IN ('ESCROW', 'RECORD_ONLY')",
+            name="payment_mode_valid",
+        ),
+        CheckConstraint(
+            "offer_version IS NULL OR offer_version > 0",
+            name="offer_version_positive",
+        ),
+        CheckConstraint(
+            "(offer_snapshot IS NULL AND payment_mode IS NULL AND offer_version IS NULL) OR "
+            "(offer_snapshot IS NOT NULL AND payment_mode IS NOT NULL "
+            "AND offer_version IS NOT NULL)",
+            name="offer_provenance_complete",
+        ),
         Index(
             "uq_job_requests_pending_job",
             "job_id",
@@ -200,6 +232,12 @@ class JobRequest(UUIDPrimaryKey, Timestamped, Base):
         ),
         Index("ix_job_requests_worker_status_expiry", "worker_id", "status", "expires_at"),
         Index("ix_job_requests_employer_status", "employer_id", "status"),
+        Index(
+            "ix_job_requests_worker_responded_at",
+            "worker_id",
+            "responded_at",
+            postgresql_where=text("responded_at IS NOT NULL"),
+        ),
     )
 
     job_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
@@ -213,6 +251,12 @@ class JobRequest(UUIDPrimaryKey, Timestamped, Base):
     responded_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     response_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     source: Mapped[str] = mapped_column(String(24), nullable=False)
+    #: Immutable offered employment terms (see :mod:`app.modules.requests.offers`).
+    offer_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    #: The payment arrangement disclosed with the offer; immutable once written.
+    payment_mode: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    #: ``jobs.version`` the offer was captured against.
+    offer_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 class MatchBlast(UUIDPrimaryKey, CreatedAt, Base):

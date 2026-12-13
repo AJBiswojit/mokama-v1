@@ -53,7 +53,11 @@ def test_scheduler_is_implemented_with_a_typed_registry() -> None:
     handlers = described["handlers"]
     assert "HONOUR_VERIFY" in handlers
     assert handlers["HONOUR_VERIFY"] == "self_managed"
-    assert "REQUEST_EXPIRE" not in handlers  # future types cannot execute
+    # Prompt 12 implemented REQUEST_EXPIRE, so it is a real transactional
+    # handler now. Types still owned by later prompts must stay unregistered.
+    assert handlers["REQUEST_EXPIRE"] == "transactional"
+    for future in ("FUNDING_WINDOW_EXPIRE", "FUNDING_REMINDER", "BOOKING_EXPIRE"):
+        assert future not in handlers  # future types cannot execute
 
 
 def test_outbox_publisher_is_registered_as_implemented() -> None:

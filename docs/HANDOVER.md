@@ -1,48 +1,106 @@
 # Session handover
 
-## Current task — Prompt 11: Discovery and Matching (PR open, awaiting owner review)
+## Current task — Prompt 12: Requests and booking (PR open, awaiting owner review)
 
-Branch `arena/e962828e-mokama-v1`, based on merged main `5f604e4` (merged
-PR #14, the Prompt 10 acceptance-evidence closure). This is the full
-**Discovery and Matching** feature: exactly six endpoints (`GET
-/workers/search`, `GET /admin/workers/search`, `GET /jobs/feed`,
-`POST/DELETE /jobs/{id}/interest`, `GET /jobs/{id}/interests`) plus the
-atomic `MATCH_BLAST` trigger inside the externally unchanged `POST /api/v1/jobs`.
-Binding rules are U-1..U-12 (docs/DECISIONS.md D-11-01..D-11-14) and Part M
-precedence over legacy (M6 fairness correction to E12; M6 blast tiers
-block > district > pincode; pinned 0.7 pincode proximity).
+Branch `arena/d5bd41c9-mokama-v1`, based on merged main `0c4f783c` (after the
+Prompt 11 PR). This is **Requests and Booking**: exactly five endpoints —
+`POST /jobs/{id}/requests`, `POST /jobs/{id}/requests/{rid}/withdraw`,
+`POST /requests/{id}/accept`, `POST /requests/{id}/reject`, `GET /me/requests` —
+plus the real `REQUEST_EXPIRE` handler and the RECORD_ONLY booking commitment.
+Binding rules are DECISIONS.md D-12-01..D-12-12.
 
-Implemented: E12 ranking with SQL↔Python parity and deterministic ordering;
-three real Mode A handlers (`MATCH_BLAST` with identity
-`MATCH_BLAST:job:{job_id}:v1`, `AVAILABILITY_EXPIRE`, `INTEREST_BATCH_SUMMARY`)
-routed through the declarative `refresh_visibility_registry` path; append-only
-`job_interest_events` accounting with IST-day activation quotas (withdrawals
-never refund) and U-10 10-minute batching (first three distinct firsts alert,
-one summary per window, count = distinct − 3); availability TTL 86400 s with
-supersede/cancel semantics and stale-anchor no-ops; candidate privacy
-allowlist (`photo` = `photo_file_id` only) with bidirectional user blocks;
-breakdowns only on the admin mirror; legacy reconciliation schedules ≤ 20
-eligible jobs oldest-first per authorized run, never fabricating history.
+Implemented: offered-terms provenance captured once at creation
+(`offer_snapshot`/`payment_mode`/`offer_version`) and copied — never re-derived —
+at acceptance, with the existing immutability trigger keeping it frozen; deadline
+`min(sent_at + REQUEST_TTL_SECONDS, first_shift_start)` where `now == expires_at`
+is already invalid; one durable solicitation per (job, worker) forever; single
+outstanding request per listing; RECORD_ONLY acceptance atomically creating the
+assignment, per-shift half-open reservations, `REQUEST_PENDING -> BOOKED`, the
+cancelled expiry, answered statistics and a fast-accept Honour event (existing
+authority, existing window); rejection measured but neutral; withdrawal/expiry
+never counted as a worker response; job cancel atomically withdrawing a pending
+request; blocking; contact disclosure only at `booked`/`in_progress`.
 
-Schema: migration `20261211_e91f4d0a72c3` (+1 table `job_interest_events`,
-+4 indexes incl. `ix_honour_events_reliability_window`; 67 application
-tables; single head; downgrade refuses when populated). Five settings
-(`WORKER_BROWSE_ENABLED` default **false**). Two genuine defects were found by
-the §34 tests and fixed: `latest_consent` hardcoded the employer role
-(D-11-13) and the booking-overlap predicate crashed on shift-less jobs
-(D-11-14).
+**Critical boundary held:** ESCROW acceptance fails closed with
+`owner_prompt: "14"` and rolls the whole transaction back — no assignment, no
+reservation, no job transition, no Honour, no outbox row. `BOOKING_EXPIRE` stays
+unregistered and is documented as *unresolved*, explicitly not an alias of
+`FUNDING_WINDOW_EXPIRE`.
 
-Evidence (`make ci-tests`, real PostgreSQL 16 + Redis 6.2): **1003 passed,
-0 skipped** (974 baseline preserved + 29 new §34 tests in four files:
-ranking/eligibility, blasts/availability, interests/quota/batching,
-auth/privacy/deployment), coverage **87.47%** (floor 85%), discovery-module
-coverage **80%** (reported separately). ruff, ruff format, strict mypy (132
-files) clean. Docs: MATCHING.md, PERFORMANCE.md, DECISIONS.md D-11-xx,
-SCHEMA_INVENTORY, CHANGELOG, PROGRESS. EXPLAIN index evidence runs in the
-deployment suite.
+Schema: migration `20261212_f1c8d3a65b92` (+3 columns, +4 CHECK constraints, +1
+partial index; 67 application tables; single head; `alembic check` clean;
+downgrade refuses once a request is accepted or carries an offer).
+
+Evidence: `tests/unit/test_requests_contracts.py` (42) and
+`tests/integration/test_requests_{service,api,scheduler}.py` (38/13/9) run on
+real PostgreSQL with independent sessions, real ASGI clients and the real
+scheduler claim→fence→complete path, including an accept-vs-reject race, an
+accept-vs-expiry race, the GiST exclusion proof and atomic rollback on an
+injected outbox failure. Delivery report carries the exact totals, CI run IDs and
+the merge recommendation.
+
+### Final merge gate (2026-12-12) — three defects corrected
+
+The owner's 19-area gate found three genuine defects, all fixed within the
+approved scope (D-12-13, D-12-14, D-12-15):
+
+1. **Offered terms were complete, not immutable.** `mokama_app` holds
+   column-level `UPDATE` on all fifteen `job_requests` columns, so the three
+   provenance columns could be rewritten after the worker saw the offer. Added
+   `guard_job_request_offer()` + `trg_job_request_offer_immutable`: every
+   `DELETE` refused, one-time attach from all-`NULL` for genuine legacy rows,
+   every later change to the three columns refused (alone, cleared, or together).
+2. **A reopened listing could lose its timer forever.** `_rearm_job_expiry`
+   hard-coded generation `2`; the second reopen cancelled the live `JOB_EXPIRE`
+   and could not recreate it, leaving the listing `OPEN` and unexpirable. It now
+   supersedes with `latest_generation() + 1`, refuses to arm a past deadline and
+   closes the listing instead.
+3. **A terminal request made its listing immortal.** `JOB_EXPIRE` counted any
+   request row as a commitment, so after a rejection/withdrawal/expiry the
+   handler no-opped forever. The probe is now `pending_request_exists`; a no-op
+   that leaves a future-deadline listing unarmed re-arms it.
+
+Gate-added suites: `test_requests_grants.py` (14),
+`test_requests_reopen.py` (7), plus new cases in `test_requests_service.py`
+(38, incl. lock-wait-synchronised concurrent acceptance and concurrent
+answered-response fairness), `test_requests_scheduler.py` (9, incl. the real
+`SchedulerEngine.tick()` path with a stale-fence rollback and a real
+`OutboxPublisher` materialization), `test_requests_api.py` (13, incl. a
+log/diagnostic confidentiality sweep) and `test_migrations.py` (+2, the Prompt 12
+upgrade/downgrade round-trip with the downgrade's own refusal path).
+
+Totals after the gate: **1137 passed, 0 skipped, 87.69%** coverage (floor 85);
+integration 602, unit 535. Ruff clean, format 231 files, strict mypy **231 source
+files** (the full CI scope: `app`, `scripts`, `tests`), `check_docs` 9/9, docker +
+workflow validators PASS, both lockfile audits clean, `alembic check` clean at
+single head `f1c8d3a65b92` / 67 tables.
+
+**A CI failure worth remembering.** The first gate push passed `mypy app` locally
+but CI failed in ~1 minute because the workflow runs **`python -m mypy`** over
+`app`, `scripts` *and* `tests`. Widening the shared `claim_and_run` helper to
+`dict[str, Any] | None` therefore broke `union-attr`/`index` checks in three
+delivered Prompt 11 suites. Fixed by splitting it: `claim_and_run` keeps the
+strict return and raises when nothing is claimable; `claim_and_run_optional`
+carries the nullable variant. **Always run `make typecheck` / `python -m mypy`
+bare, never `mypy app`, before pushing.**
+
+Final state: PR #16 head `81e83359`, `MERGEABLE`, run `48913374616` green on all
+four jobs (`py3.11`, `py3.12`, `dependency audit`, `workflow syntax`).
+19-area PASS/FAIL report posted as a PR comment. **Not merged**; Prompt 13 not
+started.
 
 Do not merge the PR (owner review required), do not push to `main`, and do not
-start Prompt 12 from this branch.
+start Prompt 13 from this branch.
+
+## Previous task — Prompt 11: Discovery and Matching (PR, merged before this branch)
+
+Exactly six endpoints plus the atomic `MATCH_BLAST` trigger inside
+`POST /api/v1/jobs`; E12 ranking with the M6 fairness correction; three Mode A
+handlers; append-only interest accounting with IST-day quotas and U-10 batching;
+86400 s availability TTL; candidate privacy allowlist with bidirectional blocks;
+bounded legacy reconciliation. Migration `20261211_e91f4d0a72c3`. Two genuine
+defects found and fixed (D-11-13, D-11-14). Prompt 12 builds directly on its
+worker chain, eligibility rules and scheduler patterns.
 
 ## Previous task — V3.1 security hotfix: `orjson` removed (MERGED, PR #13)
 

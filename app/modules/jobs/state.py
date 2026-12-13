@@ -13,13 +13,30 @@ Prompt 10 owns exactly four edges::
     OPEN   -> CANCELLED                authorized employer cancellation
     OPEN   -> EXPIRED                  JOB_EXPIRE scheduler handler
 
-Every other edge in Part E2 belongs to a later prompt (11 requests, 12 booking,
-14 funding, 15/16 work execution, 17 disputes, 18 moderation). Those edges are
-declared here as *owned elsewhere* so that:
+Prompt 12 adds the request and RECORD_ONLY booking edges to the *same* table
+(never a second job-state system)::
+
+    OPEN             -> REQUEST_PENDING             employer sends a request
+    REQUEST_PENDING  -> OPEN                        request rejected/withdrawn/
+                                                    expired while reopening is valid
+    REQUEST_PENDING  -> EXPIRED                     ...while it is not
+                                                    (the first shift has begun)
+    REQUEST_PENDING  -> BOOKED                      RECORD_ONLY acceptance
+    REQUEST_PENDING  -> CANCELLED                   employer cancels with a pending
+                                                    request (withdrawn atomically)
+
+Every other edge in Part E2 belongs to a later prompt (14 funding, 15/16 work
+execution, 17 disputes, 18 moderation). Those edges are declared here as *owned
+elsewhere* so that:
 
 * a caller cannot reach them through this module, and
 * the refusal is an explicit, documented forward boundary rather than a
   mysterious ``KeyError`` — and never a stub that pretends to succeed.
+
+``REQUEST_PENDING -> ACCEPTED_AWAITING_FUNDING`` is the binding ESCROW edge and
+is deliberately *not* executable: Prompt 12 refuses live ESCROW acceptance until
+Prompts 13-14 provide the funding-confirmation, reservation-release and
+lifecycle handlers (D-12-05).
 """
 
 from __future__ import annotations
@@ -52,6 +69,11 @@ class Transition(enum.StrEnum):
     EDIT = "edit"
     CANCEL = "cancel"
     EXPIRE = "expire"
+    # --- Prompt 12 additions ------------------------------------------------
+    REQUEST_SEND = "request_send"
+    REQUEST_CLOSE = "request_close"
+    REQUEST_EXPIRE = "request_expire"
+    RECORD_ONLY_BOOK = "record_only_book"
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,16 +96,59 @@ PROMPT_10_EDGES: Final[tuple[Edge, ...]] = (
     Edge(Transition.EXPIRE, OPEN, EXPIRED, frozenset({JobActorKind.SYSTEM}), "10"),
 )
 
+#: The complete Prompt 12 edge set, appended to the same machine (D-12-03).
+#: ``REQUEST_CLOSE`` and ``REQUEST_EXPIRE`` share the ``REQUEST_PENDING -> OPEN``
+#: and ``REQUEST_PENDING -> EXPIRED`` outcomes respectively; the caller picks the
+#: transition that matches the *current* job validity, never both.
+PROMPT_12_EDGES: Final[tuple[Edge, ...]] = (
+    Edge(
+        Transition.REQUEST_SEND,
+        OPEN,
+        JobStatus.REQUEST_PENDING.value,
+        frozenset({JobActorKind.EMPLOYER}),
+        "12",
+    ),
+    Edge(
+        Transition.REQUEST_CLOSE,
+        JobStatus.REQUEST_PENDING.value,
+        OPEN,
+        frozenset({JobActorKind.EMPLOYER, JobActorKind.SYSTEM}),
+        "12",
+    ),
+    Edge(
+        Transition.REQUEST_EXPIRE,
+        JobStatus.REQUEST_PENDING.value,
+        EXPIRED,
+        frozenset({JobActorKind.SYSTEM}),
+        "12",
+    ),
+    Edge(
+        Transition.RECORD_ONLY_BOOK,
+        JobStatus.REQUEST_PENDING.value,
+        JobStatus.BOOKED.value,
+        frozenset({JobActorKind.EMPLOYER}),
+        "12",
+    ),
+    Edge(
+        Transition.CANCEL,
+        JobStatus.REQUEST_PENDING.value,
+        CANCELLED,
+        frozenset({JobActorKind.EMPLOYER}),
+        "12",
+    ),
+)
+
+#: Every executable edge, in one place. ``edge_for`` resolves against this.
+ALL_EDGES: Final[tuple[Edge, ...]] = PROMPT_10_EDGES + PROMPT_12_EDGES
+
 _BY_KEY: Final[dict[tuple[Transition, str | None, str], Edge]] = {
-    (edge.transition, edge.from_status, edge.to_status): edge for edge in PROMPT_10_EDGES
+    (edge.transition, edge.from_status, edge.to_status): edge for edge in ALL_EDGES
 }
 
 #: Part E2 edges owned by later prompts. Declared so refusals are explicit and
 #: greppable; nothing here is executable, scheduled or reported as successful.
 FUTURE_EDGES: Final[tuple[tuple[str, str, str], ...]] = (
-    (OPEN, JobStatus.REQUEST_PENDING.value, "11/12"),
-    (JobStatus.REQUEST_PENDING.value, JobStatus.ACCEPTED_AWAITING_FUNDING.value, "12"),
-    (JobStatus.REQUEST_PENDING.value, OPEN, "11/12"),
+    (JobStatus.REQUEST_PENDING.value, JobStatus.ACCEPTED_AWAITING_FUNDING.value, "14"),
     (JobStatus.ACCEPTED_AWAITING_FUNDING.value, JobStatus.BOOKED.value, "14"),
     (JobStatus.ACCEPTED_AWAITING_FUNDING.value, OPEN, "14"),
     (JobStatus.BOOKED.value, JobStatus.IN_PROGRESS.value, "15/16"),
@@ -95,7 +160,6 @@ FUTURE_EDGES: Final[tuple[tuple[str, str, str], ...]] = (
     (JobStatus.DISPUTED.value, JobStatus.IN_PROGRESS.value, "17"),
     (JobStatus.DISPUTED.value, JobStatus.COMPLETED.value, "17"),
     (JobStatus.DISPUTED.value, CANCELLED, "17"),
-    (JobStatus.REQUEST_PENDING.value, CANCELLED, "12"),
     (JobStatus.ACCEPTED_AWAITING_FUNDING.value, CANCELLED, "14"),
 )
 
@@ -105,9 +169,12 @@ def edge_for(transition: Transition, current: str | None) -> Edge:
 
     The refusal distinguishes "this module never performs that transition"
     (a programming error or future-prompt call) from "the job is not in a state
-    that allows this Prompt 10 transition" (a normal client conflict).
+    that allows this transition" (a normal client conflict). Prompt 12 edges are
+    resolved from the same table, so an ESCROW-only edge such as
+    ``REQUEST_PENDING -> ACCEPTED_AWAITING_FUNDING`` is refused with its owner
+    prompt instead of being silently reachable.
     """
-    for candidate in PROMPT_10_EDGES:
+    for candidate in ALL_EDGES:
         if candidate.transition is transition and (
             candidate.from_status == current or (candidate.from_status is None and current is None)
         ):
@@ -118,8 +185,7 @@ def edge_for(transition: Transition, current: str | None) -> Edge:
             for from_status, to_status, owner in FUTURE_EDGES
             if from_status == current
             and (
-                to_status
-                in {edge.to_status for edge in PROMPT_10_EDGES if edge.transition is transition}
+                to_status in {edge.to_status for edge in ALL_EDGES if edge.transition is transition}
                 or to_status == _target_for(transition)
             )
         ),
@@ -143,6 +209,10 @@ def _target_for(transition: Transition) -> str:
         Transition.EDIT: OPEN,
         Transition.CANCEL: CANCELLED,
         Transition.EXPIRE: EXPIRED,
+        Transition.REQUEST_SEND: JobStatus.REQUEST_PENDING.value,
+        Transition.REQUEST_CLOSE: OPEN,
+        Transition.REQUEST_EXPIRE: EXPIRED,
+        Transition.RECORD_ONLY_BOOK: JobStatus.BOOKED.value,
     }[transition]
 
 
@@ -159,11 +229,13 @@ def occurrence_key(transition: Transition, job_id: uuid.UUID, discriminator: str
 
 
 __all__ = [
+    "ALL_EDGES",
     "CANCELLED",
     "EXPIRED",
     "FUTURE_EDGES",
     "OPEN",
     "PROMPT_10_EDGES",
+    "PROMPT_12_EDGES",
     "Edge",
     "JobActorKind",
     "Transition",

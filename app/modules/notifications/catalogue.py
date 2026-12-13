@@ -63,6 +63,13 @@ REQUIRED_TYPES: Final[frozenset[str]] = frozenset(
         # Prompt 11: the delayed batched summary for interest occurrences beyond
         # the first three inside one ten-minute job window (U-10).
         "interest_batch_summary",
+        # Prompt 12: a withdrawn offer is its own honest outcome. Reusing
+        # ``request_rejected`` would tell the worker they declined work they
+        # never answered.
+        "request_withdrawn",
+        # Prompt 12: an unanswered request that expires reopens the listing. The
+        # message describes the reopening, never a cancellation.
+        "job_reopened",
     }
     | ADMIN_ONLY_TYPES
 )

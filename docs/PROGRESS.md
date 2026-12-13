@@ -1,5 +1,51 @@
 # Implementation progress
 
+## Prompt 12 — Requests and booking (2026-12-12; PR open, awaiting owner review)
+
+On `arena/d5bd41c9-mokama-v1` (base `0c4f783c`, merged main after Prompt 11):
+the complete request/booking capability, built from the existing job service,
+state machine, discovery/eligibility contracts, Honour authority, scheduler,
+notification catalogue, idempotency context and keyset codec. No new dependency,
+no new employment-state framework, no second database or transaction manager.
+
+Exactly five endpoints (`POST /jobs/{id}/requests`, `POST
+/jobs/{id}/requests/{rid}/withdraw`, `POST /requests/{id}/accept`, `POST
+/requests/{id}/reject`, `GET /me/requests`). Offered terms and the offered
+payment mode are captured *once* at creation; acceptance copies them and the DB
+trigger keeps them immutable.
+
+Schema: `20261212_f1c8d3a65b92` — +3 columns (`offer_snapshot`, `payment_mode`,
+`offer_version`), +4 CHECK constraints (the three move together, so a
+half-recorded contract cannot exist), +1 partial index for answered-response
+statistics. 67 application tables, single head, `alembic check` clean, downgrade
+refuses once any request is accepted or carries an offer.
+
+Capability boundaries held: RECORD_ONLY bookings are confirmed by agreement and
+reach `BOOKED`; ESCROW **fails closed** with `owner_prompt: 14` and rolls back
+everything, so no active reservation is stranded and no unfunded booking exists.
+`FUNDING_WINDOW_EXPIRE`, `FUNDING_REMINDER` and `BOOKING_EXPIRE` remain
+unregistered and unscheduled; `BOOKING_EXPIRE`'s relation to the funding window
+is documented as unresolved rather than aliased (D-12-10).
+
+Evidence: new suites `tests/unit/test_requests_contracts.py` (42) and
+`tests/integration/test_requests_{service,api,scheduler}.py` (38 + 13 + 9) on real
+PostgreSQL with independent sessions, real ASGI clients and the real scheduler
+claim→fence→complete path. Plus 2 pre-existing unit tests and the migration-head
+assertions updated for the new head/edges/catalogue.
+
+**Final merge gate (2026-12-12).** The owner's 19-area acceptance gate found and
+corrected three genuine defects — offered terms were complete but not immutable
+under the runtime role (D-12-13), a reopened listing could lose its expiry timer
+on the second cycle because the generation was hard-coded to `2` (D-12-14), and a
+terminal request made its listing unexpirable forever (D-12-15). New evidence:
+`test_requests_grants.py` (14), `test_requests_reopen.py` (7), and targeted
+additions to the service/scheduler/API suites and `test_migrations.py` (2).
+Final totals: **1137 passed, 0 skipped, 87.69%**; integration 602, unit 535;
+`mypy` clean over the full CI scope (231 files). PR #16 head `81e83359`, CI run
+`48913374616` green on all four jobs; the 19-area PASS/FAIL report is posted as a
+PR comment. Awaiting owner approval; not merged; Prompt 13 not started.
+
+
 ## Prompt 11 — final merge gate (2026-12-11; PR #15 updated, awaiting owner approval)
 
 Acceptance-review corrections on top of the delivered Prompt 11 work. Three
@@ -522,7 +568,7 @@ Status options: PLANNED / IN_PROGRESS / IMPLEMENTED / SANDBOX_VERIFIED / CI_VERI
 | 09 | Scheduler (deadline engine) | PLANNED | — |
 | 10 | Jobs | PLANNED | — |
 | 11 | Discovery, ranking, match blasts, job feed | PLANNED | — |
-| 12 | Job requests and booking steps | PLANNED | — |
+| 12 | Job requests and booking steps | IMPLEMENTED | Branch `arena/d5bd41c9-mokama-v1`, base `0c4f783c`. Migration `20261212_f1c8d3a65b92` (single head, 67 tables). Five endpoints; RECORD_ONLY booking; ESCROW acceptance fails closed (`owner_prompt: 14`); real `REQUEST_EXPIRE` handler; offered-terms provenance + immutability; answered-response statistics; blocking; authorized contact disclosure at booked/in_progress only. See the Prompt 12 section and DECISIONS D-12-01..12. |
 | 13 | Payments core (ledger, provider interface, mock provider, webhooks) | PLANNED | — |
 | 14 | Escrow flows (fund, release, refund, compensation, top-up, reconciliation) | PLANNED | — |
 | 15 | Per-day work execution | PLANNED | — |

@@ -336,3 +336,39 @@ New settings rows (registry `app/modules/reference/settings_registry.py`):
 `WORKER_BROWSE_ENABLED` (bool, default `false`), `AVAILABILITY_TTL_SECONDS`
 (86400), `MATCH_BLAST_SIZE` (5), `MATCH_BLASTS_PER_WORKER_PER_DAY` (5),
 `INTERESTS_PER_WORKER_PER_DAY` (20).
+
+## Prompt 12 — offered request terms and answered-response statistics (`f1c8d3a65b92`)
+
+The sole head extends `e91f4d0a72c3`. Additive only: no table is created or
+dropped, so the table inventory stays **67**; index inventory **+1**. Existing
+rows survive with `NULL` provenance and the service refuses to accept them
+(D-12-01). Downgrade drops the columns but **refuses** while any request is
+`ACCEPTED` or carries an offer snapshot.
+
+| Object | Kind | Purpose |
+| --- | --- | --- |
+| `job_requests.offer_snapshot` | column (JSONB, nullable) | The immutable offered terms captured at creation: job identity/version, trade and geography ids, dates, shift times/slots, wage or rate, funding plan, payment mode, policy version and `offered_at`. Never recomputed; acceptance copies it. |
+| `job_requests.payment_mode` | column (`varchar(16)`, nullable) | The **offered** payment mode (`ESCROW` \| `RECORD_ONLY`), disclosed when the offer is made. Acceptance reads this column, never deployment configuration. |
+| `job_requests.offer_version` | column (`integer`, nullable) | Snapshot format version (currently `1`), so a stored offer stays interpretable if the shape ever changes. |
+| `offer_snapshot_object` | CHECK | `offer_snapshot IS NULL OR jsonb_typeof(offer_snapshot) = 'object'` — a JSON scalar or array is not a contract. |
+| `payment_mode_valid` | CHECK | `payment_mode IS NULL OR payment_mode IN ('ESCROW','RECORD_ONLY')`. `MOCK` can never be persisted as an offer. |
+| `offer_version_positive` | CHECK | `offer_version IS NULL OR offer_version > 0`. |
+| `offer_provenance_complete` | CHECK | The three columns are all `NULL` or all `NOT NULL`. A half-recorded contract — an offer with no disclosed mode, or a mode with no terms — cannot be stored. |
+| `ix_job_requests_worker_responded_at` | partial index `(worker_id, responded_at)` `WHERE responded_at IS NOT NULL` | Answered-response statistics (D-12-09). The lifetime mean walks answered history only, so expiries and withdrawals cost nothing and can never influence the average. |
+| `trg_job_request_offer_immutable` → `guard_job_request_offer()` | `BEFORE UPDATE OR DELETE` row trigger | Makes the offer actually immutable (D-12-13). `mokama_app` holds column-level `UPDATE` on all fifteen columns, so the CHECK constraints alone could not stop a rewrite of `offer_snapshot`/`payment_mode`/`offer_version`. Refuses every `DELETE` of a request row, permits one attach from all-`NULL` (genuine legacy repair), and refuses any later change to the three columns - alone, cleared, or all together. Lifecycle columns stay writable. |
+
+No new tables, no new grants (the guard is the trigger, not a withdrawn
+privilege), no new sequence. `booking_assignments` and
+`booking_reservations` are reused unchanged: the accepted snapshot is written to
+`booking_assignments.terms_snapshot` and protected by the existing
+`trg_booking_assignment_terms_immutable` trigger, and the GiST constraint
+`worker_active_slot_no_overlap` remains the double-booking guarantee (D-12-03).
+
+New setting rows: none. Prompt 12 reads two existing keys —
+`REQUEST_TTL_SECONDS` and `JOB_IDLE_EXPIRY_DAYS` — and persists the offered mode
+rather than a configuration value, so no mode key was added (and
+`jobs.payment_mode` remains forbidden).
+
+Verified: `alembic heads` → single head `f1c8d3a65b92`; `alembic check` → "No new
+upgrade operations detected"; `information_schema` → 67 application tables,
+306 indexes across 67 tables; full migration round-trip suite green.

@@ -36,7 +36,7 @@ logger = get_logger(__name__)
 
 #: Prompt 01 remains the ancestor; Prompt 02 owns the current linear head.
 PROMPT_01_REVISION = "0001_idempotency_keys"
-HEAD_REVISION = "e91f4d0a72c3"
+HEAD_REVISION = "f1c8d3a65b92"
 #: Prompt 01 alone owns this infrastructure table. Prompt 02 extends, never recreates it.
 PROMPT_01_TABLES = {"idempotency_keys", "alembic_version"}
 
@@ -422,7 +422,7 @@ def test_scratch_table_detection_separates_leaks_from_schema() -> None:
 def test_prompt_02_extends_prompt_01_without_recreating_its_table(alembic_target: str) -> None:
     """Prompt 01's revision/table ownership stays stable as Prompt 02 advances."""
     assert PROMPT_01_REVISION == "0001_idempotency_keys"
-    assert HEAD_REVISION == "e91f4d0a72c3"
+    assert HEAD_REVISION == "f1c8d3a65b92"
     assert "0006_auth_sessions" in _output(_alembic("history", database_url=alembic_target))
     assert {"idempotency_keys", "alembic_version"} == PROMPT_01_TABLES
 
@@ -3025,3 +3025,203 @@ async def test_prompt10_upgrade_initializes_the_code_sequence_above_legacy_codes
         assert "unique" in str(raised.value).lower()
     finally:
         await engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Prompt 12 — offered terms, payment mode and the response statistics index
+# ---------------------------------------------------------------------------
+
+#: The Prompt 12 revision, and the Prompt 11 revision it must extend.
+PROMPT_12_REVISION = "f1c8d3a65b92"
+PROMPT_11_REVISION = "e91f4d0a72c3"
+
+PROMPT_12_OFFER_COLUMNS = {"offer_snapshot", "payment_mode", "offer_version"}
+#: Constraint names carry the model's naming convention, exactly as the ORM and
+#: ``alembic check`` see them - not the bare labels passed to ``create_check_constraint``.
+PROMPT_12_CHECKS = {
+    "ck_job_requests_offer_snapshot_object",
+    "ck_job_requests_payment_mode_valid",
+    "ck_job_requests_offer_version_positive",
+    "ck_job_requests_offer_provenance_complete",
+}
+
+
+async def test_prompt12_upgrade_adds_only_the_required_request_objects(
+    fresh_alembic_target: str,
+) -> None:
+    """§17: three nullable columns, four checks, one index and one row guard."""
+    up = _alembic("upgrade", PROMPT_12_REVISION, database_url=fresh_alembic_target)
+    assert up.returncode == 0, up.stdout + up.stderr
+    engine = _scratch_engine(fresh_alembic_target)
+    try:
+        async with engine.connect() as connection:
+            assert (
+                await connection.scalar(text("SELECT version_num FROM alembic_version"))
+                == PROMPT_12_REVISION
+            )
+            columns = set(
+                (
+                    await connection.execute(
+                        text(
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_schema='public' AND table_name='job_requests'"
+                        )
+                    )
+                ).scalars()
+            )
+            # Every added column is nullable, so migrated rows survive untouched.
+            nullable = dict(
+                (
+                    await connection.execute(
+                        text(
+                            "SELECT column_name, is_nullable FROM information_schema.columns "
+                            "WHERE table_schema='public' AND table_name='job_requests' "
+                            "AND column_name IN ('offer_snapshot','payment_mode','offer_version')"
+                        )
+                    )
+                ).all()
+            )
+            checks = set(
+                (
+                    await connection.execute(
+                        text(
+                            "SELECT conname FROM pg_constraint WHERE contype='c' "
+                            "AND conrelid = 'public.job_requests'::regclass"
+                        )
+                    )
+                ).scalars()
+            )
+            indexes = set(
+                (
+                    await connection.execute(
+                        text(
+                            "SELECT indexname FROM pg_indexes WHERE schemaname='public' "
+                            "AND tablename='job_requests'"
+                        )
+                    )
+                ).scalars()
+            )
+            triggers = set(
+                (
+                    await connection.execute(
+                        text(
+                            "SELECT tgname FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid "
+                            "WHERE c.relname='job_requests' AND NOT t.tgisinternal"
+                        )
+                    )
+                ).scalars()
+            )
+            function = await connection.scalar(
+                text("SELECT count(*) FROM pg_proc WHERE proname='guard_job_request_offer'")
+            )
+    finally:
+        await engine.dispose()
+    assert columns >= PROMPT_12_OFFER_COLUMNS
+    assert set(nullable) == PROMPT_12_OFFER_COLUMNS
+    assert all(value == "YES" for value in nullable.values())
+    assert checks >= PROMPT_12_CHECKS
+    assert "ix_job_requests_worker_responded_at" in indexes
+    assert "trg_job_request_offer_immutable" in triggers
+    assert function == 1
+    # No second offer home was introduced.
+    assert not {name for name in columns if name.startswith("offer")} - PROMPT_12_OFFER_COLUMNS
+
+
+async def test_prompt12_downgrade_refuses_to_discard_provenance_and_restores_the_shape(
+    fresh_alembic_target: str,
+) -> None:
+    """§17: the guard's own refusal path, then a clean reversal on empty data."""
+    up = _alembic("upgrade", PROMPT_12_REVISION, database_url=fresh_alembic_target)
+    assert up.returncode == 0, up.stdout + up.stderr
+    engine = _scratch_engine(fresh_alembic_target)
+    try:
+        async with engine.begin() as connection:
+            data = await _seed_ledger_prerequisites(connection)
+            # A captured offer is durable contract evidence: the downgrade refuses.
+            await connection.execute(
+                text(
+                    "INSERT INTO job_requests (job_id, worker_id, employer_id, status, sent_at, "
+                    "expires_at, source, offer_snapshot, payment_mode, offer_version) VALUES "
+                    "(:job, :worker, :employer, 'PENDING', now(), now() + interval '1 hour', "
+                    "'employer_search', '{\"wage_per_day_paise\": 60000}'::jsonb, "
+                    "'RECORD_ONLY', 1)"
+                ),
+                {
+                    "job": data["job_id"],
+                    "worker": data["worker_user"],
+                    "employer": data["employer_user"],
+                },
+            )
+    finally:
+        await engine.dispose()
+
+    refused = _alembic("downgrade", PROMPT_11_REVISION, database_url=fresh_alembic_target)
+    assert refused.returncode != 0
+    combined = refused.stdout + refused.stderr
+    assert "would discard durable offered or accepted request terms" in combined
+
+    # The refusal left the schema and the record exactly as they were.
+    engine = _scratch_engine(fresh_alembic_target)
+    try:
+        async with engine.connect() as connection:
+            assert (
+                await connection.scalar(text("SELECT version_num FROM alembic_version"))
+                == PROMPT_12_REVISION
+            )
+            assert await connection.scalar(text("SELECT count(*) FROM job_requests")) == 1
+            assert (
+                await connection.scalar(
+                    text("SELECT payment_mode FROM job_requests WHERE offer_version = 1")
+                )
+                == "RECORD_ONLY"
+            )
+    finally:
+        await engine.dispose()
+
+    # With no captured offer, the downgrade is allowed and reverses every object.
+    # ``TRUNCATE`` rather than ``DELETE``: the offer guard (correctly) refuses every
+    # row-level delete of request history, so an operator-style cleanup of a scratch
+    # database is the only way to reach the empty state this test needs.
+    engine = _scratch_engine(fresh_alembic_target)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(text("TRUNCATE public.job_requests"))
+    finally:
+        await engine.dispose()
+    down = _alembic("downgrade", PROMPT_11_REVISION, database_url=fresh_alembic_target)
+    assert down.returncode == 0, down.stdout + down.stderr
+    engine = _scratch_engine(fresh_alembic_target)
+    try:
+        async with engine.connect() as connection:
+            assert (
+                await connection.scalar(text("SELECT version_num FROM alembic_version"))
+                == PROMPT_11_REVISION
+            )
+            columns = set(
+                (
+                    await connection.execute(
+                        text(
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_schema='public' AND table_name='job_requests'"
+                        )
+                    )
+                ).scalars()
+            )
+            triggers = set(
+                (
+                    await connection.execute(
+                        text(
+                            "SELECT tgname FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid "
+                            "WHERE c.relname='job_requests' AND NOT t.tgisinternal"
+                        )
+                    )
+                ).scalars()
+            )
+            function = await connection.scalar(
+                text("SELECT count(*) FROM pg_proc WHERE proname='guard_job_request_offer'")
+            )
+    finally:
+        await engine.dispose()
+    assert not (PROMPT_12_OFFER_COLUMNS & columns)
+    assert triggers == set()
+    assert function == 0

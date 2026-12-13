@@ -192,7 +192,7 @@ Boundary semantics (evidence: `test_recurrence_second_level_ist_boundaries`,
   * repeated handler execution after a crash is **not** the same as repeated
     logical alerts: execution may repeat, alerting does not.
 
-## 8. Handlers (production registry: exactly these six)
+## 8. Handlers (production registry: exactly these eleven)
 
 | Action | Mode | Work |
 | --- | --- | --- |
@@ -386,14 +386,14 @@ equivalence exactly one name is authoritative.
 | `INTEREST_PAYOUT` | 11 | same | same | `INTEREST_PAYOUT:interest_accrual_run:{id}:v1` | manifest-only |
 | `DAILY_SUMMARY` | 12 | — (none) | distinct | `DAILY_SUMMARY:user_daily_summary:{id}:v1` | manifest-only |
 | `PAYMENT_ESCALATION` | 13 | `EXTERNAL_PAYMENT_ESCALATE` is a different entity (`external_payment_record`) | UNRESOLVED | `PAYMENT_ESCALATION:payment:{id}:v1` | manifest-only |
-| `DISPUTE_DUE_REMINDER` | 12 | `DISPUTE_RESPONSE_DUE` (17) | UNRESOLVED (possibly two phases of one dispute timer) | `DISPUTE_DUE_REMINDER:dispute:{id}:v1` | manifest-only |
+| `DISPUTE_DUE_REMINDER` | 17 | `DISPUTE_RESPONSE_DUE` (17) | UNRESOLVED (possibly two phases of one dispute timer) | `DISPUTE_DUE_REMINDER:dispute:{id}:v1` | manifest-only |
 | `DISPUTE_SLA_24H` | 13 | `DISPUTE_SLA_24H` (17) | same | `DISPUTE_SLA_24H:dispute:{id}:v1` | manifest-only |
 | `DISPUTE_SLA_48H` | 13 | `DISPUTE_SLA_48H` (17) | same | `DISPUTE_SLA_48H:dispute:{id}:v1` | manifest-only |
 | `DISPUTE_OVERDUE_DIGEST` | 13 | same (17) | same | `DISPUTE_OVERDUE_DIGEST:daily:{date}:v1` | manifest-only |
 | `JOB_EXPIRE` | 10 | same | same | `JOB_EXPIRE:job:{id}:v1` | manifest-only |
-| `REVIEW_EXPIRE` | 12 | same | same | `REVIEW_EXPIRE:document_review:{id}:v1` | manifest-only |
-| `REQUEST_EXPIRE` | 12 | same name; M8 entity is `job_request` | UNRESOLVED (scope: job request vs pending approval) | `REQUEST_EXPIRE:job_request:{id}:v1` | manifest-only |
-| `BOOKING_EXPIRE` | 12 | same | same | `BOOKING_EXPIRE:booking:{id}:v1` | manifest-only |
+| `REVIEW_EXPIRE` | 05/06 | same | same | `REVIEW_EXPIRE:document_review:{id}:v1` | manifest-only |
+| `REQUEST_EXPIRE` | 12 | same name; M8 entity is `job_request` | resolved: the job-request offer | `REQUEST_EXPIRE:job_request:{id}:v1` | **implemented** (Prompt 12) |
+| `BOOKING_EXPIRE` | 14 | **not** `FUNDING_WINDOW_EXPIRE` (different subject) | UNRESOLVED — ownership corrected to 14; see D-12-10 | `BOOKING_EXPIRE:booking:{id}:v1` | manifest-only, unregistered |
 | `FUNDING_DEADLINE` | 11 | same (`escrow_tranche`); distinct from `TRANCHE_FUNDING_EXPIRE` (`funding_order`) and `FUNDING_WINDOW_EXPIRE` (`funding_obligation`) | same (distinct entities ⇒ distinct operations) | `FUNDING_DEADLINE:escrow_tranche:{id}:v1` | manifest-only |
 | `SCHEDULE_RELEASE` | 13 | same | same | `SCHEDULE_RELEASE:payment_schedule:{id}:v1` | manifest-only |
 | `JOB_STATUS_REMINDER` | 13 | same | same | `JOB_STATUS_REMINDER:job:{id}:v1` | manifest-only |
@@ -417,8 +417,8 @@ workflows.
 
 ### Verification facts (asserted in tests)
 
-* Exactly **six** handlers exist in `production_registry()`, matching the six
-  implemented manifest entries
+* Exactly **eleven** handlers exist in `production_registry()`, matching the
+  eleven implemented manifest entries
   (`test_manifest_covers_all_section_28_types_and_implemented_matches_registry`).
 * A manifest-only action type cannot be scheduled: `service.schedule` raises
   `UnsupportedActionError` for anything outside the registry, and a stray row
@@ -431,3 +431,101 @@ workflows.
   is manifest-only, shares the entity type, and `production_registry()` raises
   if an alias is ever registered — equivalent names cannot become separately
   executable operations with independent dedupe.
+
+## 15. Prompt 12 — `REQUEST_EXPIRE` activation
+
+`REQUEST_EXPIRE` moved from manifest-only to **implemented**. It is the only
+action Prompt 12 activates; the funding families stay Prompt 14's.
+
+### Identity and deadline
+
+| Property | Value |
+| --- | --- |
+| Action type | `REQUEST_EXPIRE` |
+| Entity type | `job_request` |
+| Logical key | `REQUEST_EXPIRE:job_request:{request_id}:v1` |
+| Payload | `RequestExpirePayload` — `request_id`, `job_id`, `sent_at`, `deadline` |
+| `run_at` | the request's own `expires_at` = `min(sent_at + REQUEST_TTL_SECONDS, first_shift_start)` |
+| Generation | `1`; a superseding business transition cancels it instead of bumping it |
+| Mode | `TRANSACTIONAL` (Mode A) |
+
+The deadline is the request's authoritative column, not a recomputation, so a
+later settings change cannot move an existing offer's deadline.
+
+### Execution order inside the handler
+
+1. lock `jobs`, then `job_requests` (business rows first, D-12-03);
+2. `ctx.fence()` — claim currency, lease validity, fencing token;
+3. live revalidation: row exists → still `PENDING` → payload `sent_at`/`deadline`
+   equal the row → `now >= expires_at` → job matches;
+4. write `status = EXPIRED` **only** — no `responded_at`, no `response_seconds`,
+   no Honour event;
+5. `_close_job_after_request()` — reopen (`REQUEST_CLOSE`) while reopening remains
+   valid, otherwise `EXPIRED` via `REQUEST_EXPIRE`;
+6. enqueue `request.expired`, plus `job.reopened` or `job.expired`.
+
+### Honest properties (asserted)
+
+* **Due does not mean authorized.** An early scheduler returns
+  `noop: deadline_not_reached` and leaves the row `PENDING`.
+* **A late scheduler never extends validity.** Once `now >= expires_at` the
+  offer is expired even if the action ran an hour late; acceptance is also gated
+  at read time, so the window cannot be widened by a stalled worker.
+* **No fabricated observation.** Expiry is not a worker response; statistics and
+  Honour are untouched (`test_expiry_does_not_rewrite_the_answered_statistic`).
+* **No double outcome.** A superseded action is cancelled by the business
+  transition and therefore simply not claimable; a surviving claim that finds a
+  terminal request is a `noop`. An accept-vs-expiry race produces one terminal
+  state and no booking (`test_accept_racing_expiry_commits_exactly_one_outcome`).
+* **Manifest-only types stay unexecutable.** `service.schedule` refuses
+  `UnsupportedActionError` for `FUNDING_WINDOW_EXPIRE`/`FUNDING_REMINDER`/
+  `BOOKING_EXPIRE`, and a stray row of an unimplemented type still fails
+  observably as `unsupported_handler`.
+
+### `BOOKING_EXPIRE` vs `FUNDING_WINDOW_EXPIRE` — unresolved, and deliberately not aliased
+
+Both target the same unhappiness (a booking that was accepted but never funded),
+but they name different subjects: an unfunded *assignment* versus a *funding
+obligation*. `ALIAS_TO_CANONICAL` does **not** list them, because collapsing two
+subjects into one identity makes the eventual distinction unrecoverable and would
+let a Prompt 14 decision silently reinterpret Prompt 13 rows. Neither is
+registered; neither is scheduled. Prompt 14 owns the decision (D-12-10), and the
+assignment edge `accepted_awaiting_funding → expired` is already declared in
+`FUTURE_ASSIGNMENT_EDGES` with owner `14` so it has a named home.
+
+
+### Reopen, supersession and the commitment test (final merge gate)
+
+`JOB_EXPIRE` interacts with the request lifecycle in two ways a later prompt must
+preserve (D-12-14, D-12-15):
+
+* **Reopen always supersedes.** Rejection, withdrawal and request expiry return
+  the listing to `OPEN` via `RequestService._rearm_job_expiry`. The replacement is
+  `scheduler.supersede(..., reason="job_reopened")`, which links the replaced row
+  through `superseded_by` and writes `cancel_reason` beginning
+  `superseded:job_reopened`. When that generation is already terminal the
+  replacement is `latest_generation() + 1`. Generation numbers are never
+  hard-coded: a hard-coded `2` cancelled the live timer on the second reopen and
+  could not recreate it, leaving the listing `OPEN` and unexpirable.
+* **A past deadline is never re-armed.** If the recomputed deadline has already
+  passed, the reopen closes the listing (`EXPIRED`) through
+  `_expire_overdue_listing` instead of scheduling a timer that can never fire.
+* **"Commitment" means live.** The handler's refusal probe is
+  `pending_request_exists` plus the live assignment, active reservation, escrow
+  tranche and work record checks. Terminal requests are history, not obligations:
+  treating them as commitments made a listing unexpirable forever.
+  `any_request_exists` is retained as the *history* test (one solicitation per
+  job/worker, forever, D-12-02).
+* **A due claim always leaves the timer armed.** When the handler completes as a
+  no-op and finds no pending generation while its payload deadline is still in the
+  future, it schedules the next generation with the same payload
+  (`_keep_reopened_listing_armed`) rather than dropping the obligation.
+
+### Owner corrections in the manifest
+
+`DISPUTE_DUE_REMINDER` → `17`, `REVIEW_EXPIRE` → `05/06`, `BOOKING_EXPIRE` → `14`
+(these were mis-attributed to `12`/`14`). The `SESSION_REMINDER`/`DAILY_SUMMARY`
+rows remain Prompt `12`-attributed in §28 and are **not** implemented by this
+prompt: they are hourly-work and daily-digest timers over entities Prompt 12
+does not own, and activating them would require handlers that write rows no
+approved contract defines.
