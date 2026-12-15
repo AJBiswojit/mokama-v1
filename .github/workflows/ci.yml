@@ -37,12 +37,16 @@ env:
   PAYMENT_MODE: MOCK
   STORAGE_BACKEND: local
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONUNBUFFERED: "1"
 
 jobs:
   test:
     name: py${{ matrix.python }} / lint+types+tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    # Keep the required overall limit unchanged. The integration gate has a
+    # bounded 50-minute diagnostic cutoff and a separate 53-minute step cap,
+    # leaving a bounded window for summaries and artifact upload.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -74,6 +78,11 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+
+      # The capability-report integrity test compares the worktree with the
+      # repository's main baseline on both push and pull-request events.
+      - name: Fetch main baseline for integrity checks
+        run: git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
 
       - name: Set up Python ${{ matrix.python }}
         uses: actions/setup-python@v5
@@ -142,13 +151,28 @@ jobs:
       - name: Lockfiles are current
         run: python scripts/build_lock.py --check
 
-      # Gate 1: every test that needs a real service must have RUN. The
-      # integration_guard meta-tests fail (never skip) if a URL is unset or a
-      # service is unreachable, so an all-skipped run cannot pass.
-      - name: Integration suite must execute (not skip)
+      - name: Capture sanitized CI environment comparison
         run: >-
-          python -m pytest -m "integration" -q --no-header
+          python scripts/report_ci_environment.py
+          --output ci-diagnostics/environment-${{ matrix.python }}.json
+
+      # Gate 1 retains integration selection and the non-skip guard. The wrapper
+      # emits incremental progress and has a visible 50-minute bound, leaving
+      # time for diagnostics and artifact persistence inside this 60-minute job.
+      - name: Integration suite must execute (not skip)
+        timeout-minutes: 53
+        run: >-
+          python scripts/run_pytest_with_diagnostics.py
+          --phase integration --timeout-seconds 3000
+          --output-dir ci-diagnostics --interval-seconds 120 --
+          python -m pytest -m "integration" -vv --durations=25
+          -o faulthandler_timeout=300
           --junitxml=integration-${{ matrix.python }}.xml
+
+      - name: Capture integration diagnostics
+        if: always()
+        timeout-minutes: 1
+        run: python scripts/report_test_diagnostics.py --phase integration --output-dir ci-diagnostics
 
       # GitHub log archives can be inaccessible outside the runner. Emit only
       # sanitized test names and failure types; never assertion text or locals.
@@ -156,26 +180,53 @@ jobs:
         if: always()
         run: python scripts/report_pytest_failures.py integration-${{ matrix.python }}.xml
 
-      # Gate 2: unit tests must be selected and pass.
+      # Gate 2 preserves the unit marker selection and assertions.
       - name: Unit tests
-        run: python -m pytest -m "unit" -q --no-header
+        run: >-
+          python scripts/run_pytest_with_diagnostics.py
+          --phase unit --output-dir ci-diagnostics --interval-seconds 120 --
+          python -m pytest -m "unit" -vv --durations=25
+          -o faulthandler_timeout=300 --junitxml=unit-${{ matrix.python }}.xml
 
-      # Gate 3: whole suite with coverage. --cov-fail-under blocks the historical
-      # failure mode where a replaced integration suite silently dropped coverage.
+      - name: Capture unit diagnostics
+        if: always() && hashFiles('ci-diagnostics/unit-tests.jsonl') != ''
+        timeout-minutes: 1
+        run: python scripts/report_test_diagnostics.py --phase unit --output-dir ci-diagnostics
+
+      # Gate 3 keeps the complete test selection and existing coverage scope/floor.
       - name: pytest (full suite, coverage floor)
-        run: |
-          python -m pytest -q \
-            --cov=app --cov-report=term-missing --cov-report=xml \
-            --cov-fail-under=85 \
-            --junitxml=junit-${{ matrix.python }}.xml
+        run: >-
+          python scripts/run_pytest_with_diagnostics.py
+          --phase full --output-dir ci-diagnostics --interval-seconds 120 --
+          python -m pytest -vv --durations=25
+          -o faulthandler_timeout=300 --cov=app --cov-report=term-missing
+          --cov-report=xml --cov-fail-under=85
+          --junitxml=junit-${{ matrix.python }}.xml
 
-      - name: Upload test reports
+      - name: Capture full-suite diagnostics
+        if: always() && hashFiles('ci-diagnostics/full-tests.jsonl') != ''
+        timeout-minutes: 1
+        run: python scripts/report_test_diagnostics.py --phase full --output-dir ci-diagnostics
+
+      # The periodic watchdog persists aggregate-only service data while tests
+      # run; this final bounded snapshot is supplementary and always-run.
+      - name: PostgreSQL activity diagnostics
         if: always()
+        timeout-minutes: 1
+        run: >-
+          python scripts/report_postgres_activity.py --json --timeout-seconds 5
+          > ci-diagnostics/postgres-final-${{ matrix.python }}.json
+
+      - name: Upload test and diagnostic reports
+        if: always()
+        timeout-minutes: 2
         uses: actions/upload-artifact@v4
         with:
           name: test-reports-${{ matrix.python }}
           path: |
+            ci-diagnostics/**
             integration-${{ matrix.python }}.xml
+            unit-${{ matrix.python }}.xml
             junit-${{ matrix.python }}.xml
             coverage.xml
           retention-days: 7

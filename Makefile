@@ -101,11 +101,21 @@ ci-tests: ## The three test gates CI runs (integration must execute, then unit, 
 	$(RUN) scripts/ensure_migration_database.py; \
 	$(RUN) scripts/check_test_environment.py --require-services; \
 	echo "--- gate 1: integration suite must execute ---"; \
-	$(PYTEST) -m integration -q --no-header; \
+	$(RUN) scripts/run_pytest_with_diagnostics.py --phase integration \
+	  --output-dir /tmp/mokama-ci-diagnostics -- $(PYTEST) -m integration -vv \
+	  --durations=25 -o faulthandler_timeout=300 \
+	  --junitxml=/tmp/mokama-ci-diagnostics/integration.xml; \
 	echo "--- gate 2: unit tests ---"; \
-	$(PYTEST) -m unit -q --no-header; \
+	$(RUN) scripts/run_pytest_with_diagnostics.py --phase unit \
+	  --output-dir /tmp/mokama-ci-diagnostics -- $(PYTEST) -m unit -vv \
+	  --durations=25 -o faulthandler_timeout=300 \
+	  --junitxml=/tmp/mokama-ci-diagnostics/unit.xml; \
 	echo "--- gate 3: full suite with coverage floor ---"; \
-	$(PYTEST) -q --cov=app --cov-report=term-missing --cov-fail-under=85
+	$(RUN) scripts/run_pytest_with_diagnostics.py --phase full \
+	  --output-dir /tmp/mokama-ci-diagnostics -- $(PYTEST) -vv --durations=25 \
+	  -o faulthandler_timeout=300 --cov=app --cov-report=term-missing \
+	  --cov-report=xml --cov-fail-under=85 \
+	  --junitxml=/tmp/mokama-ci-diagnostics/full.xml
 
 # --------------------------------------------------------------- docker ------
 .PHONY: up

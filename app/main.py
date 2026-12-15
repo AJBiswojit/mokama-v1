@@ -40,6 +40,7 @@ from app.modules.discovery.router import router as discovery_router
 from app.modules.honour.router import router as honour_router
 from app.modules.jobs.router import router as jobs_router
 from app.modules.notifications.router import router as notifications_router
+from app.modules.payments.router import router as payments_router
 from app.modules.reference.settings_service import SettingsService
 from app.modules.requests.router import router as requests_router
 from app.modules.users.file_router import router as files_router
@@ -152,6 +153,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     app.include_router(files_router, prefix="/api/v1")
     app.include_router(recovery_router, prefix="/api/v1")
     app.include_router(notifications_router, prefix="/api/v1")
+    app.include_router(payments_router, prefix="/api/v1")
 
     return app
 

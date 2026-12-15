@@ -70,6 +70,7 @@ REQUIRED_TYPES: Final[frozenset[str]] = frozenset(
         # Prompt 12: an unanswered request that expires reopens the listing. The
         # message describes the reopening, never a cancellation.
         "job_reopened",
+        "external_payment_update",
     }
     | ADMIN_ONLY_TYPES
 )
@@ -89,6 +90,32 @@ INTEGRATION_TYPES: Final[frozenset[str]] = frozenset(
 ALL_TYPES: Final[frozenset[str]] = REQUIRED_TYPES | INTEGRATION_TYPES
 #: One message communicates both the appeal outcome and any score correction.
 APPEAL_DECISION_STATES: Final[frozenset[str]] = frozenset({"approved", "rejected"})
+EXTERNAL_PAYMENT_UPDATE_KINDS: Final[frozenset[str]] = frozenset(
+    {"declared", "partially_confirmed", "fully_confirmed", "contested", "expired"}
+)
+EXTERNAL_PAYMENT_UPDATE_LABELS: Final[dict[str, dict[str, str]]] = {
+    "en": {
+        "declared": "A declaration is waiting for the other participant's response.",
+        "partially_confirmed": "A declaration was partly confirmed; some balance remains recorded.",
+        "fully_confirmed": "A declaration was confirmed; no outstanding balance remains recorded.",
+        "contested": "A declaration was contested. The record is frozen; no amount was added.",
+        "expired": "A declaration expired without a recorded confirmation.",
+    },
+    "hi": {
+        "declared": "भुगतान घोषणा दूसरे पक्ष की प्रतिक्रिया की प्रतीक्षा में है।",
+        "partially_confirmed": "भुगतान घोषणा की आंशिक पुष्टि हुई; कुछ बकाया दर्ज है।",
+        "fully_confirmed": "भुगतान घोषणा की पुष्टि हुई; कोई बकाया दर्ज नहीं है।",
+        "contested": "भुगतान घोषणा पर आपत्ति हुई। रिकॉर्ड स्थगित है; कोई राशि नहीं जोड़ी गई।",
+        "expired": "भुगतान घोषणा बिना दर्ज पुष्टि के समाप्त हो गई।",
+    },
+    "or": {
+        "declared": "ଅର୍ଥପ୍ରଦାନ ଘୋଷଣା ଅନ୍ୟ ପକ୍ଷର ଉତ୍ତର ଅପେକ୍ଷାରେ ଅଛି।",
+        "partially_confirmed": "ଅର୍ଥପ୍ରଦାନ ଘୋଷଣାର ଆଂଶିକ ପୁଷ୍ଟି ହୋଇଛି; କିଛି ବାକି ରହିଛି।",
+        "fully_confirmed": "ଅର୍ଥପ୍ରଦାନ ଘୋଷଣା ପୁଷ୍ଟି ହୋଇଛି; କୌଣସି ବକେୟା ରେକର୍ଡ ହୋଇନାହିଁ।",
+        "contested": "ଅର୍ଥପ୍ରଦାନ ଘୋଷଣାକୁ ବିବାଦ କରାଯାଇଛି। ରେକର୍ଡ ସ୍ଥଗିତ; କୌଣସି ରାଶି ଯୋଡ଼ାଯାଇନାହିଁ।",
+        "expired": "ଅର୍ଥପ୍ରଦାନ ଘୋଷଣା ବିନା ଦର୍ଜା ହୋଇଥିବା ପୁଷ୍ଟିରେ ମেয়ାଦ ଶେଷ ହୋଇଛି।",
+    },
+}
 PARAMETER_SCHEMAS: Final[dict[str, dict[str, type[str] | type[int]]]] = {
     notification_type: {} for notification_type in ALL_TYPES
 }
@@ -103,6 +130,7 @@ ORIGIN_LABELS: Final[dict[str, dict[str, str]]] = {
     "or": {"employer": "ଆପଣଙ୍କ ଦ୍ୱାରା ବାତିଲ", "expiry": "ସ୍ୱୟଂ ଅବସାନ"},
 }
 ORIGIN_VALUES: Final[frozenset[str]] = frozenset(ORIGIN_LABELS["en"])
+PARAMETER_SCHEMAS["external_payment_update"] = {"update_kind": str}
 for _type in ("account_approved", "account_rejected"):
     PARAMETER_SCHEMAS[_type] = {"role": str}
 PARAMETER_SCHEMAS["honour_appeal_decided"] = {"state": str}
@@ -180,6 +208,8 @@ def render_template(
             raise TemplateProcessingError("notification state parameter is not allowlisted")
         if key == "origin" and value not in ORIGIN_VALUES:
             raise TemplateProcessingError("notification origin parameter is not allowlisted")
+        if key == "update_kind" and value not in EXTERNAL_PAYMENT_UPDATE_KINDS:
+            raise TemplateProcessingError("external payment update kind is not allowlisted")
 
     resolved_language = normalise_language(language)
     catalog = catalogues()
@@ -202,7 +232,15 @@ def render_template(
             else (
                 STATE_LABELS[resolved_language][value]
                 if key == "state"
-                else (ORIGIN_LABELS[resolved_language][value] if key == "origin" else str(value))
+                else (
+                    ORIGIN_LABELS[resolved_language][value]
+                    if key == "origin"
+                    else (
+                        EXTERNAL_PAYMENT_UPDATE_LABELS[resolved_language][value]
+                        if key == "update_kind"
+                        else str(value)
+                    )
+                )
             )
         )
         for key, value in supplied.items()
@@ -237,6 +275,7 @@ def validate_catalogue_completeness() -> None:
         "state": "approved",
         "origin": "employer",
         "count": 1,
+        "update_kind": "declared",
     }
     for language, templates in catalogues().items():
         missing = ALL_TYPES - templates.keys()

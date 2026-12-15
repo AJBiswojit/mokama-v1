@@ -199,6 +199,10 @@
     "worker_arrived": {
       "body": "कामगार ने बुकिंग पर पहुँचने की सूचना दी।",
       "title": "कामगार के आने की सूचना"
+    },
+    "external_payment_update": {
+      "title": "बाहरी भुगतान अपडेट",
+      "body": "{update_kind}"
     }
   },
   "version": 1
