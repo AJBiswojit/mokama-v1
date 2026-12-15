@@ -202,7 +202,7 @@
     },
     "external_payment_update": {
       "title": "External payment update",
-      "body": "There is an update to an external payment declaration. Check the payment details in the app."
+      "body": "{update_kind}"
     }
   },
   "version": 1

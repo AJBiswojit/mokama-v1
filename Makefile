@@ -105,7 +105,9 @@ ci-tests: ## The three test gates CI runs (integration must execute, then unit, 
 	echo "--- gate 2: unit tests ---"; \
 	$(PYTEST) -m unit -q --no-header; \
 	echo "--- gate 3: full suite with coverage floor ---"; \
-	$(PYTEST) -q --cov=app --cov-report=term-missing --cov-fail-under=85
+	PYTHONUNBUFFERED=1 MOKAMA_PYTEST_TASK_DIAGNOSTICS=1 $(PYTEST) -vv --durations=25 \
+	  -o faulthandler_timeout=300 --cov=app --cov-report=term-missing \
+	  --cov-report=xml --cov-fail-under=85 --junitxml=/tmp/mokama-ci-tests.xml
 
 # --------------------------------------------------------------- docker ------
 .PHONY: up

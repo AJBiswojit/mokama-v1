@@ -202,7 +202,7 @@
     },
     "external_payment_update": {
       "title": "बाहरी भुगतान अपडेट",
-      "body": "बाहरी भुगतान घोषणा में अपडेट है। ऐप में भुगतान विवरण देखें।"
+      "body": "{update_kind}"
     }
   },
   "version": 1

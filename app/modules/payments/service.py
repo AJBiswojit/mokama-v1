@@ -47,6 +47,7 @@ def _outbox(
     event_type: str,
     aggregate_id: uuid.UUID,
     user_id: uuid.UUID,
+    update_kind: str,
 ) -> None:
     session.raw.add(
         OutboxEvent(
@@ -54,7 +55,7 @@ def _outbox(
             event_type=event_type,
             aggregate_type="external_payment_declaration",
             aggregate_id=aggregate_id,
-            payload={"user_id": str(user_id)},
+            payload={"user_id": str(user_id), "update_kind": update_kind},
         )
     )
 
@@ -435,6 +436,7 @@ async def declare_external_payment(
         event_type="external_payment.declared",
         aggregate_id=declaration.id,
         user_id=assignment.worker_id,
+        update_kind="declared",
     )
     return declaration_view(declaration)
 
@@ -480,6 +482,7 @@ async def respond_external_payment(
         select(ExternalPaymentRecord)
         .where(ExternalPaymentRecord.id == declaration.record_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if record is None or record.assignment_id != assignment.id:
         raise NotFound()
@@ -487,6 +490,7 @@ async def respond_external_payment(
         select(ExternalPaymentDeclaration)
         .where(ExternalPaymentDeclaration.id == declaration_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if declaration is None or declaration.declared_by == actor_id:
         raise Forbidden(details={"reason": "self_confirmation_forbidden"})
@@ -534,5 +538,10 @@ async def respond_external_payment(
         else "external_payment.contested",
         aggregate_id=declaration.id,
         user_id=assignment.employer_id,
+        update_kind=(
+            "partially_confirmed"
+            if decision == "confirm" and record.balance_paise > 0
+            else ("fully_confirmed" if decision == "confirm" else "contested")
+        ),
     )
     return declaration_view(declaration)

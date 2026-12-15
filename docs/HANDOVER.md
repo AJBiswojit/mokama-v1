@@ -13,11 +13,18 @@ resolution.
 
 Safety boundary: `RECORD_ONLY` records evidence of an external arrangement, not
 provider settlement. The synthetic provider is non-production only. Do not enable
-live ESCROW or move real money. Prompt 14 remains out of scope. Local validation
-passed: Ruff/format/mypy, docs and Docker checks, Alembic upgrade/check, focused
-payment tests (29), and `make ci-tests` (613 integration, 555 unit, 1168 total,
-0 skipped, 86.97% coverage). Commit `0338690` is pushed and PR #17 is open
-against `main`. Do not merge; owner approval is required.
+live ESCROW or move real money. Prompt 14 remains out of scope. Targeted corrective
+work has added bounded per-test CI diagnostics, restart-persistent synthetic
+provider state for tests, independent PostgreSQL concurrency regressions, and
+payment notification/log confidentiality evidence. A concurrent declaration test
+also exposed and fixed stale ORM identity-map reads after `FOR UPDATE` in the
+counterparty response path. Latest local chained `make ci-tests`: 621 integration,
+555 unit, 1,176 total, 0 skipped, 87.07% overall coverage; the 85% floor and
+coverage scope are unchanged. The payment-file selection collects 36 cases
+(previously 29); one additional Prompt 13 payment-notification integration case
+runs outside that selection. The new GitHub run for the corrective head must still
+finish green before acceptance. PR #17 remains open and unmerged; owner approval
+is required.
 
 ## Previous task — Prompt 12: Requests and booking (merged into this branch's base)
 

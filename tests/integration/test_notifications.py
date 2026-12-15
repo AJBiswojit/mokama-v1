@@ -40,10 +40,16 @@ from app.modules.notifications.channels import UnsupportedAudienceError, effecti
 from app.modules.notifications.delivery import DeliveryWorker, record_verified_receipt
 from app.modules.notifications.providers.base import SubmissionResult, VerifiedReceipt
 from app.modules.notifications.service import NotificationService
+from app.modules.payments.schemas import ExternalDeclarationCreate
+from app.modules.payments.service import declare_external_payment, respond_external_payment
+from app.modules.scheduler.handlers import production_registry
 from app.workers.outbox_publisher import OutboxPublisher
+from app.workers.scheduler_loop import SchedulerEngine
 from fastapi import FastAPI
 from sqlalchemy import select
 from starlette.requests import Request
+
+from tests.integration.test_honour_engine import add_assignment, add_user, add_workday
 
 pytestmark = pytest.mark.integration
 
@@ -325,6 +331,151 @@ async def test_outbox_publisher_materializes_once_and_fails_unknown_events(
         assert notifications[0].role_context == "worker"
         assert notifications[0].rendered_body is not None
         assert statuses["unknown.notification.event"] == "failed"
+    finally:
+        await redis_client.aclose()
+
+
+async def test_prompt13_payment_outbox_materializes_real_localized_lifecycle_events(
+    sessionmaker: Any,
+    truncate_tables: None,
+    test_settings: Settings,
+    frozen_clock: FrozenClock,
+    test_redis_url: str,
+) -> None:
+    """Publish payment intents produced by declaration, response, and expiry services."""
+    from app.db.models.work import WorkDay
+
+    now = frozen_clock.now()
+    expected: list[tuple[uuid.UUID, str, str]] = []
+
+    class SchedulerRedis:
+        async def set(self, *_args: Any, **_kwargs: Any) -> bool:
+            return True
+
+    for language, decision in (("en", "confirm"), ("hi", "contest"), ("or", "expire")):
+        employer, worker, job_id, assignment_id, day_id = (uuid.uuid4() for _ in range(5))
+        await add_user(sessionmaker, employer, roles=("employer",))
+        await add_user(sessionmaker, worker, roles=("worker",))
+        async with UnitOfWork(sessionmaker) as uow:
+            for user_id in (employer, worker):
+                user = await uow.session.scalar(
+                    select(User).where(User.id == user_id).with_for_update()
+                )
+                assert user is not None
+                user.language = language
+        await add_assignment(
+            sessionmaker,
+            assignment_id=assignment_id,
+            job_id=job_id,
+            worker_id=worker,
+            employer_id=employer,
+            accepted_at=now - dt.timedelta(hours=3),
+            payment_mode="RECORD_ONLY",
+            status="booked",
+        )
+        await add_workday(
+            sessionmaker,
+            day_id=day_id,
+            assignment_id=assignment_id,
+            job_id=job_id,
+            start=now - dt.timedelta(hours=6),
+            end=now - dt.timedelta(hours=1),
+        )
+        async with UnitOfWork(sessionmaker) as uow:
+            workday = await uow.session.scalar(
+                select(WorkDay).where(WorkDay.id == day_id).with_for_update()
+            )
+            assert workday is not None
+            workday.status = "APPROVED"
+            workday.payment_state = "DUE"
+            workday.approved_at = now
+            workday.approved_by = "employer"
+            workday.work_finished_at = now
+        async with UnitOfWork(sessionmaker) as uow:
+            declaration = await declare_external_payment(
+                uow.session,
+                actor_id=employer,
+                unit_id=day_id,
+                unit_type="work_day",
+                body=ExternalDeclarationCreate(
+                    amount_paise=2_500, method="EXTERNAL_UPI", masked_reference="****23"
+                ),
+                now=now,
+            )
+        declaration_id = uuid.UUID(str(declaration["id"]))
+        expected.append((worker, language, "declared"))
+        if decision in {"confirm", "contest"}:
+            async with UnitOfWork(sessionmaker) as uow:
+                await respond_external_payment(
+                    uow.session,
+                    actor_id=worker,
+                    declaration_id=declaration_id,
+                    decision=decision,
+                    now=now + dt.timedelta(minutes=1),
+                )
+            expected.append(
+                (
+                    employer,
+                    language,
+                    "partially_confirmed" if decision == "confirm" else "contested",
+                )
+            )
+        else:
+            expected.extend([(worker, language, "expired"), (employer, language, "expired")])
+
+    frozen_clock.advance(days=1, seconds=1)
+    stats = await SchedulerEngine(
+        sessionmaker,
+        test_settings,
+        frozen_clock,
+        SchedulerRedis(),  # type: ignore[arg-type]
+        production_registry(),
+    ).tick()
+    assert stats["executed"] >= 1
+
+    redis_client = redis_asyncio.Redis.from_url(test_redis_url, decode_responses=True)
+    try:
+        publisher = OutboxPublisher(sessionmaker, test_settings, frozen_clock, redis_client)
+        published = await publisher.run_once(batch_size=20)
+        assert published["claimed"] == published["processed"] == len(expected) == 7
+        async with UnitOfWork(sessionmaker) as uow:
+            notices = (
+                (
+                    await uow.session.execute(
+                        select(Notification).where(
+                            Notification.notification_type == "external_payment_update"
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            payment_outbox = (
+                (
+                    await uow.session.execute(
+                        select(OutboxEvent).where(OutboxEvent.event_type.like("external_payment.%"))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(payment_outbox) == 7
+            assert all(item.status == "processed" for item in payment_outbox)
+            assert all(set(item.payload) == {"user_id", "update_kind"} for item in payment_outbox)
+            assert all("****23" not in repr(item.payload) for item in payment_outbox)
+        actual = sorted((item.user_id, item.language, item.rendered_body) for item in notices)
+        from app.modules.notifications.catalogue import EXTERNAL_PAYMENT_UPDATE_LABELS
+
+        wanted = sorted(
+            (user_id, language, EXTERNAL_PAYMENT_UPDATE_LABELS[language][kind])
+            for user_id, language, kind in expected
+        )
+        assert actual == wanted
+        assert all(item.params == {} for item in notices)
+        assert {item.language for item in notices} == {"en", "hi", "or"}
+        assert not any(
+            item.notification_type in {"booking_funded", "payment_released"} for item in notices
+        )
     finally:
         await redis_client.aclose()
 

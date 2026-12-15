@@ -390,6 +390,40 @@ if finance/declaration records exist, preserving the guards and runtime grants.
 | Runtime `mokama_app` grants | DELETE is revoked on all payment identity tables. Table-level UPDATE is revoked; only named lifecycle columns are granted back. Event inbox and provider-call tables retain their pre-existing stricter baseline. |
 | Downgrade | Refuses while payment accounts, funding orders, captures, operations, events, provider calls, external-payment records or declarations contain rows. |
 
+Exact additive schema delta: **zero application tables, columns, CHECK constraints,
+foreign keys, or indexes**. The migration installs one function,
+`public.guard_payment_identity()`, and eight `BEFORE UPDATE` triggers:
+`guard_payment_accounts_identity`, `guard_funding_orders_identity`,
+`guard_payment_captures_identity`, `guard_payment_operations_identity`,
+`guard_payment_events_identity`, `guard_provider_calls_identity`,
+`guard_external_payment_records_identity`, and
+`guard_external_payment_declarations_identity`. The verified sandbox contains
+67 public application tables (excluding `alembic_version`).
+
+Exact lifecycle UPDATE grant columns from `mokama_app`:
+
+- `payment_events`: `status`, `processed_at`, `error`, `lease_token`,
+  `lease_expires_at`, `attempts`, `next_attempt_at`, `updated_at`.
+- `provider_calls`: `status`, `attempts`, `next_retry_at`, `response`, `updated_at`.
+- `payment_operations`: `confirmed_amount_paise`, `status`, `provider_reference`,
+  `attempts`, `last_error`, `next_retry_at`, `confirmed_at`, `updated_at`.
+- `external_payment_records`: `confirmed_total_paise`, `balance_paise`, `state`,
+  `version`, `updated_at`.
+- `external_payment_declarations`: `status`, `responded_at`, `responded_by`,
+  `updated_at`.
+- `payment_accounts`: `kyc_status`, `kyc_reason`, `verified_at`, `updated_at`.
+- `funding_orders`: `provider_order_id`, `status`, `last_attempt_at`, `updated_at`.
+- `payment_captures`: `captured_at`, `disposition`.
+
+These permissions do not grant UPDATE of immutable amount/identity/payload/request
+columns or DELETE on those eight payment identity tables. The separate existing
+`outbox_events` runtime lifecycle grant remains exactly ten columns:
+`attempts`, `claimed_at`, `fencing_token`, `last_attempt_at`, `last_error`,
+`lease_expires_at`, `lease_token`, `next_attempt_at`, `published_at`, `status`.
+The registry currently reports 12 production scheduler handlers; only
+`EXTERNAL_DECLARATION_EXPIRE` is Prompt 13-owned. The other 11 existing handlers
+remain unchanged; future funding/reminder/reconciliation handlers are not enabled.
+
 No ledger posting occurs from a provider acknowledgement or from the mock adapter.
 RECORD_ONLY declarations record external statements and worker responses;
 expiry never implies a payment, and a contest freezes further declarations until

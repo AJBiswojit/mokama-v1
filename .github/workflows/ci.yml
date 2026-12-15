@@ -37,6 +37,7 @@ env:
   PAYMENT_MODE: MOCK
   STORAGE_BACKEND: local
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONUNBUFFERED: "1"
 
 jobs:
   test:
@@ -165,11 +166,20 @@ jobs:
       # Gate 3: whole suite with coverage. --cov-fail-under blocks the historical
       # failure mode where a replaced integration suite silently dropped coverage.
       - name: pytest (full suite, coverage floor)
+        env:
+          MOKAMA_PYTEST_TASK_DIAGNOSTICS: "1"
         run: |
-          python -m pytest -q \
+          python -m pytest -vv --durations=25 \
+            -o faulthandler_timeout=300 \
             --cov=app --cov-report=term-missing --cov-report=xml \
             --cov-fail-under=85 \
             --junitxml=junit-${{ matrix.python }}.xml
+
+      # Emit only aggregate lock/activity metadata. SQL text, bind values,
+      # credentials and payment payloads are deliberately excluded.
+      - name: PostgreSQL activity diagnostics
+        if: failure()
+        run: python scripts/report_postgres_activity.py
 
       - name: Upload test reports
         if: always()

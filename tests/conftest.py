@@ -16,8 +16,11 @@ FrozenClock fixture.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import inspect
 import os
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 import pytest
@@ -37,6 +40,44 @@ def pytest_configure(config: pytest.Config) -> None:
     """Register markers used by the suite (also declared in pyproject.toml)."""
     config.addinivalue_line("markers", "integration: needs real PostgreSQL and Redis")
     config.addinivalue_line("markers", "unit: pure logic, no external services")
+
+
+@pytest.fixture(autouse=True)
+async def _slow_async_task_diagnostics(request: pytest.FixtureRequest) -> AsyncIterator[None]:
+    """Periodically dump safe stacks for pending tasks when CI opts in.
+
+    Output excludes task reprs, local values, query text and application payloads.
+    """
+    if os.environ.get("MOKAMA_PYTEST_TASK_DIAGNOSTICS") != "1" or not inspect.iscoroutinefunction(
+        request.node.obj
+    ):
+        yield
+        return
+
+    async def report_pending_tasks() -> None:
+        while True:
+            await asyncio.sleep(300)
+            current = asyncio.current_task()
+            pending = [
+                task for task in asyncio.all_tasks() if task is not current and not task.done()
+            ]
+            print(f"ASYNC-TASK-SNAPSHOT pending_task_count={len(pending)}", flush=True)
+            for task in pending:
+                for frame in task.get_stack(limit=5):
+                    print(
+                        "ASYNC-TASK-FRAME "
+                        f"file={os.path.basename(frame.f_code.co_filename)} "
+                        f"function={frame.f_code.co_name} line={frame.f_lineno}",
+                        flush=True,
+                    )
+
+    watchdog = asyncio.create_task(report_pending_tasks())
+    try:
+        yield
+    finally:
+        watchdog.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await watchdog
 
 
 @pytest.fixture(scope="session")

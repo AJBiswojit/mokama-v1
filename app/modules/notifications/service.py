@@ -91,10 +91,10 @@ EVENT_FIELDS: dict[str, frozenset[str]] = {
     "request.expired": frozenset({"user_id", "request_id", "job_id", "role"}),
     "request.withdrawn": frozenset({"user_id", "request_id", "job_id", "role"}),
     "job.reopened": frozenset({"user_id", "job_id", "role"}),
-    "external_payment.declared": frozenset({"user_id"}),
-    "external_payment.confirmed": frozenset({"user_id"}),
-    "external_payment.contested": frozenset({"user_id"}),
-    "external_payment.expired": frozenset({"user_id"}),
+    "external_payment.declared": frozenset({"user_id", "update_kind"}),
+    "external_payment.confirmed": frozenset({"user_id", "update_kind"}),
+    "external_payment.contested": frozenset({"user_id", "update_kind"}),
+    "external_payment.expired": frozenset({"user_id", "update_kind"}),
 }
 
 

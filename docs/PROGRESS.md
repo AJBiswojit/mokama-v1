@@ -16,11 +16,20 @@ notifications, never assert provider settlement or trigger money movement.
 Prompt 13 does not activate live ESCROW and does not move real money. Provider
 acknowledgements remain non-settlement evidence. Prompt 14 is out of scope.
 
-Verification on the local sandbox: Ruff, format and strict mypy passed; docs and
-Docker configuration checks passed; Alembic upgrade/head/check passed; payment
-focused suite 29 passed; `make ci-tests` passed with **613 integration + 555
-unit tests** and **1168 total**, 0 skipped, **86.97%** coverage. Commit
-`0338690` is pushed and PR #17 is open against `main`; merge is not authorized.
+Corrective verification on the local sandbox: chained `make ci-tests` passed with
+**621 integration + 555 unit tests**, **1,176 total**, 0 skipped, and **87.07%**
+overall coverage (85% floor unchanged). The payment-file selection collects 36
+cases (up from 29); one payment-notification integration case runs separately.
+The latest evidence includes file-backed synthetic provider recovery after an
+injected local persistence failure, PostgreSQL-observed concurrent reservation
+lock waits, concurrent RECORD_ONLY declaration/response outcomes, restricted-role
+payment lifecycle, actual outbox materialization in en/hi/or, and redaction checks
+on emitted errors/logs. The concurrent response regression found and corrected
+stale ORM identity-map values after row-lock waits. Python 3.11 GitHub CI remains
+unresolved at the prior timeout; bounded verbose/faulthandler and sanitized
+PostgreSQL diagnostics are added, and a green exact-head CI run is still required.
+No new migration/dependency or live provider integration was introduced. PR #17
+remains open and unmerged pending owner approval.
 
 ## Prompt 12 — Requests and booking (2026-12-12; merged into this branch's base)
 

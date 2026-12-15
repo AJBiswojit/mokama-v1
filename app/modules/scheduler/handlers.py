@@ -577,7 +577,7 @@ async def external_declaration_expire(ctx: HandlerContext) -> HandlerResult:
                 event_type="external_payment.expired",
                 aggregate_type="external_payment_declaration",
                 aggregate_id=declaration.id,
-                payload={"user_id": str(user_id)},
+                payload={"user_id": str(user_id), "update_kind": "expired"},
             )
         )
     return ctx.done(status="EXPIRED")
