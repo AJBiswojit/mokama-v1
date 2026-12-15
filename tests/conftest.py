@@ -23,7 +23,7 @@ import json
 import os
 import re
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
 import pytest
@@ -80,6 +80,24 @@ def _write_ci_test_event(event: str, **details: Any) -> None:
             os.close(fd)
     except OSError:
         return
+
+
+@pytest.fixture
+def ci_test_phase_marker(request: pytest.FixtureRequest) -> Callable[[str], None]:
+    """Emit safe, opt-in test-operation markers to stdout and the CI event file."""
+    identity = _diagnostic_test_identity(request.node.nodeid)
+
+    def mark(stage: str) -> None:
+        if os.environ.get("MOKAMA_PYTEST_TASK_DIAGNOSTICS") != "1":
+            return
+        safe_stage = re.sub(r"[^A-Za-z0-9_.-]", "?", stage)[:120]
+        _write_ci_test_event("test_operation_marker", stage=safe_stage, **identity)
+        print(
+            f"CI_TEST_PHASE file={identity['file']} test={identity['test']} stage={safe_stage}",
+            flush=True,
+        )
+
+    return mark
 
 
 def pytest_collection_finish(session: pytest.Session) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -65,7 +66,9 @@ async def test_mock_webhook_route_authenticates_exact_body_and_is_not_production
     test_settings: Any,
     frozen_clock: Any,
     caplog: pytest.LogCaptureFixture,
+    ci_test_phase_marker: Callable[[str], None],
 ) -> None:
+    mark = ci_test_phase_marker
     secret = SecretStr("mock-webhook-route-secret")
     settings = app_settings(
         test_settings.model_copy(update={"app_env": AppEnv.TEST, "payment_webhook_secret": secret})
@@ -76,7 +79,10 @@ async def test_mock_webhook_route_authenticates_exact_body_and_is_not_production
     signature = webhook_signature(
         secret.get_secret_value(), timestamp=timestamp, environment="test", body=body
     )
+    mark("before_test_app_lifespan")
     async with app.router.lifespan_context(app), client_for(app) as client:
+        mark("test_app_lifespan_entered")
+        mark("before_valid_webhook_request")
         result = await client.post(
             "/api/v1/webhooks/payments/mock",
             content=body,
@@ -86,6 +92,7 @@ async def test_mock_webhook_route_authenticates_exact_body_and_is_not_production
                 "Content-Type": "application/json",
             },
         )
+        mark("valid_webhook_response_received")
         assert result.status_code == 202, result.text
         assert result.json() == {"accepted": True, "duplicate": False}
         sensitive_marker = "WEBHOOK-BANK-RAW-DO-NOT-LEAK-9127"
@@ -100,6 +107,7 @@ async def test_mock_webhook_route_authenticates_exact_body_and_is_not_production
             body=sensitive_body,
         )
         caplog.clear()
+        mark("before_sensitive_webhook_request")
         rejected = await client.post(
             "/api/v1/webhooks/payments/mock",
             content=sensitive_body,
@@ -109,6 +117,7 @@ async def test_mock_webhook_route_authenticates_exact_body_and_is_not_production
                 "Content-Type": "application/json",
             },
         )
+        mark("sensitive_webhook_response_received")
         assert rejected.status_code == 422
         assert sensitive_marker not in rejected.text
         assert sensitive_signature not in rejected.text
@@ -117,7 +126,10 @@ async def test_mock_webhook_route_authenticates_exact_body_and_is_not_production
         assert secret.get_secret_value() not in caplog.text
         prod_settings = settings.model_copy(update={"app_env": AppEnv.PROD})
         prod_app = create_app(prod_settings, clock=frozen_clock)
+        mark("before_production_app_lifespan")
         async with prod_app.router.lifespan_context(prod_app), client_for(prod_app) as prod_client:
+            mark("production_app_lifespan_entered")
+            mark("before_production_webhook_request")
             hidden = await prod_client.post(
                 "/api/v1/webhooks/payments/mock",
                 content=body,
@@ -127,4 +139,5 @@ async def test_mock_webhook_route_authenticates_exact_body_and_is_not_production
                     "Content-Type": "application/json",
                 },
             )
+            mark("production_webhook_response_received")
             assert hidden.status_code == 404

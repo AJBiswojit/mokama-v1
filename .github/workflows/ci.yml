@@ -79,6 +79,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The capability-report integrity test compares the worktree with the
+      # repository's main baseline on both push and pull-request events.
+      - name: Fetch main baseline for integrity checks
+        run: git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+
       - name: Set up Python ${{ matrix.python }}
         uses: actions/setup-python@v5
         with:
