@@ -156,6 +156,18 @@ def run_scope(name: str, selectors: tuple[str, ...], outdir: Path, timeout: int)
         f"elapsed_seconds={result['elapsed_seconds']:.2f}",
         flush=True,
     )
+    evidence = (
+        f"scope={name}; result={result['result']}; exit={result['exit_code']}; "
+        f"last_app_checkpoint={result['last_checkpoint']}; "
+        f"last_test_checkpoint={result['last_test_marker']}; "
+        f"task_await_chains={' | '.join(task_chains[:8]) if task_chains else 'none captured'}"
+    )
+    evidence = evidence[:3000].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    level = "notice" if result["result"] == "passed" else "error"
+    print(
+        f"::{level} title=Webhook async diagnostic {name}::{evidence}",
+        flush=True,
+    )
     return result
 
 
