@@ -42,6 +42,13 @@ env:
 jobs:
   test:
     name: py${{ matrix.python }} / lint+types+tests
+    needs: webhook-async-diagnostic
+    # Run required gates after focused diagnostics on PRs and marked pushes;
+    # ordinary pushes keep the diagnostic job opt-in and proceed when skipped.
+    if: >-
+      always() &&
+      (needs.webhook-async-diagnostic.result == 'success' ||
+       needs.webhook-async-diagnostic.result == 'skipped')
     runs-on: ubuntu-24.04
     # Keep the required overall limit unchanged. The integration gate has a
     # bounded 50-minute diagnostic cutoff and a separate 53-minute step cap,
@@ -262,14 +269,15 @@ jobs:
           python -m pip install --upgrade pip pyyaml
           python scripts/validate_ci_workflow.py
 
-  # One opt-in, short-scope investigation can be requested by a diagnostic
-  # commit title. Its sanitized results are emitted as annotations and a job
-  # summary; normal push/PR gates above remain unconditional.
+  # Short-scope async shutdown diagnostics run before the required test matrix on
+  # PRs, and can be requested on pushes with a marked commit title. Results are
+  # sanitized in annotations and the job summary; timeouts block later test gates.
   webhook-async-diagnostic:
     name: webhook async task diagnostics (Python 3.11.18)
     if: >-
-      github.event_name == 'push' &&
-      contains(github.event.head_commit.message, '[webhook-async-diagnostic]')
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+       contains(github.event.head_commit.message, '[webhook-async-diagnostic]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     services:

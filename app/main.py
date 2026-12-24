@@ -42,13 +42,41 @@ from app.modules.honour.router import router as honour_router
 from app.modules.jobs.router import router as jobs_router
 from app.modules.notifications.router import router as notifications_router
 from app.modules.payments.router import router as payments_router
-from app.modules.reference.settings_service import SettingsService
+from app.modules.reference.settings_service import (
+    SETTINGS_LISTENER_CLEANUP_TIMEOUT_SECONDS,
+    SettingsService,
+)
 from app.modules.requests.router import router as requests_router
 from app.modules.users.file_router import router as files_router
 from app.modules.users.recovery_router import router as recovery_router
 from app.modules.users.router import router as users_router
 
 APP_NAME: Final[str] = "MoKama API"
+
+
+async def _stop_settings_listener(
+    settings_service: SettingsService,
+    listener: asyncio.Task[None],
+    *,
+    timeout_seconds: float,
+) -> tuple[bool, BaseException | None]:
+    """Signal, cancel, and await listener termination before shared resources close.
+
+    Returns whether the shutdown budget was exceeded and any listener failure.
+    Even on budget overrun, it does not abandon the task: it sends a final
+    cancellation and awaits actual termination before the caller closes Redis.
+    """
+    settings_service.stop_invalidation_listener()
+    listener.cancel()
+    stopped, _ = await asyncio.wait({listener}, timeout=timeout_seconds)
+    exceeded = not stopped
+    if exceeded:
+        listener.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await listener
+    if listener.cancelled():
+        return exceeded, None
+    return exceeded, listener.exception()
 
 
 def create_app(settings: Settings | None = None, *, clock: Clock | None = None) -> FastAPI:
@@ -120,16 +148,33 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
         finally:
             logger.info("app_stopping")
             emit_async_diagnostic("lifespan", "before_listener_cancel")
-            invalidation_listener.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await invalidation_listener
+            listener_shutdown_budget = (
+                settings.redis_socket_timeout_seconds
+                + settings.redis_connect_timeout_seconds
+                + SETTINGS_LISTENER_CLEANUP_TIMEOUT_SECONDS
+            )
+            shutdown_over_budget, listener_error = await _stop_settings_listener(
+                settings_service,
+                invalidation_listener,
+                timeout_seconds=listener_shutdown_budget,
+            )
+            if shutdown_over_budget:
+                emit_async_diagnostic("lifespan", "listener_shutdown_budget_exceeded")
             emit_async_diagnostic("lifespan", "listener_task_stopped")
-            emit_async_diagnostic("lifespan", "before_redis_close")
-            await redis_client.aclose()
-            emit_async_diagnostic("lifespan", "redis_closed")
-            emit_async_diagnostic("lifespan", "before_engine_dispose")
-            await engine.dispose()
-            emit_async_diagnostic("lifespan", "engine_disposed")
+            try:
+                emit_async_diagnostic("lifespan", "before_redis_close")
+                await redis_client.aclose()
+                emit_async_diagnostic("lifespan", "redis_closed")
+            finally:
+                emit_async_diagnostic("lifespan", "before_engine_dispose")
+                await engine.dispose()
+                emit_async_diagnostic("lifespan", "engine_disposed")
+            if shutdown_over_budget:
+                raise TimeoutError(
+                    "settings invalidation listener exceeded its shutdown budget"
+                ) from listener_error
+            if listener_error is not None:
+                raise listener_error
 
     app.router.lifespan_context = lifespan
 
