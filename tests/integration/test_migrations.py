@@ -36,7 +36,7 @@ logger = get_logger(__name__)
 
 #: Prompt 01 remains the ancestor; Prompt 02 owns the current linear head.
 PROMPT_01_REVISION = "0001_idempotency_keys"
-HEAD_REVISION = "f1c8d3a65b92"
+HEAD_REVISION = "0005_payment_integrity"
 #: Prompt 01 alone owns this infrastructure table. Prompt 02 extends, never recreates it.
 PROMPT_01_TABLES = {"idempotency_keys", "alembic_version"}
 
@@ -422,7 +422,7 @@ def test_scratch_table_detection_separates_leaks_from_schema() -> None:
 def test_prompt_02_extends_prompt_01_without_recreating_its_table(alembic_target: str) -> None:
     """Prompt 01's revision/table ownership stays stable as Prompt 02 advances."""
     assert PROMPT_01_REVISION == "0001_idempotency_keys"
-    assert HEAD_REVISION == "f1c8d3a65b92"
+    assert HEAD_REVISION == "0005_payment_integrity"
     assert "0006_auth_sessions" in _output(_alembic("history", database_url=alembic_target))
     assert {"idempotency_keys", "alembic_version"} == PROMPT_01_TABLES
 
@@ -1768,10 +1768,10 @@ async def _grant_matrix(database_url: str) -> set[tuple[str, str]]:
 async def test_grants_change_only_on_reference_and_settings_and_downgrade_restores_them(
     fresh_alembic_target: str,
 ) -> None:
-    """Measured, not read: the runtime grant matrix before 0005, at head, and after downgrade.
+    """Measure Prompt 03 and Prompt 13 grant deltas and downgrade restoration.
 
-    Only the six read-only tables may change. Reads must not change. TRUNCATE is absent
-    at 0004 too (0003 grants none), so 0005 denies it as defence in depth.
+    Reference/settings tables, admin tables and payment identity tables have
+    narrowly expected changes. Existing SELECT grants and TRUNCATE denial persist.
     """
     assert (
         _alembic("upgrade", "0004_schema_integrity", database_url=fresh_alembic_target).returncode
@@ -1793,6 +1793,21 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
     }
     expected_removed |= {("admin_users", p) for p in ("INSERT", "UPDATE", "DELETE")}
     expected_removed.add(("admin_action_approvals", "DELETE"))
+    # These six payment tables had table-level UPDATE/DELETE at 0004; the
+    # event inbox and provider-call history were already append-only.
+    payment_identity_tables = {
+        "payment_accounts",
+        "funding_orders",
+        "payment_captures",
+        "payment_operations",
+        "external_payment_records",
+        "external_payment_declarations",
+    }
+    expected_removed |= {
+        (table, privilege)
+        for table in payment_identity_tables
+        for privilege in ("UPDATE", "DELETE")
+    }
     assert removed == expected_removed, sorted(removed ^ expected_removed)
     assert added == {("recovery_evidence", p) for p in ("SELECT", "INSERT", "UPDATE", "DELETE")} | {
         # Prompt 11's append-only interest history carries the same runtime
@@ -2712,6 +2727,12 @@ async def test_prompt10_downgrade_refuses_to_discard_job_identity(
                 ),
                 {"job": ids["job_id"], "key": f"job:{ids['job_id']}:create:v1"},
             )
+            # Prompt 13 refuses to remove its integrity guards while payment
+            # identity rows exist; isolate this check to Prompt 10's job guard.
+            await connection.execute(
+                text("DELETE FROM payment_operations WHERE id = :operation"),
+                {"operation": ids["operation_id"]},
+            )
     finally:
         await engine.dispose()
 
@@ -3225,3 +3246,49 @@ async def test_prompt12_downgrade_refuses_to_discard_provenance_and_restores_the
     assert not (PROMPT_12_OFFER_COLUMNS & columns)
     assert triggers == set()
     assert function == 0
+
+
+async def test_payment_integrity_downgrade_refuses_populated_financial_identity(
+    fresh_alembic_target: str,
+) -> None:
+    """A populated payment intent keeps integrity triggers and runtime grants."""
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    engine = _scratch_engine(fresh_alembic_target)
+    try:
+        async with engine.begin() as connection:
+            ids = await _seed_ledger_prerequisites(connection)
+            assert (
+                await connection.scalar(
+                    text("SELECT count(*) FROM payment_operations WHERE id = :id"),
+                    {"id": ids["operation_id"]},
+                )
+                == 1
+            )
+    finally:
+        await engine.dispose()
+
+    refused = _run_alembic_downgrade(fresh_alembic_target, "0004_schema_integrity")
+    assert refused.returncode != 0
+    assert "finance data is populated" in (refused.stdout + refused.stderr).lower()
+    assert _alembic("current", database_url=fresh_alembic_target).returncode == 0
+    engine = _scratch_engine(fresh_alembic_target)
+    try:
+        async with engine.connect() as connection:
+            assert (
+                await connection.scalar(text("SELECT version_num FROM alembic_version"))
+                == HEAD_REVISION
+            )
+            assert not await connection.scalar(
+                text(
+                    "SELECT has_table_privilege('mokama_app', "
+                    "'public.payment_operations', 'DELETE')"
+                )
+            )
+            assert not await connection.scalar(
+                text(
+                    "SELECT has_table_privilege('mokama_app', "
+                    "'public.payment_operations', 'UPDATE')"
+                )
+            )
+    finally:
+        await engine.dispose()

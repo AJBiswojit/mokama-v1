@@ -24,7 +24,6 @@ and DECISIONS D-03-07):
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import time
 from collections.abc import Callable
 from typing import Any, Final, cast
@@ -33,6 +32,7 @@ import redis.asyncio as redis_asyncio
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.async_diagnostics import emit_async_diagnostic
 from app.core.errors import AppError, ServiceUnavailable
 from app.core.logging import get_logger
 from app.db.models.reference import Setting
@@ -53,6 +53,7 @@ SETTINGS_INVALIDATION_CHANNEL: Final[str] = "mokama:settings:invalidate"
 _INVALIDATION_MESSAGE: Final[str] = "invalidate"
 _RECONNECT_MIN_SECONDS: Final[float] = 0.5
 _RECONNECT_MAX_SECONDS: Final[float] = 30.0
+SETTINGS_LISTENER_CLEANUP_TIMEOUT_SECONDS: Final[float] = 5.0
 
 
 class SettingsConfigurationError(AppError):
@@ -84,6 +85,7 @@ class SettingsService:
         self._expires_at = 0.0
         self._generation = 0
         self._refresh_lock = asyncio.Lock()
+        self._listener_shutdown = asyncio.Event()
         #: Counters for tests and diagnostics; not used for control flow.
         self.db_loads = 0
 
@@ -119,39 +121,95 @@ class SettingsService:
         self._expires_at = 0.0
         self._generation += 1
 
+    def stop_invalidation_listener(self) -> None:
+        """Request cooperative shutdown of this service's listener instance."""
+        self._listener_shutdown.set()
+
+    async def _wait_for_listener_retry(self, delay: float) -> None:
+        """Wait for backoff or shutdown without leaving a helper task behind."""
+        if self._listener_shutdown.is_set():
+            return
+        try:
+            async with asyncio.timeout(delay):
+                await self._listener_shutdown.wait()
+        except TimeoutError:
+            return
+
     async def run_invalidation_listener(self, redis_client: redis_asyncio.Redis) -> None:
-        """Subscribe to the invalidation channel until cancelled (lifespan task).
+        """Subscribe until shutdown is requested or the task is cancelled.
 
         Reconnects with capped exponential backoff. It invalidates after every
         (re)subscription, because any message sent while it was disconnected is lost.
+        The shutdown event is instance-scoped; task cancellation remains supported
+        for callers that use the historical task lifecycle directly.
         """
         backoff = _RECONNECT_MIN_SECONDS
-        while True:
+        while not self._listener_shutdown.is_set():
             pubsub = None
             try:
+                if self._listener_shutdown.is_set():
+                    break
+                emit_async_diagnostic("settings_listener", "before_pubsub_create")
                 pubsub = redis_client.pubsub(ignore_subscribe_messages=True)
+                emit_async_diagnostic("settings_listener", "pubsub_created")
+                if self._listener_shutdown.is_set():
+                    break
+                emit_async_diagnostic("settings_listener", "before_subscribe")
                 await pubsub.subscribe(SETTINGS_INVALIDATION_CHANNEL)
+                emit_async_diagnostic("settings_listener", "subscribed")
+                if self._listener_shutdown.is_set():
+                    break
                 self.invalidate()
                 backoff = _RECONNECT_MIN_SECONDS
+                emit_async_diagnostic("settings_listener", "before_listen")
                 async for message in pubsub.listen():
+                    # A Redis read may complete concurrently with cancellation.
+                    # The event is authoritative even if the operation swallowed
+                    # CancelledError and returned a final message.
+                    if self._listener_shutdown.is_set():
+                        break
                     if message is not None and message.get("type") == "message":
+                        emit_async_diagnostic("settings_listener", "message_received")
                         self.invalidate()
+                if self._listener_shutdown.is_set():
+                    break
                 raise ConnectionError("settings invalidation stream ended")
             except asyncio.CancelledError:
+                emit_async_diagnostic("settings_listener", "cancelled")
                 raise
             except Exception as exc:
+                if self._listener_shutdown.is_set():
+                    break
+                cause = exc.__cause__ or exc.__context__
+                cause_type = type(cause).__name__ if cause is not None else "none"
+                emit_async_diagnostic(
+                    "settings_listener",
+                    f"connection_error_{type(exc).__name__}_cause_{cause_type}",
+                )
                 logger.warning(
                     "settings_invalidation_listener_retry",
                     error_type=type(exc).__name__,
+                    cause_type=cause_type,
                     backoff_seconds=backoff,
                 )
-                await asyncio.sleep(backoff)
+                # Avoid starting a new wait/reconnect after shutdown was requested.
+                if self._listener_shutdown.is_set():
+                    break
+                await self._wait_for_listener_retry(backoff)
                 backoff = min(backoff * 2, _RECONNECT_MAX_SECONDS)
             finally:
                 if pubsub is not None:
-                    with contextlib.suppress(Exception):
-                        # redis-py 5.3 declares PubSub.aclose without annotations.
-                        await cast(Any, pubsub).aclose()
+                    emit_async_diagnostic("settings_listener", "before_pubsub_close")
+                    try:
+                        # redis-py 5.3.1 PubSub.aclose closes its owned connection;
+                        # the client remains alive until lifespan has awaited us.
+                        async with asyncio.timeout(SETTINGS_LISTENER_CLEANUP_TIMEOUT_SECONDS):
+                            await cast(Any, pubsub).aclose()
+                    except TimeoutError:
+                        emit_async_diagnostic("settings_listener", "pubsub_close_timeout")
+                        raise
+                    emit_async_diagnostic("settings_listener", "pubsub_closed")
+        emit_async_diagnostic("settings_listener", "shutdown_event_observed")
 
     # --------------------------------------------------------------- internals
     @staticmethod
@@ -248,6 +306,7 @@ async def publish_invalidation(redis_client: redis_asyncio.Redis) -> bool:
 __all__ = [
     "SETTINGS_CACHE_TTL_SECONDS",
     "SETTINGS_INVALIDATION_CHANNEL",
+    "SETTINGS_LISTENER_CLEANUP_TIMEOUT_SECONDS",
     "SettingsConfigurationError",
     "SettingsService",
     "publish_invalidation",

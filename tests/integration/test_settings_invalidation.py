@@ -145,6 +145,31 @@ async def test_lifespan_cancels_and_awaits_the_listener_cleanly(
     assert listener.cancelled() or listener.exception() is None
 
 
+async def test_app_lifespan_can_restart_repeatedly_without_listener_task_leaks(
+    integration_settings: Settings,
+) -> None:
+    app = create_app(integration_settings)
+    previous_service: SettingsService | None = None
+    for _ in range(2):
+        async with lifespan_client(app):
+            service = app.state.settings_service
+            assert isinstance(service, SettingsService)
+            if previous_service is not None:
+                assert service is not previous_service
+            listener = next(
+                task
+                for task in asyncio.all_tasks()
+                if task.get_name() == "settings-invalidation-listener"
+            )
+        assert listener.done(), "each lifespan must await its own listener"
+        assert not [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name() == "settings-invalidation-listener" and not task.done()
+        ], "no listener task may survive app shutdown"
+        previous_service = service
+
+
 async def test_settings_service_is_exposed_on_app_state_for_the_routes(
     integration_settings: Settings,
 ) -> None:

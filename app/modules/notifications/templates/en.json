@@ -199,6 +199,10 @@
     "worker_arrived": {
       "body": "The worker reported arrival for the booking.",
       "title": "Worker arrival reported"
+    },
+    "external_payment_update": {
+      "title": "External payment update",
+      "body": "{update_kind}"
     }
   },
   "version": 1

@@ -16,11 +16,18 @@ FrozenClock fixture.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import inspect
+import json
 import os
-from collections.abc import Iterator
+import re
+import time
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
 import pytest
+from app.core.async_diagnostics import emit_async_diagnostic
 from app.core.config import AppEnv, PaymentMode, Settings, StorageBackend, reset_settings_cache
 from app.core.testguards import (
     UnsafeTestTargetError,
@@ -37,6 +44,180 @@ def pytest_configure(config: pytest.Config) -> None:
     """Register markers used by the suite (also declared in pyproject.toml)."""
     config.addinivalue_line("markers", "integration: needs real PostgreSQL and Redis")
     config.addinivalue_line("markers", "unit: pure logic, no external services")
+
+
+def _diagnostic_test_identity(nodeid: str) -> dict[str, str]:
+    """Return stable test file/function names, never parameter values."""
+    parts = nodeid.split("::")
+    filename = parts[0].rsplit("/", 1)[-1]
+    function = parts[-1].split("[", 1)[0]
+
+    def safe(value: str) -> str:
+        return re.sub(r"[^A-Za-z0-9_.-]", "?", value)[:160]
+
+    return {"file": safe(filename), "test": safe(function)}
+
+
+def _write_ci_test_event(event: str, **details: Any) -> None:
+    path_value = os.environ.get("MOKAMA_CI_DIAGNOSTICS_PATH")
+    if not path_value:
+        return
+    payload = {
+        "event": event,
+        "phase": os.environ.get("MOKAMA_CI_DIAGNOSTICS_PHASE", "unknown"),
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        **details,
+    }
+    try:
+        path = os.fspath(path_value)
+        os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        try:
+            os.write(
+                fd,
+                (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode(),
+            )
+        finally:
+            os.close(fd)
+    except OSError:
+        return
+
+
+@pytest.fixture
+def ci_test_phase_marker(request: pytest.FixtureRequest) -> Callable[[str], None]:
+    """Emit safe, opt-in test-operation markers to stdout and the CI event file."""
+    identity = _diagnostic_test_identity(request.node.nodeid)
+
+    def mark(stage: str) -> None:
+        if os.environ.get("MOKAMA_PYTEST_TASK_DIAGNOSTICS") != "1":
+            return
+        safe_stage = re.sub(r"[^A-Za-z0-9_.-]", "?", stage)[:120]
+        _write_ci_test_event("test_operation_marker", stage=safe_stage, **identity)
+        print(
+            f"CI_TEST_PHASE file={identity['file']} test={identity['test']} stage={safe_stage}",
+            flush=True,
+        )
+
+    return mark
+
+
+def pytest_collection_finish(session: pytest.Session) -> None:
+    _write_ci_test_event("collection_finished", selected_count=len(session.items))
+
+
+def pytest_runtest_logstart(nodeid: str, location: tuple[str, int | None, str]) -> None:
+    _write_ci_test_event("test_started", **_diagnostic_test_identity(nodeid))
+
+
+def pytest_runtest_logfinish(nodeid: str, location: tuple[str, int | None, str]) -> None:
+    _write_ci_test_event("test_finished", **_diagnostic_test_identity(nodeid))
+
+
+def _record_test_phase(phase: str, item: pytest.Item) -> Any:
+    identity = _diagnostic_test_identity(item.nodeid)
+    _write_ci_test_event("test_phase_started", test_phase=phase, **identity)
+    outcome = yield
+    exception = getattr(outcome, "excinfo", None)
+    _write_ci_test_event(
+        "test_phase_finished",
+        test_phase=phase,
+        status="raised" if exception else "finished",
+        **({"exception_type": type(exception[1]).__name__} if exception else {}),
+        **identity,
+    )
+
+
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_runtest_setup(item: pytest.Item) -> Any:
+    yield from _record_test_phase("setup", item)
+
+
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_runtest_call(item: pytest.Item) -> Any:
+    yield from _record_test_phase("call", item)
+
+
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_runtest_teardown(item: pytest.Item) -> Any:
+    yield from _record_test_phase("teardown", item)
+
+
+@pytest.fixture(autouse=True)
+async def _slow_async_task_diagnostics(request: pytest.FixtureRequest) -> AsyncIterator[None]:
+    """Periodically dump safe stacks for pending tasks when CI opts in.
+
+    Output excludes task reprs, local values, query text and application payloads.
+    """
+    if os.environ.get("MOKAMA_PYTEST_TASK_DIAGNOSTICS") != "1" or not inspect.iscoroutinefunction(
+        request.node.obj
+    ):
+        yield
+        return
+
+    raw_interval = os.environ.get("MOKAMA_ASYNC_TASK_SNAPSHOT_SECONDS", "300")
+    try:
+        interval = min(300.0, max(1.0, float(raw_interval)))
+    except ValueError:
+        interval = 300.0
+
+    def await_chain(awaitable: Any) -> list[dict[str, Any]]:
+        chain: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        current = awaitable
+        while current is not None and id(current) not in seen and len(chain) < 24:
+            seen.add(id(current))
+            frame = getattr(current, "cr_frame", None)
+            code = getattr(current, "cr_code", None)
+            if code is None:
+                frame = getattr(current, "gi_frame", frame)
+                code = getattr(current, "gi_code", None)
+            if code is None:
+                frame = getattr(current, "ag_frame", frame)
+                code = getattr(current, "ag_code", None)
+            if code is not None:
+                chain.append(
+                    {
+                        "file": os.path.basename(code.co_filename),
+                        "function": code.co_name,
+                        "line": frame.f_lineno if frame is not None else 0,
+                    }
+                )
+            next_awaitable = getattr(current, "cr_await", None)
+            if next_awaitable is None:
+                next_awaitable = getattr(current, "gi_yieldfrom", None)
+            if next_awaitable is None:
+                next_awaitable = getattr(current, "ag_await", None)
+            current = next_awaitable
+        return chain
+
+    async def report_pending_tasks() -> None:
+        while True:
+            await asyncio.sleep(interval)
+            current = asyncio.current_task()
+            pending = [
+                task for task in asyncio.all_tasks() if task is not current and not task.done()
+            ]
+            snapshot = {
+                "task_count": len(pending),
+                "tasks": [
+                    {
+                        "name": task.get_name(),
+                        "state": "cancel_requested" if task.cancelling() else "pending",
+                        "await_chain": await_chain(task.get_coro()),
+                    }
+                    for task in pending
+                ],
+            }
+            emit_async_diagnostic("pytest", "pending_async_tasks", task_snapshot=snapshot)
+            _write_ci_test_event("async_task_snapshot", task_count=len(pending))
+
+    watchdog = asyncio.create_task(report_pending_tasks(), name="async-task-diagnostic-watchdog")
+    try:
+        yield
+    finally:
+        watchdog.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await watchdog
 
 
 @pytest.fixture(scope="session")

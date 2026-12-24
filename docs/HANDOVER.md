@@ -1,6 +1,32 @@
 # Session handover
 
-## Current task — Prompt 12: Requests and booking (PR open, awaiting owner review)
+## Current task — Prompt 13: Payment infrastructure and RECORD_ONLY declarations
+
+Branch `arena/6813430c-mokama-v1`, based on `main` at
+`0ade5f238f29fa6a9cc55afbe0dff6c76ed7fef2`. The payment infrastructure and
+external declaration flows are implemented locally. Migration `0005_payment_integrity`
+protects payment identities/lifecycles and narrows runtime grants without adding
+tables. Worker payment routes and signed webhook ingress are registered; external
+payment declarations support partial confirmations, contests and durable expiry;
+a contested RECORD_ONLY record blocks further declarations pending authorized
+resolution.
+
+Safety boundary: `RECORD_ONLY` records evidence of an external arrangement, not
+provider settlement. The synthetic provider is non-production only. Do not enable
+live ESCROW or move real money. Prompt 14 remains out of scope. Targeted corrective
+work has added bounded per-test CI diagnostics, restart-persistent synthetic
+provider state for tests, independent PostgreSQL concurrency regressions, and
+payment notification/log confidentiality evidence. A concurrent declaration test
+also exposed and fixed stale ORM identity-map reads after `FOR UPDATE` in the
+counterparty response path. Latest local chained `make ci-tests`: 621 integration,
+555 unit, 1,176 total, 0 skipped, 87.07% overall coverage; the 85% floor and
+coverage scope are unchanged. The payment-file selection collects 36 cases
+(previously 29); one additional Prompt 13 payment-notification integration case
+runs outside that selection. The new GitHub run for the corrective head must still
+finish green before acceptance. PR #17 remains open and unmerged; owner approval
+is required.
+
+## Previous task — Prompt 12: Requests and booking (merged into this branch's base)
 
 Branch `arena/d5bd41c9-mokama-v1`, based on merged main `0c4f783c` (after the
 Prompt 11 PR). This is **Requests and Booking**: exactly five endpoints —
@@ -84,13 +110,9 @@ strict return and raises when nothing is claimable; `claim_and_run_optional`
 carries the nullable variant. **Always run `make typecheck` / `python -m mypy`
 bare, never `mypy app`, before pushing.**
 
-Final state: PR #16 head `81e83359`, `MERGEABLE`, run `48913374616` green on all
-four jobs (`py3.11`, `py3.12`, `dependency audit`, `workflow syntax`).
-19-area PASS/FAIL report posted as a PR comment. **Not merged**; Prompt 13 not
-started.
-
-Do not merge the PR (owner review required), do not push to `main`, and do not
-start Prompt 13 from this branch.
+Final state: PR #16 was merged at `e14a6c22ad5fbf51d9a22fbe586f4b33815d7d2f`;
+this branch starts from the resulting mainline. Prompt 13 is the active task.
+Do not merge its future PR without owner approval, and do not start Prompt 14.
 
 ## Previous task — Prompt 11: Discovery and Matching (PR, merged before this branch)
 

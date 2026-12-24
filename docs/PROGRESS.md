@@ -1,6 +1,37 @@
 # Implementation progress
 
-## Prompt 12 — Requests and booking (2026-12-12; PR open, awaiting owner review)
+## Prompt 13 — Payment infrastructure and RECORD_ONLY declarations (active branch)
+
+Implemented on `arena/6813430c-mokama-v1` from base `0ade5f238f29fa6a9cc55afbe0dff6c76ed7fef2`.
+Migration `0005_payment_integrity` extends Prompt 12's `f1c8d3a65b92` head
+without adding tables. It protects payment/declaration identity and lifecycle
+transitions, narrows runtime UPDATE grants, revokes DELETE, and refuses downgrade
+when payment identity data exists.
+
+The API now has worker payout-account status/start/refresh and payment-history
+routes plus signed webhook ingress; authenticated operations use a synthetic
+provider only outside production. External payment declarations use
+`RECORD_ONLY`: employer confirmation/contest and expiry update evidence and
+notifications, never assert provider settlement or trigger money movement.
+Prompt 13 does not activate live ESCROW and does not move real money. Provider
+acknowledgements remain non-settlement evidence. Prompt 14 is out of scope.
+
+Corrective verification on the local sandbox: chained `make ci-tests` passed with
+**621 integration + 555 unit tests**, **1,176 total**, 0 skipped, and **87.07%**
+overall coverage (85% floor unchanged). The payment-file selection collects 36
+cases (up from 29); one payment-notification integration case runs separately.
+The latest evidence includes file-backed synthetic provider recovery after an
+injected local persistence failure, PostgreSQL-observed concurrent reservation
+lock waits, concurrent RECORD_ONLY declaration/response outcomes, restricted-role
+payment lifecycle, actual outbox materialization in en/hi/or, and redaction checks
+on emitted errors/logs. The concurrent response regression found and corrected
+stale ORM identity-map values after row-lock waits. Python 3.11 GitHub CI remains
+unresolved at the prior timeout; bounded verbose/faulthandler and sanitized
+PostgreSQL diagnostics are added, and a green exact-head CI run is still required.
+No new migration/dependency or live provider integration was introduced. PR #17
+remains open and unmerged pending owner approval.
+
+## Prompt 12 — Requests and booking (2026-12-12; merged into this branch's base)
 
 On `arena/d5bd41c9-mokama-v1` (base `0c4f783c`, merged main after Prompt 11):
 the complete request/booking capability, built from the existing job service,
@@ -40,10 +71,10 @@ on the second cycle because the generation was hard-coded to `2` (D-12-14), and 
 terminal request made its listing unexpirable forever (D-12-15). New evidence:
 `test_requests_grants.py` (14), `test_requests_reopen.py` (7), and targeted
 additions to the service/scheduler/API suites and `test_migrations.py` (2).
-Final totals: **1137 passed, 0 skipped, 87.69%**; integration 602, unit 535;
-`mypy` clean over the full CI scope (231 files). PR #16 head `81e83359`, CI run
-`48913374616` green on all four jobs; the 19-area PASS/FAIL report is posted as a
-PR comment. Awaiting owner approval; not merged; Prompt 13 not started.
+Final totals at review: **1137 passed, 0 skipped, 87.69%**; integration 602,
+unit 535; `mypy` clean over the full CI scope (231 files). PR #16 was merged at
+`e14a6c22ad5fbf51d9a22fbe586f4b33815d7d2f`; Prompt 13 is being implemented on
+the descendant branch described above.
 
 
 ## Prompt 11 — final merge gate (2026-12-11; PR #15 updated, awaiting owner approval)
@@ -569,7 +600,7 @@ Status options: PLANNED / IN_PROGRESS / IMPLEMENTED / SANDBOX_VERIFIED / CI_VERI
 | 10 | Jobs | PLANNED | — |
 | 11 | Discovery, ranking, match blasts, job feed | PLANNED | — |
 | 12 | Job requests and booking steps | IMPLEMENTED | Branch `arena/d5bd41c9-mokama-v1`, base `0c4f783c`. Migration `20261212_f1c8d3a65b92` (single head, 67 tables). Five endpoints; RECORD_ONLY booking; ESCROW acceptance fails closed (`owner_prompt: 14`); real `REQUEST_EXPIRE` handler; offered-terms provenance + immutability; answered-response statistics; blocking; authorized contact disclosure at booked/in_progress only. See the Prompt 12 section and DECISIONS D-12-01..12. |
-| 13 | Payments core (ledger, provider interface, mock provider, webhooks) | PLANNED | — |
+| 13 | Payments core (ledger, provider interface, mock provider, webhooks) | IN PROGRESS | Payment API, signed webhook inbox, column-scoped integrity migration, RECORD_ONLY declaration lifecycle. Local CI gates PASS; PR #17 open. No live ESCROW or real-money movement. |
 | 14 | Escrow flows (fund, release, refund, compensation, top-up, reconciliation) | PLANNED | — |
 | 15 | Per-day work execution | PLANNED | — |
 | 16 | Hourly work execution | PLANNED | — |

@@ -199,6 +199,10 @@
     "worker_arrived": {
       "body": "ଶ୍ରମିକ ବୁକିଂ ସ୍ଥାନରେ ପହଞ୍ଚିବା ସୂଚନା ଦେଇଛନ୍ତି।",
       "title": "ଶ୍ରମିକ ପହଞ୍ଚିବା ସୂଚନା"
+    },
+    "external_payment_update": {
+      "title": "ବାହ୍ୟ ଅର୍ଥପ୍ରଦାନ ଅପଡେଟ୍",
+      "body": "{update_kind}"
     }
   },
   "version": 1

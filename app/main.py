@@ -23,6 +23,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 from app.api.health import API_VERSION
 from app.api.health import router as health_router
 from app.api.reference import router as reference_router
+from app.core.async_diagnostics import emit_async_diagnostic
 from app.core.clock import Clock, SystemClock
 from app.core.config import Settings, get_settings
 from app.core.db import create_engine, create_sessionmaker
@@ -40,13 +41,42 @@ from app.modules.discovery.router import router as discovery_router
 from app.modules.honour.router import router as honour_router
 from app.modules.jobs.router import router as jobs_router
 from app.modules.notifications.router import router as notifications_router
-from app.modules.reference.settings_service import SettingsService
+from app.modules.payments.router import router as payments_router
+from app.modules.reference.settings_service import (
+    SETTINGS_LISTENER_CLEANUP_TIMEOUT_SECONDS,
+    SettingsService,
+)
 from app.modules.requests.router import router as requests_router
 from app.modules.users.file_router import router as files_router
 from app.modules.users.recovery_router import router as recovery_router
 from app.modules.users.router import router as users_router
 
 APP_NAME: Final[str] = "MoKama API"
+
+
+async def _stop_settings_listener(
+    settings_service: SettingsService,
+    listener: asyncio.Task[None],
+    *,
+    timeout_seconds: float,
+) -> tuple[bool, BaseException | None]:
+    """Signal, cancel, and await listener termination before shared resources close.
+
+    Returns whether the shutdown budget was exceeded and any listener failure.
+    Even on budget overrun, it does not abandon the task: it sends a final
+    cancellation and awaits actual termination before the caller closes Redis.
+    """
+    settings_service.stop_invalidation_listener()
+    listener.cancel()
+    stopped, _ = await asyncio.wait({listener}, timeout=timeout_seconds)
+    exceeded = not stopped
+    if exceeded:
+        listener.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await listener
+    if listener.cancelled():
+        return exceeded, None
+    return exceeded, listener.exception()
 
 
 def create_app(settings: Settings | None = None, *, clock: Clock | None = None) -> FastAPI:
@@ -107,19 +137,44 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
         settings_service = SettingsService(application.state.sessionmaker)
         application.state.settings_service = settings_service
         # Drops the settings snapshot whenever another process commits a change (D7).
+        emit_async_diagnostic("lifespan", "before_listener_task_create")
         invalidation_listener = asyncio.create_task(
             settings_service.run_invalidation_listener(redis_client),
             name="settings-invalidation-listener",
         )
+        emit_async_diagnostic("lifespan", "listener_task_created")
         try:
             yield
         finally:
             logger.info("app_stopping")
-            invalidation_listener.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await invalidation_listener
-            await redis_client.aclose()
-            await engine.dispose()
+            emit_async_diagnostic("lifespan", "before_listener_cancel")
+            listener_shutdown_budget = (
+                settings.redis_socket_timeout_seconds
+                + settings.redis_connect_timeout_seconds
+                + SETTINGS_LISTENER_CLEANUP_TIMEOUT_SECONDS
+            )
+            shutdown_over_budget, listener_error = await _stop_settings_listener(
+                settings_service,
+                invalidation_listener,
+                timeout_seconds=listener_shutdown_budget,
+            )
+            if shutdown_over_budget:
+                emit_async_diagnostic("lifespan", "listener_shutdown_budget_exceeded")
+            emit_async_diagnostic("lifespan", "listener_task_stopped")
+            try:
+                emit_async_diagnostic("lifespan", "before_redis_close")
+                await redis_client.aclose()
+                emit_async_diagnostic("lifespan", "redis_closed")
+            finally:
+                emit_async_diagnostic("lifespan", "before_engine_dispose")
+                await engine.dispose()
+                emit_async_diagnostic("lifespan", "engine_disposed")
+            if shutdown_over_budget:
+                raise TimeoutError(
+                    "settings invalidation listener exceeded its shutdown budget"
+                ) from listener_error
+            if listener_error is not None:
+                raise listener_error
 
     app.router.lifespan_context = lifespan
 
@@ -152,6 +207,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     app.include_router(files_router, prefix="/api/v1")
     app.include_router(recovery_router, prefix="/api/v1")
     app.include_router(notifications_router, prefix="/api/v1")
+    app.include_router(payments_router, prefix="/api/v1")
 
     return app
 
