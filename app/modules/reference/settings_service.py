@@ -33,6 +33,7 @@ import redis.asyncio as redis_asyncio
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.async_diagnostics import emit_async_diagnostic
 from app.core.errors import AppError, ServiceUnavailable
 from app.core.logging import get_logger
 from app.db.models.reference import Setting
@@ -129,17 +130,25 @@ class SettingsService:
         while True:
             pubsub = None
             try:
+                emit_async_diagnostic("settings_listener", "before_pubsub_create")
                 pubsub = redis_client.pubsub(ignore_subscribe_messages=True)
+                emit_async_diagnostic("settings_listener", "pubsub_created")
+                emit_async_diagnostic("settings_listener", "before_subscribe")
                 await pubsub.subscribe(SETTINGS_INVALIDATION_CHANNEL)
+                emit_async_diagnostic("settings_listener", "subscribed")
                 self.invalidate()
                 backoff = _RECONNECT_MIN_SECONDS
+                emit_async_diagnostic("settings_listener", "before_listen")
                 async for message in pubsub.listen():
                     if message is not None and message.get("type") == "message":
+                        emit_async_diagnostic("settings_listener", "message_received")
                         self.invalidate()
                 raise ConnectionError("settings invalidation stream ended")
             except asyncio.CancelledError:
+                emit_async_diagnostic("settings_listener", "cancelled")
                 raise
             except Exception as exc:
+                emit_async_diagnostic("settings_listener", "connection_error")
                 logger.warning(
                     "settings_invalidation_listener_retry",
                     error_type=type(exc).__name__,
@@ -149,9 +158,11 @@ class SettingsService:
                 backoff = min(backoff * 2, _RECONNECT_MAX_SECONDS)
             finally:
                 if pubsub is not None:
+                    emit_async_diagnostic("settings_listener", "before_pubsub_close")
                     with contextlib.suppress(Exception):
                         # redis-py 5.3 declares PubSub.aclose without annotations.
                         await cast(Any, pubsub).aclose()
+                    emit_async_diagnostic("settings_listener", "pubsub_closed")
 
     # --------------------------------------------------------------- internals
     @staticmethod

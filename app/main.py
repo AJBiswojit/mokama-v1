@@ -23,6 +23,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 from app.api.health import API_VERSION
 from app.api.health import router as health_router
 from app.api.reference import router as reference_router
+from app.core.async_diagnostics import emit_async_diagnostic
 from app.core.clock import Clock, SystemClock
 from app.core.config import Settings, get_settings
 from app.core.db import create_engine, create_sessionmaker
@@ -108,19 +109,27 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
         settings_service = SettingsService(application.state.sessionmaker)
         application.state.settings_service = settings_service
         # Drops the settings snapshot whenever another process commits a change (D7).
+        emit_async_diagnostic("lifespan", "before_listener_task_create")
         invalidation_listener = asyncio.create_task(
             settings_service.run_invalidation_listener(redis_client),
             name="settings-invalidation-listener",
         )
+        emit_async_diagnostic("lifespan", "listener_task_created")
         try:
             yield
         finally:
             logger.info("app_stopping")
+            emit_async_diagnostic("lifespan", "before_listener_cancel")
             invalidation_listener.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await invalidation_listener
+            emit_async_diagnostic("lifespan", "listener_task_stopped")
+            emit_async_diagnostic("lifespan", "before_redis_close")
             await redis_client.aclose()
+            emit_async_diagnostic("lifespan", "redis_closed")
+            emit_async_diagnostic("lifespan", "before_engine_dispose")
             await engine.dispose()
+            emit_async_diagnostic("lifespan", "engine_disposed")
 
     app.router.lifespan_context = lifespan
 

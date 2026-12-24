@@ -79,56 +79,65 @@ async def test_mock_webhook_route_authenticates_exact_body_and_is_not_production
     signature = webhook_signature(
         secret.get_secret_value(), timestamp=timestamp, environment="test", body=body
     )
-    mark("before_test_app_lifespan")
-    async with app.router.lifespan_context(app), client_for(app) as client:
+    mark("before_test_app_lifespan_enter")
+    async with app.router.lifespan_context(app):
         mark("test_app_lifespan_entered")
-        mark("before_valid_webhook_request")
-        result = await client.post(
-            "/api/v1/webhooks/payments/mock",
-            content=body,
-            headers={
-                "X-Mokama-Timestamp": timestamp,
-                "X-Mokama-Signature": signature,
-                "Content-Type": "application/json",
-            },
-        )
-        mark("valid_webhook_response_received")
-        assert result.status_code == 202, result.text
-        assert result.json() == {"accepted": True, "duplicate": False}
-        sensitive_marker = "WEBHOOK-BANK-RAW-DO-NOT-LEAK-9127"
-        sensitive_body = (
-            '{"event_id":"api-event-private","event_type":"status.pending",'
-            f'"bank_account":"{sensitive_marker}"}}'
-        ).encode()
-        sensitive_signature = webhook_signature(
-            secret.get_secret_value(),
-            timestamp=timestamp,
-            environment="test",
-            body=sensitive_body,
-        )
-        caplog.clear()
-        mark("before_sensitive_webhook_request")
-        rejected = await client.post(
-            "/api/v1/webhooks/payments/mock",
-            content=sensitive_body,
-            headers={
-                "X-Mokama-Timestamp": timestamp,
-                "X-Mokama-Signature": sensitive_signature,
-                "Content-Type": "application/json",
-            },
-        )
-        mark("sensitive_webhook_response_received")
-        assert rejected.status_code == 422
-        assert sensitive_marker not in rejected.text
-        assert sensitive_signature not in rejected.text
-        assert sensitive_marker not in caplog.text
-        assert sensitive_signature not in caplog.text
-        assert secret.get_secret_value() not in caplog.text
-        prod_settings = settings.model_copy(update={"app_env": AppEnv.PROD})
-        prod_app = create_app(prod_settings, clock=frozen_clock)
-        mark("before_production_app_lifespan")
-        async with prod_app.router.lifespan_context(prod_app), client_for(prod_app) as prod_client:
-            mark("production_app_lifespan_entered")
+        mark("before_test_httpx_client_enter")
+        async with client_for(app) as client:
+            mark("test_httpx_client_entered")
+            mark("before_valid_webhook_request")
+            result = await client.post(
+                "/api/v1/webhooks/payments/mock",
+                content=body,
+                headers={
+                    "X-Mokama-Timestamp": timestamp,
+                    "X-Mokama-Signature": signature,
+                    "Content-Type": "application/json",
+                },
+            )
+            mark("valid_webhook_response_received")
+            assert result.status_code == 202, result.text
+            assert result.json() == {"accepted": True, "duplicate": False}
+            sensitive_marker = "WEBHOOK-BANK-RAW-DO-NOT-LEAK-9127"
+            sensitive_body = (
+                '{"event_id":"api-event-private","event_type":"status.pending",'
+                f'"bank_account":"{sensitive_marker}"}}'
+            ).encode()
+            sensitive_signature = webhook_signature(
+                secret.get_secret_value(),
+                timestamp=timestamp,
+                environment="test",
+                body=sensitive_body,
+            )
+            caplog.clear()
+            mark("before_sensitive_webhook_request")
+            rejected = await client.post(
+                "/api/v1/webhooks/payments/mock",
+                content=sensitive_body,
+                headers={
+                    "X-Mokama-Timestamp": timestamp,
+                    "X-Mokama-Signature": sensitive_signature,
+                    "Content-Type": "application/json",
+                },
+            )
+            mark("sensitive_webhook_response_received")
+            assert rejected.status_code == 422
+            assert sensitive_marker not in rejected.text
+            assert sensitive_signature not in rejected.text
+            assert sensitive_marker not in caplog.text
+            assert sensitive_signature not in caplog.text
+            assert secret.get_secret_value() not in caplog.text
+        mark("test_httpx_client_exited")
+    mark("test_app_lifespan_exited")
+
+    prod_settings = settings.model_copy(update={"app_env": AppEnv.PROD})
+    prod_app = create_app(prod_settings, clock=frozen_clock)
+    mark("before_production_app_lifespan_enter")
+    async with prod_app.router.lifespan_context(prod_app):
+        mark("production_app_lifespan_entered")
+        mark("before_production_httpx_client_enter")
+        async with client_for(prod_app) as prod_client:
+            mark("production_httpx_client_entered")
             mark("before_production_webhook_request")
             hidden = await prod_client.post(
                 "/api/v1/webhooks/payments/mock",
@@ -141,3 +150,5 @@ async def test_mock_webhook_route_authenticates_exact_body_and_is_not_production
             )
             mark("production_webhook_response_received")
             assert hidden.status_code == 404
+        mark("production_httpx_client_exited")
+    mark("production_app_lifespan_exited")

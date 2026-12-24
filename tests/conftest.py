@@ -27,6 +27,7 @@ from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
 import pytest
+from app.core.async_diagnostics import emit_async_diagnostic
 from app.core.config import AppEnv, PaymentMode, Settings, StorageBackend, reset_settings_cache
 from app.core.testguards import (
     UnsafeTestTargetError,
@@ -153,24 +154,64 @@ async def _slow_async_task_diagnostics(request: pytest.FixtureRequest) -> AsyncI
         yield
         return
 
+    raw_interval = os.environ.get("MOKAMA_ASYNC_TASK_SNAPSHOT_SECONDS", "300")
+    try:
+        interval = min(300.0, max(1.0, float(raw_interval)))
+    except ValueError:
+        interval = 300.0
+
+    def await_chain(awaitable: Any) -> list[dict[str, Any]]:
+        chain: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        current = awaitable
+        while current is not None and id(current) not in seen and len(chain) < 24:
+            seen.add(id(current))
+            frame = getattr(current, "cr_frame", None)
+            code = getattr(current, "cr_code", None)
+            if code is None:
+                frame = getattr(current, "gi_frame", frame)
+                code = getattr(current, "gi_code", None)
+            if code is None:
+                frame = getattr(current, "ag_frame", frame)
+                code = getattr(current, "ag_code", None)
+            if code is not None:
+                chain.append(
+                    {
+                        "file": os.path.basename(code.co_filename),
+                        "function": code.co_name,
+                        "line": frame.f_lineno if frame is not None else 0,
+                    }
+                )
+            next_awaitable = getattr(current, "cr_await", None)
+            if next_awaitable is None:
+                next_awaitable = getattr(current, "gi_yieldfrom", None)
+            if next_awaitable is None:
+                next_awaitable = getattr(current, "ag_await", None)
+            current = next_awaitable
+        return chain
+
     async def report_pending_tasks() -> None:
         while True:
-            await asyncio.sleep(300)
+            await asyncio.sleep(interval)
             current = asyncio.current_task()
             pending = [
                 task for task in asyncio.all_tasks() if task is not current and not task.done()
             ]
-            print(f"ASYNC-TASK-SNAPSHOT pending_task_count={len(pending)}", flush=True)
-            for task in pending:
-                for frame in task.get_stack(limit=5):
-                    print(
-                        "ASYNC-TASK-FRAME "
-                        f"file={os.path.basename(frame.f_code.co_filename)} "
-                        f"function={frame.f_code.co_name} line={frame.f_lineno}",
-                        flush=True,
-                    )
+            snapshot = {
+                "task_count": len(pending),
+                "tasks": [
+                    {
+                        "name": task.get_name(),
+                        "state": "cancel_requested" if task.cancelling() else "pending",
+                        "await_chain": await_chain(task.get_coro()),
+                    }
+                    for task in pending
+                ],
+            }
+            emit_async_diagnostic("pytest", "pending_async_tasks", task_snapshot=snapshot)
+            _write_ci_test_event("async_task_snapshot", task_count=len(pending))
 
-    watchdog = asyncio.create_task(report_pending_tasks())
+    watchdog = asyncio.create_task(report_pending_tasks(), name="async-task-diagnostic-watchdog")
     try:
         yield
     finally:
