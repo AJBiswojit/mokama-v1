@@ -1,5 +1,14 @@
 # Changelog
 
+## Prompt 14 — ESCROW lifecycle (2026-12-24)
+
+- Forward migration `0006_escrow_lifecycle`: base-tranche/occurrence uniqueness, phase-scoped ledger groups, fenced payment inbox and append-only provider attempts.
+- Mock-only ESCROW checkout, capture, operation-level release/refund, late-capture refund, E9 cancellation, top-up and hold/rolling/stuck timers; all provider I/O is outside database transactions.
+- P1/P2/P3/P4/P5 ledger postings, conservative capacity for UNKNOWN operations, durable retry identities, daily reconciliation and super-admin financial alerts/maker-checker controls; signed gateway fees stay separate from immutable tranche terms and wage capacity.
+- Work/dispute settlement state follows confirmed operations only; compensation is carved from the base capture, and mock crash/outage recovery reuses the same operation key after provider status lookup.
+- P2 allocation and P3 payout are independently evidenced; funding/order expiry, stuck admin retry and reconciliation mismatch scenarios are covered with PostgreSQL and the mock provider. Financial admin writes require current role and recent TOTP; E9 post-arrival compensation requires trusted arrival evidence, not a platform auto-confirm marker.
+- Work/dispute integration points remain explicitly owned by Prompts 15–17; no live provider or fee policy is enabled.
+
 ## Prompt 12 — requests and booking (2026-12-12)
 
 Five binding endpoints, offered-terms provenance, a RECORD_ONLY confirmed booking

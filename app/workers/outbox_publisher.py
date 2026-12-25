@@ -62,6 +62,10 @@ class OutboxPublisher:
                 continue
             if published is None:
                 continue
+            if isinstance(published, bool):
+                if published:
+                    processed += 1
+                continue
             notification_id, user_id, stream_seq = published
             processed += 1
             await self._publish_hint(user_id, notification_id, stream_seq)
@@ -104,7 +108,27 @@ class OutboxPublisher:
 
     async def _process(
         self, event_id: uuid.UUID, token: uuid.UUID, fence: int
-    ) -> tuple[uuid.UUID, uuid.UUID, int] | None:
+    ) -> tuple[uuid.UUID, uuid.UUID, int] | bool | None:
+        async with UnitOfWork(self.sessions) as uow:
+            event = await repository.get_owned_outbox(
+                uow.session, event_id, token, fence, now=self.clock.now()
+            )
+            if event is None:
+                return None
+            if event.event_type in {
+                "escrow.checkout_requested",
+                "escrow.settlement_requested",
+                "escrow.webhook",
+                "escrow.capture_refund",
+                "escrow.provider_capture_record",
+                "escrow.provider_settlement_record",
+                "escrow.hold_requested",
+            }:
+                event_type = event.event_type
+            else:
+                event_type = None
+        if event_type is not None:
+            return await self._payment_event(event_id, token, fence, event_type)
         async with UnitOfWork(self.sessions) as uow:
             event = await repository.get_owned_outbox(
                 uow.session, event_id, token, fence, now=self.clock.now()
@@ -126,6 +150,81 @@ class OutboxPublisher:
             event.last_error = None
             return result
         raise AssertionError("unreachable")
+
+    async def _payment_event(
+        self, event_id: uuid.UUID, token: uuid.UUID, fence: int, event_type: str
+    ) -> bool | None:
+        from app.modules.payments import dispatcher
+
+        action = None
+        terminal = False
+        async with UnitOfWork(self.sessions) as uow:
+            event = await repository.get_owned_outbox(
+                uow.session, event_id, token, fence, now=self.clock.now()
+            )
+            if event is None:
+                return None
+            if event_type == "escrow.webhook":
+                terminal = await dispatcher.inbox(uow.session, event, self.clock.now())
+            elif event_type == "escrow.capture_refund":
+                await dispatcher.capture_refund(uow.session, event, self.clock.now())
+                terminal = True
+            else:
+                action = await dispatcher.prepare(uow.session, event, self.clock.now())
+                terminal = action is None
+            if terminal:
+                event.status = "processed"
+                event.published_at = self.clock.now()
+                event.lease_token = None
+                event.lease_expires_at = None
+                event.next_attempt_at = None
+                event.last_error = None
+            elif event_type == "escrow.webhook":
+                event.lease_token = None
+                event.lease_expires_at = None
+                event.next_attempt_at = self.clock.now() + dt.timedelta(minutes=5)
+        if terminal:
+            return True
+        if action is None:
+            return None
+        if action.get("kind") == "defer":
+            async with UnitOfWork(self.sessions) as uow:
+                event = await repository.get_owned_outbox(
+                    uow.session, event_id, token, fence, now=self.clock.now()
+                )
+                if event is None:
+                    return None
+                event.status = "pending"
+                event.next_attempt_at = action["until"]
+                event.attempts = 0
+                event.last_error = "provider_verified_payout_account_required"
+                event.lease_token = None
+                event.lease_expires_at = None
+            return False
+        try:
+            evidence = await dispatcher.external(action, self.settings, self.clock)
+        except Exception:
+            async with UnitOfWork(self.sessions) as uow:
+                event = await repository.get_owned_outbox(
+                    uow.session, event_id, token, fence, now=self.clock.now()
+                )
+                if event is not None:
+                    await dispatcher.uncertain(uow.session, action, self.clock.now())
+            raise
+        async with UnitOfWork(self.sessions) as uow:
+            event = await repository.get_owned_outbox(
+                uow.session, event_id, token, fence, now=self.clock.now()
+            )
+            if event is None:
+                return None
+            await dispatcher.finish(uow.session, event, action, evidence, self.clock.now())
+            event.status = "processed"
+            event.published_at = self.clock.now()
+            event.lease_token = None
+            event.lease_expires_at = None
+            event.next_attempt_at = None
+            event.last_error = None
+        return True
 
     async def _record_failure(
         self,

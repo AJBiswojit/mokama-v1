@@ -241,6 +241,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "ESCROW payment mode only (never RECORD_ONLY); funding predicate still unmet",
         "release worker reservation, employer funding_missed (-2), reopen job",
         "funding_expired notification; honour event via engine; audit",
+        readiness="implemented",
     ),
     _business(
         "FUNDING_REMINDER",
@@ -250,6 +251,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "ESCROW mode; obligation still unfunded",
         "remind employer",
         "funding_reminder notification via outbox",
+        readiness="implemented",
     ),
     _business(
         "ARRIVAL_AUTO_CONFIRM",
@@ -360,15 +362,17 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "tranche still held; hold_until set",
         "warn admin and employer",
         "hold_expiry_warning notification; admin alert; audit",
+        readiness="implemented",
     ),
     _business(
         "TRANCHE_FUNDING_EXPIRE",
-        "13",
+        "14",
         "funding_order",
         "order_created_at + 30 minutes",
         "payment order still unpaid",
         "expire unpaid payment order",
         "payment_failed_needs_action notification; payment event audit",
+        readiness="implemented",
     ),
     _business(
         "TRANCHE_STUCK_CHECK",
@@ -378,6 +382,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "tranche still in RELEASING/REFUNDING",
         "alert and retry via the payment module state machine",
         "stuck_payment admin alert; audit",
+        readiness="implemented",
     ),
     _business(
         "JOB_EXPIRE",
@@ -457,7 +462,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "provider-side F7 items 1-3 (reconciliation_runs/items); requires the "
         "payment provider interface",
         "reconciliation_mismatch admin alert; audit",
-        readiness="future",
+        readiness="implemented",
     ),
     # ---- Part M8 additional mandatory timers -----------------------------
     _business(
@@ -499,38 +504,42 @@ MANIFEST: tuple[TimerSpec, ...] = (
     _business(
         "NEXT_DAY_FUNDING_REMINDER_18",
         "14",
-        "booking_assignment",
+        "escrow_tranche",
         "previous day 18:00 Asia/Kolkata, only if unfunded",
         "next-day assignment exists and is unfunded; ESCROW mode only",
         "remind employer",
         "funding_reminder notification via outbox",
+        readiness="implemented",
     ),
     _business(
         "NEXT_DAY_FUNDING_REMINDER_1930",
         "14",
-        "booking_assignment",
+        "escrow_tranche",
         "previous day 19:30 Asia/Kolkata, only if unfunded",
         "next-day assignment exists and is unfunded; ESCROW mode only",
         "remind employer",
         "funding_reminder notification via outbox",
+        readiness="implemented",
     ),
     _business(
         "NEXT_DAY_FUNDING_EXPIRE",
         "14",
-        "booking_assignment",
+        "escrow_tranche",
         "shift_start - 1 hour",
         "assignment still unfunded at cutoff; ESCROW mode only",
         "expire funding window",
         "funding_expired notification; honour event; audit",
+        readiness="implemented",
     ),
     _business(
         "UNFUNDED_JOB_CANCEL",
         "14",
-        "booking_assignment",
+        "escrow_tranche",
         "funding cutoff + 24 hours",
         "assignment still unfunded after expiry",
         "cancel unfunded booking and reopen",
         "job_cancelled notification; audit",
+        readiness="implemented",
     ),
     _business(
         "NO_SHOW_DECISION_EXPIRE",
@@ -695,17 +704,12 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "notification; audit",
     ),
     _business(
-        # Declared by the legacy pack for owner prompt 12 and deliberately NOT
-        # activated. Its distinction from FUNDING_WINDOW_EXPIRE (Prompt 14) is
-        # *unresolved*: both would fire on the booking deadline for an unfunded
-        # ESCROW commitment, and a duplicate timer for one obligation is exactly
-        # what Part M8 forbids. D-12-05 records the equivalent-effect analysis and
-        # keeps this entry manifest-only until Prompt 14 owns the funding
-        # obligation and can prove which single identity is authoritative.
+        # Legacy name only; FUNDING_WINDOW_EXPIRE is the single canonical P14
+        # obligation. This entry stays manifest-only and must never be scheduled.
         "BOOKING_EXPIRE",
         "14",
         "booking",
-        "booking deadline (equivalence with FUNDING_WINDOW_EXPIRE unresolved)",
+        "legacy booking deadline; distinct from canonical funding obligation, not activated",
         "booking still pending",
         "no handler: superseded by the Prompt 14 funding obligation",
         "none until resolved",
@@ -822,6 +826,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "interface (never a fake reconciliation handler)",
         "creates ledger verification actions; durable reconcile proof",
         "reconciliation_mismatch admin alert only on proof",
+        readiness="implemented",
     ),
     _business(
         "INTEREST_PAYOUT",

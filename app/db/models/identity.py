@@ -574,12 +574,16 @@ class AdminActionApproval(UUIDPrimaryKey, Timestamped, Base):
         CheckConstraint("amount_paise IS NULL OR amount_paise >= 0", name="amount_nonnegative"),
         enum_check(AdminActionState, column="state", name="state_valid"),
         Index("ix_admin_action_approvals_target", "target_type", "target_id", "state"),
+        Index("ix_admin_approval_assignment", "related_assignment_id", "state"),
     )
 
     operation_type: Mapped[str] = mapped_column(String(64), nullable=False)
     target_type: Mapped[str] = mapped_column(String(64), nullable=False)
     target_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     amount_paise: Mapped[int | None] = mapped_column(nullable=True)
+    related_assignment_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("booking_assignments.id", ondelete="RESTRICT"), nullable=True
+    )
     maker_admin_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("admin_users.id", ondelete="RESTRICT"), nullable=False
     )

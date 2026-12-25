@@ -7,11 +7,13 @@ REVIEW = "review.standard"
 RECOVERY = "review.recovery"
 ACCOUNTS = "admin.accounts"
 SETTINGS = "admin.settings"
+PAYMENTS_READ = "payments.read"
+PAYMENTS = "payments.manage"
 
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
-    "support": frozenset({SELF}),
-    "moderator": frozenset({SELF, REVIEW}),
-    "super_admin": frozenset({SELF, REVIEW, RECOVERY, ACCOUNTS, SETTINGS}),
+    "support": frozenset({SELF, PAYMENTS_READ}),
+    "moderator": frozenset({SELF, REVIEW, PAYMENTS_READ}),
+    "super_admin": frozenset({SELF, REVIEW, RECOVERY, ACCOUNTS, SETTINGS, PAYMENTS_READ, PAYMENTS}),
 }
 
 

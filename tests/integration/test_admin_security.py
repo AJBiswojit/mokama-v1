@@ -1059,6 +1059,7 @@ async def test_every_protected_route_checks_current_permission(admin_env: Enviro
             "settings",
             "honour",
             "workers",
+            "payments",
             *QUEUES,
         },
     }
@@ -1074,7 +1075,15 @@ async def test_every_protected_route_checks_current_permission(admin_env: Enviro
                 continue
             path = template.replace("{key}", "REQUEST_TTL_SECONDS").replace("{action}", "approve")
             path = path.replace("{decision}", "approve")
-            for name in ["target", "evidence_id", "approval_id", "sid", "appeal_id"]:
+            for name in [
+                "target",
+                "evidence_id",
+                "approval_id",
+                "sid",
+                "appeal_id",
+                "tranche_id",
+                "operation_id",
+            ]:
                 path = path.replace("{" + name + "}", random_id)
             for method in methods:
                 # Use a fresh session for the logout operations.
@@ -1082,7 +1091,10 @@ async def test_every_protected_route_checks_current_permission(admin_env: Enviro
                     auth = await env.direct_session(actor)
                 response = await client.request(method, path, headers=auth, json={})
                 assert response.status_code != 401, (role, method, path, response.text)
-                assert (response.status_code != 403) == (section in allowed), (
+                permitted = section in allowed or (
+                    section == "payments" and method == "get" and role in {"support", "moderator"}
+                )
+                assert (response.status_code != 403) == permitted, (
                     role,
                     method,
                     path,
@@ -1092,6 +1104,47 @@ async def test_every_protected_route_checks_current_permission(admin_env: Enviro
                 if section == "auth" and suffix in {"logout", "logout-all"}:
                     assert response.status_code == 204
                     auth = await env.direct_session(actor)
+    await _payment_writes_require_current_role_and_recent_authentication(env)
+
+
+async def _payment_writes_require_current_role_and_recent_authentication(
+    env: Environment,
+) -> None:
+    client = env.clients[0]
+    actor, _, _ = await env.admin("super_admin", enrolled=True)
+    target = str(uuid.uuid4())
+    headers_without_recent = await env.direct_session(actor, recent=False)
+    recent_headers = await env.direct_session(actor)
+    paths = [
+        (
+            f"/api/v1/admin/payments/tranches/{target}/manual",
+            {"kind": "release", "amount_paise": 1, "reason": "review"},
+        ),
+        (
+            f"/api/v1/admin/payments/approvals/{target}/approve",
+            {"kind": "release", "amount_paise": 1, "reason": "review"},
+        ),
+        (f"/api/v1/admin/payments/operations/{target}/retry", {"reason": "review"}),
+    ]
+    for path, body in paths:
+        key = {"Idempotency-Key": str(uuid.uuid4())}
+        denied = await client.post(path, headers={**headers_without_recent, **key}, json=body)
+        assert denied.status_code == 403, denied.text
+        assert denied.json()["error"]["details"]["reason"] == "recent_totp_required"
+        allowed = await client.post(path, headers={**recent_headers, **key}, json=body)
+        assert allowed.status_code == 404, allowed.text
+    assert (
+        await client.get("/api/v1/admin/payments/stuck", headers=headers_without_recent)
+    ).status_code == 200
+    async with UnitOfWork(env.sessions) as uow:
+        row = await uow.session.raw.get_one(AdminUser, actor)
+        row.role = "support"
+    denied = await client.post(
+        paths[0][0],
+        headers={**recent_headers, "Idempotency-Key": str(uuid.uuid4())},
+        json=paths[0][1],
+    )
+    assert denied.status_code == 403, denied.text
 
 
 async def test_absolute_family_expiry_and_access_expiry(admin_env: Environment) -> None:

@@ -69,6 +69,15 @@ EVENT_NOTIFICATION_TYPES: dict[str, str] = {
     "external_payment.confirmed": "external_payment_update",
     "external_payment.contested": "external_payment_update",
     "external_payment.expired": "external_payment_update",
+    "payment.funding_needed": "funding_needed",
+    "payment.funding_reminder": "funding_reminder",
+    "payment.funding_expired": "funding_expired",
+    "payment.booking_funded": "booking_funded",
+    "payment.released": "payment_released",
+    "payment.failed_needs_action": "payment_failed_needs_action",
+    "payment.hold_expiry_warning": "hold_expiry_warning",
+    "payment.refund_issued": "refund_issued",
+    "payment.cancellation_compensation": "cancellation_compensation",
 }
 EVENT_FIELDS: dict[str, frozenset[str]] = {
     "account_approved": frozenset({"user_id", "role", "state", "language"}),
@@ -95,6 +104,20 @@ EVENT_FIELDS: dict[str, frozenset[str]] = {
     "external_payment.confirmed": frozenset({"user_id", "update_kind"}),
     "external_payment.contested": frozenset({"user_id", "update_kind"}),
     "external_payment.expired": frozenset({"user_id", "update_kind"}),
+    **{
+        event: frozenset({"user_id"})
+        for event in (
+            "payment.funding_needed",
+            "payment.funding_reminder",
+            "payment.funding_expired",
+            "payment.booking_funded",
+            "payment.released",
+            "payment.failed_needs_action",
+            "payment.hold_expiry_warning",
+            "payment.refund_issued",
+            "payment.cancellation_compensation",
+        )
+    },
 }
 
 

@@ -110,10 +110,9 @@ def test_future_edges_are_declared_but_not_executable() -> None:
         details = raised.value.details
         assert details["boundary"] == "future_prompt_owned"
         assert details["owner_prompt"] == owner
-    # Prompt 12 made three formerly-future edges executable (request send/close,
-    # record-only booking), so the refusable count drops to the five that remain
-    # owned by Prompts 14-17.
-    assert exercised == 5
+    # Prompt 14 made the booking and cancellation funding edges executable;
+    # only reopening from BOOKED and cancellation from DISPUTED remain refusable.
+    assert exercised == 2
 
 
 def test_prompt_12_edges_are_executable_from_their_declared_state() -> None:
@@ -129,7 +128,10 @@ def test_prompt_12_edges_are_executable_from_their_declared_state() -> None:
 
 
 def test_escrow_acceptance_edge_stays_future_owned() -> None:
-    """``REQUEST_PENDING -> ACCEPTED_AWAITING_FUNDING`` belongs to Prompt 14."""
+    """Preserve the baseline node ID; Prompt 14 now supplies its own executable edge."""
+    edge = edge_for(Transition.ESCROW_ACCEPT, JobStatus.REQUEST_PENDING.value)
+    assert edge.to_status == JobStatus.ACCEPTED_AWAITING_FUNDING.value
+    assert edge.owner_prompt == "14"
     with pytest.raises(InvalidStateTransition) as raised:
         edge_for(Transition.REQUEST_SEND, JobStatus.REQUEST_PENDING.value)
     assert raised.value.details["reason"] == "invalid_state_transition"

@@ -1,0 +1,394 @@
+"""E9 cancellation settlement from captured principal; no new money or inferred pay."""
+
+from __future__ import annotations
+
+import datetime as dt
+import uuid
+from typing import Any
+
+from sqlalchemy import select
+
+from app.core.errors import Conflict, NotFound
+from app.core.uow import TransactionSession
+from app.db.models.jobs import BookingAssignment, Job, JobStatusEvent
+from app.db.models.payments import EscrowTranche
+from app.db.models.work import (
+    ArrivalCheck,
+    HourlySession,
+    HourlySessionEvent,
+    WorkDay,
+    WorkDayEvent,
+)
+from app.modules.jobs.state import JobActorKind, Transition, edge_for, occurrence_key
+from app.modules.payments.funding import audit, cancel_action, notify
+from app.modules.payments.handlers import _release_reservations
+from app.modules.payments.policy import hourly_amount, split
+from app.modules.payments.settlement import capacity, reserve
+from app.modules.work.bootstrap import units
+
+
+async def _honour(
+    session: TransactionSession,
+    assignment: BookingAssignment,
+    *,
+    worker_cancel: bool,
+    now: dt.datetime,
+    start: dt.datetime,
+    settings: Any,
+) -> None:
+    from app.modules.honour.service import apply_event
+    from app.modules.reference.settings_registry import BY_KEY
+
+    class Defaults:
+        async def get(self, key: str) -> Any:
+            return BY_KEY[key].default
+
+    if worker_cancel:
+        await apply_event(
+            session,
+            user_id=assignment.worker_id,
+            role="worker",
+            event_type="worker_cancel",
+            scope_type="assignment",
+            scope_id=str(assignment.id),
+            reason="worker_cancel",
+            actor_type="user",
+            actor_id=assignment.worker_id,
+            now=now,
+            settings=settings or Defaults(),
+            evidence={"assignment_id": str(assignment.id), "cancelled_at": now},
+        )
+    else:
+        window = int(assignment.terms_snapshot.get("cancel_free_window_hours", 12))
+        if now > start - dt.timedelta(hours=window):
+            await apply_event(
+                session,
+                user_id=assignment.employer_id,
+                role="employer",
+                event_type="employer_late_cancel",
+                scope_type="assignment",
+                scope_id=str(assignment.id),
+                reason="employer_late_cancel",
+                actor_type="user",
+                actor_id=assignment.employer_id,
+                now=now,
+                settings=settings or Defaults(),
+                evidence={
+                    "assignment_id": str(assignment.id),
+                    "cancelled_at": now,
+                    "shift_start_at": start,
+                    "free_window_hours": window,
+                },
+            )
+
+
+def _completed(unit: WorkDay | HourlySession) -> bool:
+    if isinstance(unit, WorkDay):
+        return (
+            unit.status in {"APPROVED", "AUTO_APPROVED", "PAID", "WORK_FINISHED"}
+            or unit.work_finished_at is not None
+        )
+    return (
+        unit.status in {"CLOCKED_OUT", "APPROVED", "AUTO_APPROVED", "PAID"}
+        or unit.clock_out_at is not None
+    )
+
+
+def _earned(unit: WorkDay | HourlySession) -> int:
+    if isinstance(unit, WorkDay):
+        if _completed(unit):
+            return unit.agreed_wage_paise
+        return 0
+    if unit.final_amount_paise is not None and unit.status in {"APPROVED", "AUTO_APPROVED", "PAID"}:
+        return unit.final_amount_paise
+    if unit.worked_minutes is not None:
+        return hourly_amount(unit.rate_per_hour_paise, min(unit.worked_minutes, unit.max_minutes))
+    if unit.clock_out_at is not None and unit.clock_in_at is not None:
+        minutes = max(0, int((unit.clock_out_at - unit.clock_in_at).total_seconds() // 60))
+        return hourly_amount(unit.rate_per_hour_paise, min(minutes, unit.max_minutes))
+    return 0
+
+
+async def _arrived(
+    session: TransactionSession, unit: WorkDay | HourlySession, now: dt.datetime
+) -> bool:
+    """Only trusted evidence qualifies for E9's post-arrival compensation."""
+    arrival = unit.worker_arrived_at if isinstance(unit, WorkDay) else unit.clock_in_at
+    if arrival is None or arrival > now:
+        return False
+    if isinstance(unit, WorkDay):
+        if (
+            unit.arrival_confirmed_by in {"employer", "admin"}
+            and unit.arrival_confirmed_at is not None
+            and arrival <= unit.arrival_confirmed_at <= now
+        ):
+            return True
+    else:
+        # Hourly confirmation has no actor column. The employer's auditable
+        # event is distinct from a worker clock-in or platform auto-confirm.
+        confirmation = await session.scalar(
+            select(HourlySessionEvent.id)
+            .where(
+                HourlySessionEvent.session_id == unit.id,
+                HourlySessionEvent.assignment_id == unit.assignment_id,
+                HourlySessionEvent.actor_type.in_(("employer", "admin")),
+                HourlySessionEvent.after_status == "CLOCKED_IN",
+                HourlySessionEvent.created_at >= arrival,
+                HourlySessionEvent.created_at <= now,
+            )
+            .limit(1)
+        )
+        if confirmation is not None:
+            return True
+    # Optional location is useful when present, but its absence never blocks
+    # work or ordinary cancellation. It must belong to this unit/assignment.
+    location = await session.scalar(
+        select(ArrivalCheck.id)
+        .where(
+            ArrivalCheck.assignment_id == unit.assignment_id,
+            ArrivalCheck.work_day_id == unit.id
+            if isinstance(unit, WorkDay)
+            else ArrivalCheck.session_id == unit.id,
+            ArrivalCheck.within_radius.is_(True),
+            ArrivalCheck.captured_at >= unit.scheduled_start_at - dt.timedelta(hours=1),
+            ArrivalCheck.captured_at <= now,
+        )
+        .limit(1)
+    )
+    return location is not None
+
+
+async def cancel_with_settlement(
+    session: TransactionSession,
+    *,
+    job_id: uuid.UUID,
+    actor: uuid.UUID,
+    worker_cancel: bool,
+    reason: str,
+    now: dt.datetime,
+    settings: Any = None,
+) -> dict[str, Any]:
+    job = await session.scalar(select(Job).where(Job.id == job_id).with_for_update())
+    if job is None:
+        raise NotFound()
+    assignment = await session.scalar(
+        select(BookingAssignment)
+        .where(
+            BookingAssignment.job_id == job_id,
+            BookingAssignment.status.in_(("accepted_awaiting_funding", "booked", "in_progress")),
+        )
+        .with_for_update()
+    )
+    if assignment is None or assignment.payment_mode != "ESCROW":
+        raise Conflict(details={"reason": "escrow_assignment_required"})
+    if actor not in ({assignment.worker_id} if worker_cancel else {assignment.employer_id}):
+        raise NotFound()
+    prior = assignment.status
+    work = await units(session, assignment.id)
+    if not work:
+        raise Conflict(details={"reason": "work_rows_missing"})
+    for row in work:
+        model = WorkDay if isinstance(row, WorkDay) else HourlySession
+        await session.scalar(select(model).where(model.id == row.id).with_for_update())
+    start = work[0].scheduled_start_at
+    free_hours = int(assignment.terms_snapshot.get("cancel_free_window_hours", 12))
+    arrived = None
+    for row in reversed(work):
+        if row.status not in {"PAID", "CANCELLED", "DISPUTED"} and await _arrived(
+            session, row, now
+        ):
+            arrived = row
+            break
+    tranches = (
+        (
+            await session.execute(
+                select(EscrowTranche)
+                .where(EscrowTranche.assignment_id == assignment.id)
+                .order_by(EscrowTranche.created_at, EscrowTranche.id)
+                .with_for_update()
+            )
+        )
+        .scalars()
+        .all()
+    )
+    operations: list[uuid.UUID] = []
+    for tranche in tranches:
+        if tranche.kind == "compensation":
+            continue
+        unit = next(
+            (
+                row
+                for row in work
+                if row.id
+                == (tranche.work_day_id if isinstance(row, WorkDay) else tranche.session_id)
+            ),
+            None,
+        )
+        if unit is None:
+            continue
+        if unit.status in {"PAID", "CANCELLED"}:
+            continue
+        if tranche.kind == "topup" and _completed(unit):
+            # Completed work cannot be refunded by a later cancellation; its
+            # optional bonus, if any, remains owned by the work approval flow.
+            continue
+        if unit.status == "DISPUTED" or tranche.status == "ON_HOLD_DISPUTE":
+            continue
+        captured, reserved = await capacity(session, tranche.id)
+        available = captured - reserved
+        if available <= 0:
+            continue
+        earned = _earned(unit) if tranche.kind in {"day", "hourly"} else 0
+        if earned:
+            worker = min(earned, available)
+        elif (
+            not worker_cancel
+            and tranche.kind in {"day", "hourly"}
+            and prior != "accepted_awaiting_funding"
+            and (unit.id == work[0].id or (arrived is not None and unit.id == arrived.id))
+        ):
+            pct = (
+                int(assignment.terms_snapshot.get("cancel_after_arrival_pct", 50))
+                if arrived is not None and unit.id == arrived.id
+                else (
+                    int(assignment.terms_snapshot.get("cancel_late_comp_pct", 25))
+                    if unit.id == work[0].id and now > start - dt.timedelta(hours=free_hours)
+                    else 0
+                )
+            )
+            worker = min(split(tranche.amount_paise, pct)[0], available)
+        else:
+            worker = 0
+        if worker:
+            rows = await reserve(
+                session,
+                tranche_id=tranche.id,
+                kind="RELEASE",
+                amount_paise=worker,
+                occurrence=(
+                    f"compensation:cancel:{assignment.id}:{tranche.id}"
+                    if not earned
+                    else f"cancel:worker:{assignment.id}:{tranche.id}"
+                ),
+                actor_id=actor,
+                now=now,
+            )
+            operations.extend(row.id for row in rows)
+            if not earned:
+                await notify(
+                    session,
+                    "payment.cancellation_compensation",
+                    tranche.id,
+                    assignment.worker_id,
+                    now=now,
+                )
+        refund = available - worker
+        if refund:
+            rows = await reserve(
+                session,
+                tranche_id=tranche.id,
+                kind="REFUND",
+                amount_paise=refund,
+                occurrence=f"cancel:refund:{assignment.id}:{tranche.id}",
+                actor_id=actor,
+                now=now,
+            )
+            operations.extend(row.id for row in rows)
+    for unit in work:
+        if (
+            unit.status not in {"SCHEDULED", "UNFUNDED", "ON_THE_WAY"}
+            or unit.scheduled_end_at <= now
+        ):
+            continue
+        old = unit.status
+        unit.status = "CANCELLED"
+        unit.updated_at = now
+        if isinstance(unit, WorkDay):
+            session.raw.add(
+                WorkDayEvent(
+                    work_day_id=unit.id,
+                    assignment_id=assignment.id,
+                    event_key=f"cancel:{assignment.id}:{unit.id}",
+                    before_status=old,
+                    after_status="CANCELLED",
+                    actor_type="worker" if worker_cancel else "employer",
+                    actor_id=actor,
+                    reason=reason,
+                    created_at=now,
+                )
+            )
+        else:
+            session.raw.add(
+                HourlySessionEvent(
+                    session_id=unit.id,
+                    assignment_id=assignment.id,
+                    event_key=f"cancel:{assignment.id}:{unit.id}",
+                    before_status=old,
+                    after_status="CANCELLED",
+                    actor_type="worker" if worker_cancel else "employer",
+                    actor_id=actor,
+                    reason=reason,
+                    created_at=now,
+                )
+            )
+    assignment.status = "cancelled"
+    assignment.ended_at = now
+    assignment.updated_at = now
+    previous = job.status
+    edge = edge_for(Transition.CANCEL, previous)
+    actor_kind = JobActorKind.WORKER if worker_cancel else JobActorKind.EMPLOYER
+    if actor_kind not in edge.actors:
+        raise Conflict(details={"reason": "cancellation_actor_not_authorized"})
+    job.status = edge.to_status
+    job.cancelled_by = "worker" if worker_cancel else "employer"
+    job.cancel_reason = reason
+    job.cancelled_at = now
+    job.version += 1
+    job.updated_at = now
+    session.raw.add(
+        JobStatusEvent(
+            job_id=job.id,
+            from_status=previous,
+            to_status=edge.to_status,
+            actor_type="worker" if worker_cancel else "employer",
+            actor_id=actor,
+            reason=f"job.cancelled:{reason}",
+            occurrence_key=occurrence_key(Transition.CANCEL, job.id, str(assignment.id)),
+            created_at=now,
+        )
+    )
+    await _release_reservations(session, assignment, now)
+    await cancel_action(session, "FUNDING_WINDOW_EXPIRE", assignment.id, now)
+    await cancel_action(session, "FUNDING_REMINDER", assignment.id, now)
+    for tranche in tranches:
+        for action in (
+            "NEXT_DAY_FUNDING_REMINDER_18",
+            "NEXT_DAY_FUNDING_REMINDER_1930",
+            "NEXT_DAY_FUNDING_EXPIRE",
+            "UNFUNDED_JOB_CANCEL",
+        ):
+            await cancel_action(session, action, tranche.id, now)
+    if prior != "accepted_awaiting_funding":
+        await _honour(
+            session,
+            assignment,
+            worker_cancel=worker_cancel,
+            now=now,
+            start=start,
+            settings=settings,
+        )
+    await audit(
+        session,
+        "payment.cancellation_settlement",
+        assignment.id,
+        actor_id=actor,
+        after={
+            "operations": [str(row) for row in operations],
+            "actor": "worker" if worker_cancel else "employer",
+        },
+    )
+    return {
+        "job": job,
+        "assignment_id": assignment.id,
+        "operations": [str(row) for row in operations],
+    }

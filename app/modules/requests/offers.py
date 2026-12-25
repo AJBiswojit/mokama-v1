@@ -23,6 +23,7 @@ import uuid
 from typing import Any, Final
 
 from app.db.models.jobs import Job
+from app.modules.payments.policy import FINANCIAL_KEYS
 
 #: Version of the snapshot *format*. Bumped only when the shape changes, never
 #: when a value changes: a stored version 1 snapshot stays interpretable.
@@ -113,6 +114,7 @@ def offer_snapshot(
     worker_id: uuid.UUID,
     payment_mode: str,
     now: dt.datetime,
+    financial: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the immutable offered-terms snapshot for one request."""
     slots = shift_slots(job)
@@ -147,6 +149,7 @@ def offer_snapshot(
         "payment_mode": payment_mode,
         "policy_version": POLICY_VERSION,
         "offered_at": now.isoformat(),
+        **(financial or {}),
     }
 
 
@@ -163,7 +166,7 @@ def acceptance_snapshot(
     when the acceptance happened, which request it answered, and the confirmed
     payment mode (which must equal the offered one — checked by the caller).
     """
-    snapshot = {key: offer[key] for key in OFFER_KEYS if key in offer}
+    snapshot = {key: offer[key] for key in OFFER_KEYS | FINANCIAL_KEYS if key in offer}
     snapshot["payment_mode"] = payment_mode
     snapshot["accepted_at"] = accepted_at.isoformat()
     snapshot["request_id"] = str(request_id)

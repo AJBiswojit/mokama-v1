@@ -674,13 +674,13 @@ async def test_unsupported_actions_fail_observably(
     sessionmaker: Any, test_settings: Any, truncate_tables: None, frozen_clock: Any
 ) -> None:
     # Scheduling an unimplemented production action is refused up front.
-    # FUNDING_WINDOW_EXPIRE is owned by Prompt 14 and stays unregistered.
+    # Funding is implemented in Prompt 14; a still-unimplemented type remains blocked.
     async with UnitOfWork(sessionmaker) as uow:
         with pytest.raises(UnsupportedActionError):
             await service.schedule(
                 uow.session,
-                action_type="FUNDING_WINDOW_EXPIRE",
-                entity_type="funding_obligation",
+                action_type="ARRIVAL_AUTO_CONFIRM",
+                entity_type="work_unit",
                 entity_id=uuid.uuid4(),
                 run_at=DUE,
             )
@@ -688,9 +688,9 @@ async def test_unsupported_actions_fail_observably(
     async with UnitOfWork(sessionmaker) as uow:
         inserted = await repository.insert_action(
             uow.session,
-            logical_key="FUNDING_WINDOW_EXPIRE:funding_obligation:x:v1",
-            action_type="FUNDING_WINDOW_EXPIRE",
-            entity_type="funding_obligation",
+            logical_key="ARRIVAL_AUTO_CONFIRM:work_unit:x:v1",
+            action_type="ARRIVAL_AUTO_CONFIRM",
+            entity_type="work_unit",
             entity_id=uuid.uuid4(),
             generation=1,
             run_at=DUE,
@@ -1987,7 +1987,7 @@ async def test_ledger_verify_real_persisted_fixture_evidence(
                         "(assignment_id, work_day_id, kind, amount_paise, status, "
                         " released_to_worker_paise, refunded_to_employer_paise, "
                         " hold_until, funding_deadline, updated_at) "
-                        "VALUES (:a, :w, 'day', :amount, :status, 0, 0, "
+                        "VALUES (:a, :w, 'topup', :amount, :status, 0, 0, "
                         " :hold, :funding, :updated) RETURNING id"
                     ),
                     {
@@ -2103,7 +2103,7 @@ async def test_ledger_verify_real_persisted_fixture_evidence(
     await add_group_with_entries(
         tranche_1,
         assignment,
-        [("ESCROW_HELD", "debit", 50000), ("EMPLOYER_PAID_IN", "credit", 50000)],
+        [("ESCROW_HELD", "credit", 50000), ("EMPLOYER_PAID_IN", "debit", 50000)],
         tag="balanced",
     )
     report = await run_checks()
@@ -2122,7 +2122,7 @@ async def test_ledger_verify_real_persisted_fixture_evidence(
     await add_group_with_entries(
         tranche_3,
         assignment,
-        [("ESCROW_HELD", "debit", 30000), ("EMPLOYER_PAID_IN", "credit", 30000)],
+        [("ESCROW_HELD", "credit", 30000), ("EMPLOYER_PAID_IN", "debit", 30000)],
         tag="mismatch",
     )
     tranche_4 = await add_tranche(  # stuck RELEASING beyond the 30-minute deadline

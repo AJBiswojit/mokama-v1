@@ -17,7 +17,9 @@ from app.db.models.payments import (
     LedgerEntry,
     LedgerGroup,
     PaymentCapture,
+    PaymentEvent,
     PaymentOperation,
+    ProviderCall,
 )
 
 
@@ -26,6 +28,7 @@ class PostingKind(enum.StrEnum):
     RELEASE = "P2"
     PAYOUT = "P3"
     REFUND = "P4"
+    GATEWAY_FEE = "P5"
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,7 +50,7 @@ class ConfirmedEvidence:
 def exact_part_m_lines(
     kind: PostingKind, *, amount_paise: int, fee_paise: int = 0
 ) -> tuple[LedgerLine, ...]:
-    """Return only the four approved Part M/Part F postings."""
+    """Return only the five approved Part M/Part F postings."""
     if type(amount_paise) is not int or amount_paise <= 0:
         raise ValidationFailed(details={"reason": "ledger_amount_must_be_positive_integer_paise"})
     if type(fee_paise) is not int or fee_paise < 0:
@@ -69,7 +72,7 @@ def exact_part_m_lines(
             lines.append(LedgerLine("PLATFORM_FEE", "credit", fee_paise))
         return tuple(lines)
     if fee_paise:
-        raise ValidationFailed(details={"reason": "fee_not_allowed_for_p3_p4"})
+        raise ValidationFailed(details={"reason": "fee_not_allowed_for_p3_p4_p5"})
     if kind is PostingKind.PAYOUT:
         return (
             LedgerLine("WORKER_PAYABLE", "debit", amount_paise),
@@ -79,6 +82,11 @@ def exact_part_m_lines(
         return (
             LedgerLine("ESCROW_HELD", "debit", amount_paise),
             LedgerLine("EMPLOYER_REFUNDED", "credit", amount_paise),
+        )
+    if kind is PostingKind.GATEWAY_FEE:
+        return (
+            LedgerLine("GATEWAY_FEE", "debit", amount_paise),
+            LedgerLine("PLATFORM_FEE_CLEARING", "credit", amount_paise),
         )
     raise ValidationFailed(details={"reason": "unsupported_ledger_mapping"})
 
@@ -95,6 +103,9 @@ async def post_confirmed_group(
     operation_id: uuid.UUID | None = None,
     gross_amount_paise: int | None = None,
     fee_paise: int = 0,
+    phase_evidence: bool = False,
+    exception_capture: bool = False,
+    fee_event: PaymentEvent | None = None,
 ) -> LedgerGroup:
     """Append and post one balanced group after authoritative workflow confirmation.
 
@@ -106,10 +117,10 @@ async def post_confirmed_group(
         raise ValidationFailed(details={"reason": "confirmed_provider_evidence_required"})
     if evidence.confirmed_at.tzinfo is None:
         raise ValidationFailed(details={"reason": "confirmed_timestamp_must_be_aware"})
-    if kind in {PostingKind.CAPTURE, PostingKind.REFUND}:
+    if kind in {PostingKind.CAPTURE, PostingKind.GATEWAY_FEE, PostingKind.REFUND}:
         expected_source = (
             (capture_id is not None and operation_id is None)
-            if kind is PostingKind.CAPTURE
+            if kind in {PostingKind.CAPTURE, PostingKind.GATEWAY_FEE}
             else (operation_id is not None and capture_id is None)
         )
     else:
@@ -127,7 +138,7 @@ async def post_confirmed_group(
     )
     if tranche is None:
         raise Conflict(details={"reason": "escrow_tranche_source_missing"})
-    if kind is PostingKind.CAPTURE:
+    if kind in {PostingKind.CAPTURE, PostingKind.GATEWAY_FEE}:
         capture = await session.scalar(
             select(PaymentCapture)
             .where(
@@ -139,12 +150,48 @@ async def post_confirmed_group(
         )
         if (
             capture is None
-            or capture.disposition != "APPLIED"
+            or (
+                capture.disposition != "APPLIED"
+                and not (
+                    exception_capture
+                    and capture.disposition
+                    in {"AMOUNT_MISMATCH", "LATE_REFUND_REQUIRED", "UNMATCHED"}
+                )
+            )
             or capture.captured_at != evidence.confirmed_at
             or capture.provider_payment_id != evidence.provider_reference
-            or capture.actual_paise != evidence.confirmed_amount_paise
+            or (
+                kind is PostingKind.CAPTURE
+                and capture.actual_paise != evidence.confirmed_amount_paise
+            )
         ):
             raise Conflict(details={"reason": "capture_confirmation_evidence_mismatch"})
+        if kind is PostingKind.GATEWAY_FEE:
+            if fee_event is None or not fee_event.signature_valid:
+                raise Conflict(details={"reason": "gateway_fee_provider_evidence_required"})
+            payload = fee_event.payload
+            payment_id = (
+                payload.get("payment_id")
+                or (payload.get("provider_reference") if payload.get("order_id") else None)
+                or payload.get("operation_key")
+                or fee_event.provider_event_id
+            )
+            try:
+                occurred = dt.datetime.fromisoformat(payload.get("occurred_at", ""))
+            except (TypeError, ValueError):
+                occurred = None
+            if (
+                fee_event.provider != capture.provider
+                or fee_event.event_type != "payment.captured"
+                or payment_id != capture.provider_payment_id
+                or payload.get("amount_paise") != capture.actual_paise
+                or type(payload.get("gateway_fee_paise")) is not int
+                or payload["gateway_fee_paise"] != evidence.confirmed_amount_paise
+                or occurred is None
+                or occurred.tzinfo is None
+                or occurred != evidence.confirmed_at
+            ):
+                raise Conflict(details={"reason": "gateway_fee_provider_evidence_mismatch"})
     else:
         operation = await session.scalar(
             select(PaymentOperation)
@@ -156,10 +203,29 @@ async def post_confirmed_group(
             .with_for_update()
         )
         expected_kind = "REFUND" if kind is PostingKind.REFUND else "RELEASE"
-        if (
-            operation is None
-            or operation.kind != expected_kind
-            or operation.status != "CONFIRMED"
+        if operation is None or operation.kind != expected_kind:
+            raise Conflict(details={"reason": "operation_confirmation_evidence_mismatch"})
+        if phase_evidence and kind is PostingKind.RELEASE:
+            call = await session.scalar(
+                select(ProviderCall).where(ProviderCall.idempotency_ref == operation.operation_key)
+            )
+            if call is None:
+                call = await session.scalar(
+                    select(ProviderCall).where(
+                        ProviderCall.idempotency_ref == f"{operation.operation_key}:P2"
+                    )
+                )
+            response = call.response if call is not None else None
+            if (
+                not response
+                or response.get("confirmed") is not True
+                or response.get("provider_reference") != evidence.provider_reference
+                or response.get("confirmed_amount_paise") != evidence.confirmed_amount_paise
+                or response.get("confirmed_at") != evidence.confirmed_at.isoformat()
+            ):
+                raise Conflict(details={"reason": "operation_confirmation_evidence_mismatch"})
+        elif (
+            operation.status != "CONFIRMED"
             or operation.confirmed_at != evidence.confirmed_at
             or operation.provider_reference != evidence.provider_reference
             or operation.confirmed_amount_paise != evidence.confirmed_amount_paise
@@ -167,10 +233,14 @@ async def post_confirmed_group(
             raise Conflict(details={"reason": "operation_confirmation_evidence_mismatch"})
 
     amount = gross_amount_paise if kind is PostingKind.RELEASE else evidence.confirmed_amount_paise
-    if amount is None or evidence.confirmed_amount_paise != amount:
+    if amount is None or (
+        kind is not PostingKind.GATEWAY_FEE and evidence.confirmed_amount_paise != amount
+    ):
         raise Conflict(details={"reason": "confirmed_amount_does_not_match_posting"})
     if kind is PostingKind.RELEASE and fee_paise != 0:
         raise Conflict(details={"reason": "nonzero_platform_fee_not_enabled"})
+    if kind is PostingKind.GATEWAY_FEE and gross_amount_paise is not None:
+        raise Conflict(details={"reason": "gateway_fee_is_not_wage_principal"})
     lines = exact_part_m_lines(kind, amount_paise=amount, fee_paise=fee_paise)
     if sum(line.amount_paise for line in lines if line.direction == "debit") != sum(
         line.amount_paise for line in lines if line.direction == "credit"
@@ -188,6 +258,7 @@ async def post_confirmed_group(
             or existing.capture_id != expected_capture
             or existing.operation_id != operation_id
             or existing.status != "posted"
+            or existing.phase not in {kind.value, "legacy"}
             or existing.occurred_at != evidence.confirmed_at
         ):
             raise Conflict(details={"reason": "ledger_event_identity_conflict"})
@@ -220,6 +291,7 @@ async def post_confirmed_group(
         capture_id=capture_id,
         operation_id=operation_id,
         operation_event_key=event_key,
+        phase=kind.value,
         currency="INR",
         reason=f"Part M {kind.value} confirmed financial event",
         status="draft",

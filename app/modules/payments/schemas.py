@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -49,6 +49,30 @@ class PaymentListItem(BaseModel):
     amount_paise: int
     currency: Literal["INR"]
     created_at: str
+
+
+class TopupCreate(StrictModel):
+    work_day_id: uuid.UUID | None = None
+    session_id: uuid.UUID | None = None
+    amount_paise: int = Field(gt=0, le=10**11)
+    occurrence: str = Field(min_length=1, max_length=154)
+
+    @field_validator("session_id")
+    @classmethod
+    def exactly_one(cls, value: uuid.UUID | None, info: Any) -> uuid.UUID | None:
+        if (info.data.get("work_day_id") is None) == (value is None):
+            raise ValueError("exactly one work unit is required")
+        return value
+
+
+class ManualFinancial(StrictModel):
+    kind: Literal["release", "refund"]
+    amount_paise: int = Field(gt=0, le=10**11)
+    reason: str = Field(min_length=3, max_length=200)
+
+
+class FinancialRetry(StrictModel):
+    reason: str = Field(min_length=3, max_length=200)
 
 
 class MockPaymentScenario(StrictModel):

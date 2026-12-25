@@ -237,6 +237,7 @@ class SelfManagedContext:
     sessions: Any  # async_sessionmaker[AsyncSession]
     renew: Callable[[], Awaitable[bool]]
     """Bounded fenced lease renewal: True only when this claim is still current."""
+    settings: Any = None
 
     @property
     def state(self) -> dict[str, Any]:
