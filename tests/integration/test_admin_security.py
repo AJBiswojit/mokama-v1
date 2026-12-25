@@ -1147,6 +1147,129 @@ async def _payment_writes_require_current_role_and_recent_authentication(
     assert denied.status_code == 403, denied.text
 
 
+@pytest.mark.parametrize("route", ["manual", "decision", "retry"])
+@pytest.mark.parametrize("change", ["revoked", "stale_totp"])
+async def test_payment_admin_reauth_is_rechecked_inside_the_mutation_transaction(
+    admin_env: Environment, monkeypatch: Any, route: str, change: str
+) -> None:
+    from app.core.idempotency import IdempotencyContext
+
+    env = admin_env
+    actor, _, _ = await env.admin(enrolled=True)
+    auth = await env.direct_session(actor)
+    session_id = env.service.parse(auth["Authorization"].removeprefix("Bearer ")).session
+    target = str(uuid.uuid4())
+    paths = {
+        "manual": (
+            f"/api/v1/admin/payments/tranches/{target}/manual",
+            {"kind": "release", "amount_paise": 1, "reason": "review"},
+        ),
+        "decision": (
+            f"/api/v1/admin/payments/approvals/{target}/approve",
+            {"kind": "release", "amount_paise": 1, "reason": "review"},
+        ),
+        "retry": (f"/api/v1/admin/payments/operations/{target}/retry", {"reason": "review"}),
+    }
+    original = IdempotencyContext.execute
+    changed = False
+
+    async def change_after_outer_authorization(context: Any, **kwargs: Any) -> Any:
+        nonlocal changed
+        if context.route.startswith("admin.payments."):
+            changed = True
+            async with UnitOfWork(env.sessions) as uow:
+                row = await uow.session.raw.get_one(AdminSession, session_id)
+                if change == "revoked":
+                    row.revoked_at = env.clock.now()
+                else:
+                    row.recent_totp_at = env.clock.now() - dt.timedelta(minutes=5)
+        return await original(context, **kwargs)
+
+    monkeypatch.setattr(IdempotencyContext, "execute", change_after_outer_authorization)
+    path, body = paths[route]
+    response = await env.clients[0].post(
+        path, headers={**auth, "Idempotency-Key": str(uuid.uuid4())}, json=body
+    )
+    assert changed
+    if change == "revoked":
+        assert response.status_code == 401, response.text
+    else:
+        assert response.status_code == 403, response.text
+        assert response.json()["error"]["details"]["reason"] == "recent_totp_required"
+
+
+async def test_payment_admin_audit_failure_rolls_back_financial_effects(
+    admin_env: Environment, tmp_path: Any, monkeypatch: Any
+) -> None:
+    from app.core.errors import Conflict
+    from app.db.models.identity import AdminActionApproval
+    from app.db.models.payments import PaymentOperation
+    from app.db.models.trust_ops import OutboxEvent
+    from app.modules.payments import admin as payments_admin
+
+    from tests.integration.test_escrow_lifecycle import booking, capture, ready, settings_for
+
+    env = admin_env
+    settings = settings_for(env.settings, tmp_path)
+    ids = await booking(env.sessions, env.clock, wage=1000)
+    initial = await ready(env.sessions, settings, env.clock, ids)
+    tranche = uuid.UUID(initial["orders"][0]["tranche_id"])
+    await capture(env.sessions, settings, env.clock, ids, tranche, 1000)
+    actor, _, _ = await env.admin(enrolled=True)
+    auth = await env.direct_session(actor)
+
+    def fail_audit(*args: Any, **kwargs: Any) -> None:
+        raise Conflict(details={"reason": "audit_failure_injected"})
+
+    monkeypatch.setattr(payments_admin, "audit", fail_audit)
+    response = await env.clients[0].post(
+        f"/api/v1/admin/payments/tranches/{tranche}/manual",
+        headers={**auth, "Idempotency-Key": str(uuid.uuid4())},
+        json={"kind": "release", "amount_paise": 100, "reason": "rollback evidence"},
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["details"]["reason"] == "audit_failure_injected"
+    async with UnitOfWork(env.sessions) as uow:
+        assert (
+            not (
+                await uow.session.execute(
+                    select(PaymentOperation).where(PaymentOperation.tranche_id == tranche)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert (
+            not (
+                await uow.session.execute(
+                    select(AdminActionApproval).where(AdminActionApproval.target_id == tranche)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert (
+            not (
+                await uow.session.execute(
+                    select(AuditLog).where(AuditLog.action == "payment.operation_reserved")
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert (
+            not (
+                await uow.session.execute(
+                    select(OutboxEvent).where(
+                        OutboxEvent.event_type == "escrow.settlement_requested"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+
 async def test_absolute_family_expiry_and_access_expiry(admin_env: Environment) -> None:
     env = admin_env
     first, second = env.clients

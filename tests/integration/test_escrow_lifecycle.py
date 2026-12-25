@@ -28,7 +28,7 @@ from app.db.models.payments import (
     ProviderCall,
     ReconciliationItem,
 )
-from app.db.models.trust_ops import AuditLog, Notification, ScheduledAction
+from app.db.models.trust_ops import AuditLog, HonourEvent, Notification, ScheduledAction
 from app.db.models.work import ArrivalCheck, HourlySession, HourlySessionEvent, WorkDay
 from app.modules.jobs.schemas import JobCreate
 from app.modules.jobs.service import JobService
@@ -530,7 +530,13 @@ async def test_late_capture_is_independently_refunded(
 
 @pytest.mark.parametrize(
     ("hours", "arrived", "worker_cancel", "expected"),
-    [(20, False, False, 0), (5, False, False, 250), (0, True, False, 500), (5, False, True, 0)],
+    [
+        (20, False, False, 0),
+        (12, False, False, 0),
+        (5, False, False, 250),
+        (0, True, False, 500),
+        (5, False, True, 0),
+    ],
 )
 async def test_e9_cancellation_policy(
     sessionmaker: Any,
@@ -606,6 +612,19 @@ async def test_e9_cancellation_policy(
             sum(row.requested_amount_paise for row in rows if row.kind == "REFUND")
             == 1000 - expected
         )
+        events = (
+            (
+                await uow.session.execute(
+                    select(HonourEvent).where(HonourEvent.assignment_id == ids["assignment"])
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert sum(event.event_type == "employer_late_cancel" for event in events) == int(
+            not worker_cancel and hours < 12
+        )
+        assert sum(event.event_type == "worker_cancel" for event in events) == int(worker_cancel)
 
 
 async def admin_user(sessions: Any, role: str = "super_admin") -> uuid.UUID:
@@ -1110,8 +1129,14 @@ async def test_unknown_release_lookup_keeps_original_reference_until_final_webho
         assert operation.status == "CONFIRMED" and operation.confirmed_amount_paise == 1000
 
 
+@pytest.mark.parametrize("run_cutoff", [True, False])
 async def test_rolling_cutoff_then_24h_cancels_only_remaining_days(
-    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+    sessionmaker: Any,
+    truncate_tables: None,
+    frozen_clock: Any,
+    test_settings: Any,
+    tmp_path: Any,
+    run_cutoff: bool,
 ) -> None:
     settings = settings_for(test_settings, tmp_path)
     ids = await booking(sessionmaker, frozen_clock, days=3, plan="per_day_tranche")
@@ -1131,11 +1156,12 @@ async def test_rolling_cutoff_then_24h_cancels_only_remaining_days(
         cutoff = second.funding_deadline
         second_id = second.id
     frozen_clock.set(cutoff)
-    async with UnitOfWork(sessionmaker) as uow:
-        result = await handlers.rolling(
-            handler_context(uow.session, frozen_clock, "NEXT_DAY_FUNDING_EXPIRE", second_id)
-        )
-        assert result.result == {"status": "UNFUNDED"}
+    if run_cutoff:
+        async with UnitOfWork(sessionmaker) as uow:
+            result = await handlers.rolling(
+                handler_context(uow.session, frozen_clock, "NEXT_DAY_FUNDING_EXPIRE", second_id)
+            )
+            assert result.result == {"status": "UNFUNDED"}
     frozen_clock.advance(seconds=86400)
     async with UnitOfWork(sessionmaker) as uow:
         result = await handlers.rolling(
@@ -1150,6 +1176,21 @@ async def test_rolling_cutoff_then_24h_cancels_only_remaining_days(
         assert prior.status == "WORK_FINISHED"
         assert all(day.status == "CANCELLED" for day in remaining)
         assert job.status == "CANCELLED" and assignment.status == "cancelled"
+        events = (
+            (
+                await uow.session.execute(
+                    select(HonourEvent).where(
+                        HonourEvent.user_id == ids["employer"],
+                        HonourEvent.event_type == "funding_missed",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(events) == 1 and events[0].idempotency_key.startswith(
+            f"funding_missed:funding_obligation:{second_id}:"
+        )
 
 
 async def test_hold_warning_notifies_employer_and_extends_with_provider_cap(
@@ -2116,6 +2157,225 @@ async def _p14_lifecycle_executes_as_restricted_mokama_app(
     finally:
         await runtime.dispose()
         await owner.dispose()
+
+
+@pytest.mark.parametrize("boundary", ["order", "booking"])
+async def test_capture_at_expiry_refunds_even_if_signed_capture_precedes_the_boundary(
+    sessionmaker: Any,
+    truncate_tables: None,
+    frozen_clock: Any,
+    test_settings: Any,
+    tmp_path: Any,
+    boundary: str,
+) -> None:
+    settings = settings_for(test_settings, tmp_path)
+    ids = await booking(sessionmaker, frozen_clock, wage=1000)
+    initial = await ready(sessionmaker, settings, frozen_clock, ids)
+    tranche = uuid.UUID(initial["orders"][0]["tranche_id"])
+    async with UnitOfWork(sessionmaker) as uow:
+        assignment = await uow.session.raw.get_one(BookingAssignment, ids["assignment"])
+        deadline = assignment.booking_deadline
+    if boundary == "booking":
+        frozen_clock.advance(seconds=1800)
+        async with UnitOfWork(sessionmaker) as uow:
+            await handlers.order_expire(
+                handler_context(
+                    uow.session,
+                    frozen_clock,
+                    "TRANCHE_FUNDING_EXPIRE",
+                    uuid.UUID(initial["orders"][0]["order_id"]),
+                )
+            )
+        frozen_clock.set(deadline - dt.timedelta(seconds=60))
+        await ready(sessionmaker, settings, frozen_clock, ids)
+    else:
+        async with UnitOfWork(sessionmaker) as uow:
+            order = await uow.session.raw.get_one(
+                FundingOrder, uuid.UUID(initial["orders"][0]["order_id"])
+            )
+            deadline = order.expires_at
+    frozen_clock.set(deadline)
+    await capture(
+        sessionmaker,
+        settings,
+        frozen_clock,
+        ids,
+        tranche,
+        1000,
+        occurred=deadline - dt.timedelta(seconds=1),
+    )
+    await publish(sessionmaker, settings, frozen_clock)
+    async with UnitOfWork(sessionmaker) as uow:
+        row = (
+            await uow.session.execute(
+                select(PaymentCapture).where(PaymentCapture.tranche_id == tranche)
+            )
+        ).scalar_one()
+        assert row.disposition == "LATE_REFUND_REQUIRED"
+        operation = (
+            await uow.session.execute(
+                select(PaymentOperation).where(PaymentOperation.tranche_id == tranche)
+            )
+        ).scalar_one()
+        assignment = await uow.session.raw.get_one(BookingAssignment, ids["assignment"])
+        assert operation.kind == "REFUND" and operation.requested_amount_paise == 1000
+        assert assignment.status == "accepted_awaiting_funding"
+
+
+@pytest.mark.parametrize("first", ["capture", "expiry"])
+async def test_funding_expiry_and_capture_race_are_serialized_in_postgres(
+    sessionmaker: Any,
+    truncate_tables: None,
+    frozen_clock: Any,
+    test_settings: Any,
+    tmp_path: Any,
+    first: str,
+) -> None:
+    from app.db.models.payments import PaymentEvent
+
+    settings = settings_for(test_settings, tmp_path)
+    ids = await booking(sessionmaker, frozen_clock, wage=1000)
+    initial = await ready(sessionmaker, settings, frozen_clock, ids)
+    tranche = uuid.UUID(initial["orders"][0]["tranche_id"])
+    async with UnitOfWork(sessionmaker) as uow:
+        assignment = await uow.session.raw.get_one(BookingAssignment, ids["assignment"])
+        deadline = assignment.booking_deadline
+    frozen_clock.advance(seconds=1800)
+    async with UnitOfWork(sessionmaker) as uow:
+        await handlers.order_expire(
+            handler_context(
+                uow.session,
+                frozen_clock,
+                "TRANCHE_FUNDING_EXPIRE",
+                uuid.UUID(initial["orders"][0]["order_id"]),
+            )
+        )
+    frozen_clock.set(deadline - dt.timedelta(seconds=60))
+    replacement = await ready(sessionmaker, settings, frozen_clock, ids)
+    async with UnitOfWork(sessionmaker) as uow:
+        order = await uow.session.raw.get_one(
+            FundingOrder, uuid.UUID(replacement["orders"][0]["order_id"])
+        )
+        reference = order.provider_order_id
+    assert reference is not None
+    frozen_clock.set(deadline - dt.timedelta(seconds=1))
+    # The capture is signed before the deadline and durably received, but not
+    # processed until the independent contender is scheduled.
+    await event(
+        sessionmaker,
+        settings,
+        frozen_clock,
+        kind="payment.captured",
+        event_id="race-capture",
+        order_id=reference,
+        payment_id=f"pay:{reference}",
+        provider_account_id=f"account:{ids['worker']}",
+        amount_paise=1000,
+        currency="INR",
+        occurred_at=(deadline - dt.timedelta(seconds=1)).isoformat(),
+    )
+    async with UnitOfWork(sessionmaker) as uow:
+        payment_event = (
+            await uow.session.execute(
+                select(PaymentEvent).where(PaymentEvent.provider_event_id == "race-capture")
+            )
+        ).scalar_one()
+        event_id = payment_event.id
+    held, release = asyncio.Event(), asyncio.Event()
+    holder_pid = 0
+
+    async def holder() -> None:
+        nonlocal holder_pid
+        async with UnitOfWork(sessionmaker) as uow:
+            holder_pid = int(await uow.session.scalar(text("SELECT pg_backend_pid()")))
+            locked = await uow.session.scalar(
+                select(BookingAssignment)
+                .where(BookingAssignment.id == ids["assignment"])
+                .with_for_update()
+            )
+            assert locked is not None and locked.id == ids["assignment"]
+            held.set()
+            await release.wait()
+
+    async def waiters(count: int) -> None:
+        async with asyncio.timeout(5):
+            while True:
+                for task in tasks.values():
+                    if task.done():
+                        result = await task
+                        raise AssertionError(f"contender finished before holder release: {result}")
+                async with UnitOfWork(sessionmaker) as uow:
+                    observed = int(
+                        await uow.session.scalar(
+                            text(
+                                "WITH RECURSIVE waiting(pid) AS ("
+                                "SELECT pid FROM pg_stat_activity WHERE datname=current_database() "
+                                "AND :holder = ANY(pg_blocking_pids(pid)) UNION "
+                                "SELECT activity.pid FROM pg_stat_activity AS activity "
+                                "JOIN waiting ON waiting.pid = ANY(pg_blocking_pids(activity.pid)) "
+                                "WHERE activity.datname=current_database()) "
+                                "SELECT count(*) FROM waiting"
+                            ),
+                            {"holder": holder_pid},
+                        )
+                        or 0
+                    )
+                if observed >= count:
+                    return
+                await asyncio.sleep(0.01)
+
+    async def capture_task() -> str:
+        async with UnitOfWork(sessionmaker) as uow:
+            row = await uow.session.raw.get_one(PaymentEvent, event_id)
+            result = await funding.capture(
+                uow.session,
+                row,
+                now=deadline - dt.timedelta(seconds=1) if first == "capture" else deadline,
+            )
+        return result
+
+    async def expiry_task() -> HandlerResult:
+        async with UnitOfWork(sessionmaker) as uow:
+            result = await handlers.funding_window_expire(
+                handler_context(
+                    uow.session,
+                    SimpleNamespace(now=lambda: deadline),
+                    "FUNDING_WINDOW_EXPIRE",
+                    ids["assignment"],
+                )
+            )
+        return result
+
+    holder_task = asyncio.create_task(holder())
+    await held.wait()
+    tasks: dict[str, asyncio.Task[Any]] = {}
+    try:
+        tasks[first] = asyncio.create_task(capture_task() if first == "capture" else expiry_task())
+        await waiters(1)
+        second = "expiry" if first == "capture" else "capture"
+        tasks[second] = asyncio.create_task(
+            capture_task() if second == "capture" else expiry_task()
+        )
+        await waiters(2)
+    finally:
+        release.set()
+        await holder_task
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+    capture_result = await tasks["capture"]
+    expiry_result = await tasks["expiry"]
+    assert capture_result == ("APPLIED" if first == "capture" else "LATE_REFUND_REQUIRED")
+    assert expiry_result.noop is (first == "capture")
+    frozen_clock.set(deadline)
+    await publish(sessionmaker, settings, frozen_clock)
+    async with UnitOfWork(sessionmaker) as uow:
+        assignment = await uow.session.raw.get_one(BookingAssignment, ids["assignment"])
+        assert assignment.status == ("booked" if first == "capture" else "expired")
+        if first == "expiry":
+            assert (
+                await uow.session.execute(
+                    select(PaymentOperation).where(PaymentOperation.tranche_id == tranche)
+                )
+            ).scalar_one().kind == "REFUND"
 
 
 async def test_release_allocation_posts_p2_but_only_settlement_posts_p3_and_notifies(

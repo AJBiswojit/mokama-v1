@@ -701,11 +701,17 @@ async def capture(session: TransactionSession, event: PaymentEvent, *, now: dt.d
         order.status not in {"READY", "OPEN", "PARTIALLY_CAPTURED"}
         or not account_valid
         or assignment.status not in {"accepted_awaiting_funding", "booked", "in_progress"}
-        or (order.expires_at <= occurred)
-        or (tranche.funding_deadline is not None and tranche.funding_deadline <= occurred)
+        # The signed occurrence cannot revive an order/booking that has already
+        # expired in this transaction, even if its scheduler is late. Conversely,
+        # a backdated event received before expiry must not bypass provider time.
+        or (order.expires_at <= occurred or order.expires_at <= now)
         or (
-            assignment.booking_deadline <= occurred
-            and assignment.status == "accepted_awaiting_funding"
+            tranche.funding_deadline is not None
+            and (tranche.funding_deadline <= occurred or tranche.funding_deadline <= now)
+        )
+        or (
+            assignment.status == "accepted_awaiting_funding"
+            and (assignment.booking_deadline <= occurred or assignment.booking_deadline <= now)
         )
         or tranche.status not in {"PENDING_FUNDING", "FUNDED"}
     ):

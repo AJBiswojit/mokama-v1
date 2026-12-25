@@ -426,6 +426,42 @@ async def schedule_rolling(session: Any, assignment: BookingAssignment, now: dt.
         )
 
 
+async def _mark_rolling_unfunded(
+    ctx: HandlerContext,
+    assignment: BookingAssignment,
+    tranche: EscrowTranche,
+    day: WorkDay,
+    now: dt.datetime,
+) -> None:
+    if tranche.status == "PENDING_FUNDING":
+        from app.modules.payments.tranches import transition
+
+        await transition(ctx.session, tranche, "EXPIRED")
+    if day.status == "UNFUNDED":
+        return
+    previous = day.status
+    day.status = "UNFUNDED"
+    day.updated_at = now
+    ctx.session.raw.add(
+        WorkDayEvent(
+            work_day_id=day.id,
+            assignment_id=assignment.id,
+            event_key=f"rolling-unfunded:{assignment.id}:{day.id}",
+            before_status=previous,
+            after_status="UNFUNDED",
+            actor_type="system",
+            reason="rolling_funding_cutoff",
+            created_at=now,
+        )
+    )
+    await _refund_captured(ctx.session, tranche, now)
+    await _honour(ctx.session, assignment, tranche.id, now, ctx.settings)
+    await notify(
+        ctx.session, "payment.funding_expired", tranche.id, assignment.employer_id, now=now
+    )
+    await notify(ctx.session, "payment.funding_expired", tranche.id, assignment.worker_id, now=now)
+
+
 async def rolling(ctx: HandlerContext) -> HandlerResult:
     try:
         job, assignment, tranche = await lock_tranche(ctx.session, ctx.claim.entity_id)
@@ -452,40 +488,18 @@ async def rolling(ctx: HandlerContext) -> HandlerResult:
     if ctx.claim.action_type == "NEXT_DAY_FUNDING_EXPIRE":
         if tranche.funding_deadline is None or now < tranche.funding_deadline:
             return ctx.noop("deadline_not_reached")
-        if tranche.status == "PENDING_FUNDING":
-            from app.modules.payments.tranches import transition
-
-            await transition(ctx.session, tranche, "EXPIRED")
-        if day.status != "UNFUNDED":
-            previous = day.status
-            day.status = "UNFUNDED"
-            day.updated_at = now
-            ctx.session.raw.add(
-                WorkDayEvent(
-                    work_day_id=day.id,
-                    assignment_id=assignment.id,
-                    event_key=f"rolling-unfunded:{assignment.id}:{day.id}",
-                    before_status=previous,
-                    after_status="UNFUNDED",
-                    actor_type="system",
-                    reason="rolling_funding_cutoff",
-                    created_at=now,
-                )
-            )
-            await _refund_captured(ctx.session, tranche, now)
-            await _honour(ctx.session, assignment, tranche.id, now, ctx.settings)
-            await notify(
-                ctx.session, "payment.funding_expired", tranche.id, assignment.employer_id, now=now
-            )
-            await notify(
-                ctx.session, "payment.funding_expired", tranche.id, assignment.worker_id, now=now
-            )
+        await _mark_rolling_unfunded(ctx, assignment, tranche, day, now)
         return ctx.done(status="UNFUNDED")
     if ctx.claim.action_type == "UNFUNDED_JOB_CANCEL":
         if tranche.funding_deadline is None or now < tranche.funding_deadline + dt.timedelta(
             hours=24
         ):
             return ctx.noop("deadline_not_reached")
+        if day.status in {"SCHEDULED", "UNFUNDED"}:
+            # The 24-hour action must not depend on a prior scheduler claim
+            # having succeeded. Derive the missed obligation under the same
+            # locks; replaying the cutoff remains idempotent.
+            await _mark_rolling_unfunded(ctx, assignment, tranche, day, now)
         if day.status != "UNFUNDED":
             return ctx.noop("state_moved_on")
         affected = (

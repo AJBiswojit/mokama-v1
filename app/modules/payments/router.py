@@ -75,6 +75,7 @@ async def _mutate(
     body: dict[str, Any],
     work: Any,
     status_code: int = 200,
+    admin_principal: Principal | None = None,
 ) -> JSONResponse:
     context = IdempotencyContext(
         key=validate_key(key),
@@ -90,9 +91,21 @@ async def _mutate(
     )
 
     async def operation(session: Any) -> EndpointResult:
-        return EndpointResult(
-            status_code=status_code, body=_jsonable(await work(TransactionSession(session)))
-        )
+        transaction = TransactionSession(session)
+        if admin_principal is not None:
+            from app.modules.admin_auth import repository as admin_repo
+            from app.modules.admin_auth.router import service as admin_auth_service
+
+            # The dependency authenticates before idempotency reservation. Recheck
+            # role and the exact session's recent TOTP under the mutation's locks:
+            # revocation/expiry between those transactions must not reach money.
+            # The shared advisory lock precedes account/session locks, as it does
+            # in administrator role changes and in the financial service itself.
+            await admin_repo.lock_admin_changes(transaction)
+            await admin_auth_service(request).authorize(
+                transaction, admin_principal, PAYMENTS, recent=True
+            )
+        return EndpointResult(status_code=status_code, body=_jsonable(await work(transaction)))
 
     result = await context.execute(
         store=request.app.state.idempotency_store,
@@ -548,6 +561,7 @@ async def admin_manual(
         key=idempotency_key,
         route="admin.payments.manual",
         body={"tranche_id": str(tranche_id), **body.model_dump(mode="json")},
+        admin_principal=principal,
         work=lambda session: manual(
             session,
             tranche_id=tranche_id,
@@ -578,6 +592,7 @@ async def admin_financial_decision(
         key=idempotency_key,
         route="admin.payments.decision",
         body={"approval_id": str(approval_id), "action": action, **body.model_dump(mode="json")},
+        admin_principal=principal,
         work=lambda session: decision(
             session,
             approval_id=approval_id,
@@ -607,6 +622,7 @@ async def admin_retry(
         key=idempotency_key,
         route="admin.payments.retry",
         body={"operation_id": str(operation_id), **body.model_dump(mode="json")},
+        admin_principal=principal,
         work=lambda session: retry(
             session,
             operation_id=operation_id,
