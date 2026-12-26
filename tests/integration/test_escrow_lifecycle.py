@@ -23,12 +23,19 @@ from app.db.models.payments import (
     LedgerGroup,
     PaymentAccount,
     PaymentCapture,
+    PaymentEvent,
     PaymentOperation,
     PaymentProviderAttempt,
     ProviderCall,
     ReconciliationItem,
 )
-from app.db.models.trust_ops import AuditLog, HonourEvent, Notification, ScheduledAction
+from app.db.models.trust_ops import (
+    AuditLog,
+    HonourEvent,
+    Notification,
+    OutboxEvent,
+    ScheduledAction,
+)
 from app.db.models.work import ArrivalCheck, HourlySession, HourlySessionEvent, WorkDay
 from app.modules.jobs.schemas import JobCreate
 from app.modules.jobs.service import JobService
@@ -45,7 +52,7 @@ from app.modules.scheduler.contracts import HandlerResult
 from app.workers.outbox_publisher import OutboxPublisher
 from pydantic import SecretStr
 from sqlalchemy import select, text
-from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.exc import DBAPIError, ProgrammingError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from tests.integration.jobs_support import app_settings, client_for, create_app, headers, job_body
@@ -1895,6 +1902,78 @@ async def test_stuck_payment_queue_and_admin_retry_reuse_the_provider_lookup(
     assert provider_for(settings, frozen_clock).logical_effects == 1
 
 
+async def _p14_rows(session: Any, statement: Any) -> list[Any]:
+    return list((await session.execute(statement)).scalars().all())
+
+
+async def _assert_p14_principal_ledger(
+    session: Any, tranche_id: uuid.UUID, *, captured: int, released: int, refunded: int
+) -> None:
+    captures = await _p14_rows(
+        session, select(PaymentCapture).where(PaymentCapture.tranche_id == tranche_id)
+    )
+    assert len(captures) == 1 and captures[0].disposition == "APPLIED"
+    assert captures[0].actual_paise == captured
+    operations = await _p14_rows(
+        session, select(PaymentOperation).where(PaymentOperation.tranche_id == tranche_id)
+    )
+    assert all(row.capture_id == captures[0].id and row.status == "CONFIRMED" for row in operations)
+    assert {row.kind: row.confirmed_amount_paise for row in operations} == {
+        kind: amount for kind, amount in (("RELEASE", released), ("REFUND", refunded)) if amount
+    }
+    assert len(operations) == sum(bool(amount) for amount in (released, refunded))
+    groups = await _p14_rows(
+        session, select(LedgerGroup).where(LedgerGroup.tranche_id == tranche_id)
+    )
+    expected = {"P1": captured}
+    if released:
+        expected.update(P2=released, P3=released)
+    if refunded:
+        expected["P4"] = refunded
+    assert len(groups) == len(expected) and {group.phase for group in groups} == set(expected)
+    accounts = {
+        "P1": (("EMPLOYER_PAID_IN", "debit"), ("ESCROW_HELD", "credit")),
+        "P2": (("ESCROW_HELD", "debit"), ("WORKER_PAYABLE", "credit")),
+        "P3": (("WORKER_PAYABLE", "debit"), ("WORKER_PAID_OUT", "credit")),
+        "P4": (("ESCROW_HELD", "debit"), ("EMPLOYER_REFUNDED", "credit")),
+    }
+    totals: dict[str, int] = {}
+    for group in groups:
+        assert group.status == "posted" and group.posted_at == group.occurred_at
+        assert group.assignment_id == captures[0].assignment_id
+        if group.phase == "P1":
+            assert group.capture_id == captures[0].id and group.operation_id is None
+        else:
+            kind = "REFUND" if group.phase == "P4" else "RELEASE"
+            assert group.capture_id is None
+            assert group.operation_id == next(row.id for row in operations if row.kind == kind)
+        entries = await _p14_rows(
+            session,
+            select(LedgerEntry)
+            .where(LedgerEntry.entry_group_id == group.id)
+            .order_by(LedgerEntry.line_no),
+        )
+        assert [(row.account, row.direction) for row in entries] == list(accounts[group.phase])
+        assert [row.line_no for row in entries] == [0, 1]
+        assert all(
+            row.tranche_id == tranche_id and row.amount_paise == expected[group.phase]
+            for row in entries
+        )
+        assert sum(row.amount_paise for row in entries if row.direction == "debit") == sum(
+            row.amount_paise for row in entries if row.direction == "credit"
+        )
+        for row in entries:
+            totals[row.account] = totals.get(row.account, 0) + row.amount_paise * (
+                1 if row.direction == "credit" else -1
+            )
+    assert totals["ESCROW_HELD"] == captured - released - refunded
+    assert totals["EMPLOYER_PAID_IN"] == -captured
+    assert totals.get("WORKER_PAID_OUT", 0) == released
+    assert totals.get("EMPLOYER_REFUNDED", 0) == refunded
+    assert totals.get("WORKER_PAYABLE", 0) == 0
+    assert sum(totals.values()) == 0
+
+
 async def _independent_postgres_release_refund_race_never_overspends(
     sessionmaker: Any,
     frozen_clock: Any,
@@ -1907,13 +1986,18 @@ async def _independent_postgres_release_refund_race_never_overspends(
     initial = await ready(sessionmaker, settings, frozen_clock, ids)
     tranche = uuid.UUID(initial["orders"][0]["tranche_id"])
     await capture(sessionmaker, settings, frozen_clock, ids, tranche, 1000)
+    baseline = provider_for(settings, frozen_clock).logical_effects
     held, release = asyncio.Event(), asyncio.Event()
     holder_pid = 0
+    transactions: dict[str, tuple[int, int]] = {}
 
     async def holder() -> None:
         nonlocal holder_pid
         async with UnitOfWork(sessionmaker) as uow:
-            holder_pid = int(await uow.session.scalar(text("SELECT pg_backend_pid()")))
+            holder_pid, xid = (
+                await uow.session.execute(text("SELECT pg_backend_pid(), txid_current()::bigint"))
+            ).one()
+            transactions["holder"] = (holder_pid, xid)
             await uow.session.scalar(
                 select(BookingAssignment)
                 .where(BookingAssignment.id == ids["assignment"])
@@ -1922,35 +2006,43 @@ async def _independent_postgres_release_refund_race_never_overspends(
             held.set()
             await release.wait()
 
-    async def wait_for_waiters(count: int) -> None:
+    async def wait_for_waiters(count: int) -> set[int]:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 10
-        observed = 0
+        observed: set[int] = set()
         while loop.time() < deadline:
             async with UnitOfWork(sessionmaker) as observer:
-                observed = int(
-                    await observer.session.scalar(
-                        text(
-                            "WITH RECURSIVE waiting(pid) AS ("
-                            "SELECT pid FROM pg_stat_activity WHERE datname=current_database() "
-                            "AND :holder = ANY(pg_blocking_pids(pid)) UNION "
-                            "SELECT activity.pid FROM pg_stat_activity AS activity "
-                            "JOIN waiting ON waiting.pid = ANY(pg_blocking_pids(activity.pid)) "
-                            "WHERE activity.datname=current_database()) "
-                            "SELECT count(*) FROM waiting"
-                        ),
-                        {"holder": holder_pid},
+                observed = set(
+                    (
+                        await observer.session.execute(
+                            text(
+                                "WITH RECURSIVE waiting(pid) AS ("
+                                "SELECT pid FROM pg_stat_activity WHERE datname=current_database() "
+                                "AND :holder = ANY(pg_blocking_pids(pid)) UNION "
+                                "SELECT activity.pid FROM pg_stat_activity AS activity "
+                                "JOIN waiting ON waiting.pid = ANY(pg_blocking_pids(activity.pid)) "
+                                "WHERE activity.datname=current_database()) SELECT pid FROM waiting"
+                            ),
+                            {"holder": holder_pid},
+                        )
                     )
-                    or 0
+                    .scalars()
+                    .all()
                 )
-            if observed >= count:
-                return
+            if len(observed) >= count:
+                return observed
             await asyncio.sleep(0.01)
         raise AssertionError(f"expected {count} PostgreSQL lock waiters, observed {observed}")
 
     async def attempt(kind: str, amount: int) -> tuple[str, int] | Conflict:
         try:
             async with UnitOfWork(sessionmaker) as uow:
+                pid, xid = (
+                    await uow.session.execute(
+                        text("SELECT pg_backend_pid(), txid_current()::bigint")
+                    )
+                ).one()
+                transactions.setdefault(kind, (pid, xid))
                 rows = await settlement.reserve(
                     uow.session,
                     tranche_id=tranche,
@@ -1970,31 +2062,133 @@ async def _independent_postgres_release_refund_race_never_overspends(
     first = asyncio.create_task(attempt(first_kind, 700))
     tasks: list[asyncio.Task[tuple[str, int] | Conflict]] = [first]
     try:
-        await wait_for_waiters(1)
+        assert await wait_for_waiters(1) == {transactions[first_kind][0]}
         second = asyncio.create_task(attempt(second_kind, 600))
         tasks.append(second)
-        await wait_for_waiters(2)
+        assert await wait_for_waiters(2) == {
+            transactions[first_kind][0],
+            transactions[second_kind][0],
+        }
     finally:
         release.set()
         await holder_task
         await asyncio.gather(*tasks, return_exceptions=True)
+    assert len({pid for pid, _ in transactions.values()}) == 3
+    assert len({xid for _, xid in transactions.values()}) == 3
     results = await asyncio.gather(*tasks)
     assert results[0] == (first_kind, 700)
     assert isinstance(results[1], Conflict)
     assert results[1].details["reason"] == "capture_capacity_exceeded"
     async with UnitOfWork(sessionmaker) as uow:
         assert await settlement.capacity(uow.session, tranche) == (1000, 700)
-        operations = (
-            (
-                await uow.session.execute(
-                    select(PaymentOperation).where(PaymentOperation.tranche_id == tranche)
-                )
-            )
-            .scalars()
-            .all()
+        operations = await _p14_rows(
+            uow.session, select(PaymentOperation).where(PaymentOperation.tranche_id == tranche)
         )
         assert len(operations) == 1 and operations[0].kind == first_kind
-        assert operations[0].requested_amount_paise == 700
+        operation = operations[0]
+        assert operation.status == "REQUESTED" and operation.requested_amount_paise == 700
+        assert operation.capture_id is not None and operation.confirmed_amount_paise is None
+        capture_id = operation.capture_id
+        assert await settlement.capacity(uow.session, tranche, capture_id) == (1000, 700)
+        call = (
+            await uow.session.execute(
+                select(ProviderCall).where(ProviderCall.idempotency_ref == operation.operation_key)
+            )
+        ).scalar_one()
+        assert call.status == "pending" and call.attempts == 0
+    replay = await attempt(second_kind, 600)
+    assert isinstance(replay, Conflict) and replay.details["reason"] == "capture_capacity_exceeded"
+    await publish(sessionmaker, settings, frozen_clock)
+    async with UnitOfWork(sessionmaker) as uow:
+        operation = await uow.session.raw.get_one(PaymentOperation, operation.id)
+        assert operation.status == "SUBMITTED" and operation.provider_reference
+        assert await settlement.capacity(uow.session, tranche, capture_id) == (1000, 700)
+    await event(
+        sessionmaker,
+        settings,
+        frozen_clock,
+        kind="release.failed" if first_kind == "RELEASE" else "refund.failed",
+        operation_key=operation.operation_key,
+        provider_reference=operation.provider_reference,
+        status="provider_failed",
+    )
+    await publish(sessionmaker, settings, frozen_clock)
+    async with UnitOfWork(sessionmaker) as uow:
+        operation = await uow.session.raw.get_one(PaymentOperation, operation.id)
+        assert operation.status == "UNKNOWN" and operation.confirmed_amount_paise is None
+        assert await settlement.capacity(uow.session, tranche) == (1000, 700)
+        assert await settlement.capacity(uow.session, tranche, capture_id) == (1000, 700)
+        assert (
+            await uow.session.scalar(
+                select(LedgerGroup.id).where(LedgerGroup.operation_id == operation.id)
+            )
+            is None
+        )
+    replay = await attempt(second_kind, 600)
+    assert isinstance(replay, Conflict) and replay.details["reason"] == "capture_capacity_exceeded"
+    final = "release.settled" if first_kind == "RELEASE" else "refund.processed"
+    for suffix in ("final", "duplicate"):
+        await event(
+            sessionmaker,
+            settings,
+            frozen_clock,
+            kind=final,
+            event_id=f"race:{tranche}:{suffix}",
+            operation_key=operation.operation_key,
+            provider_reference=operation.provider_reference,
+            amount_paise=700,
+        )
+        await publish(sessionmaker, settings, frozen_clock)
+    replay = await attempt(second_kind, 600)
+    assert isinstance(replay, Conflict) and replay.details["reason"] == "capture_capacity_exceeded"
+    async with UnitOfWork(sessionmaker) as uow:
+        operation = await uow.session.raw.get_one(PaymentOperation, operation.id)
+        assert operation.status == "CONFIRMED" and operation.confirmed_amount_paise == 700
+        assert operation.confirmed_at is not None and operation.provider_reference
+        assert await settlement.capacity(uow.session, tranche) == (1000, 700)
+        assert await settlement.capacity(uow.session, tranche, capture_id) == (1000, 700)
+        row = await uow.session.raw.get_one(EscrowTranche, tranche)
+        assert (row.released_to_worker_paise, row.refunded_to_employer_paise) == (
+            (700, 0) if first_kind == "RELEASE" else (0, 700)
+        )
+        assert row.status == ("PARTIALLY_RELEASED" if first_kind == "RELEASE" else "FUNDED")
+        assert (
+            len(
+                await _p14_rows(
+                    uow.session,
+                    select(PaymentOperation).where(PaymentOperation.tranche_id == tranche),
+                )
+            )
+            == 1
+        )
+        calls = await _p14_rows(
+            uow.session,
+            select(ProviderCall).where(
+                ProviderCall.tranche_id == tranche, ProviderCall.operation != "create_order"
+            ),
+        )
+        assert len(calls) == 1 and calls[0].status == "succeeded" and calls[0].attempts == 1
+        attempts = await _p14_rows(
+            uow.session,
+            select(PaymentProviderAttempt).where(
+                PaymentProviderAttempt.operation_key == operation.operation_key
+            ),
+        )
+        assert len(attempts) == 1 and attempts[0].provider == "mock"
+        assert (
+            attempts[0].outcome == "accepted"
+            and attempts[0].provider_reference == operation.provider_reference
+        )
+        assert attempts[0].request["kind"] == first_kind
+        assert attempts[0].request["amount_paise"] == 700
+        await _assert_p14_principal_ledger(
+            uow.session,
+            tranche,
+            captured=1000,
+            released=700 if first_kind == "RELEASE" else 0,
+            refunded=700 if first_kind == "REFUND" else 0,
+        )
+    assert provider_for(settings, frozen_clock).logical_effects == baseline + 1
 
 
 async def test_reconciliation_matches_and_reports_amount_and_status_mismatches(
@@ -2204,16 +2398,78 @@ async def _p14_lifecycle_executes_as_restricted_mokama_app(
     test_database_url: str,
 ) -> None:
     settings = settings_for(test_settings, tmp_path)
-    ids = await booking(sessionmaker, frozen_clock, wage=1000)
+    ids = await booking(sessionmaker, frozen_clock, days=2, wage=1000)
     owner, runtime, _ = await _runtime_engine(test_database_url)
     sessions = async_sessionmaker(runtime, expire_on_commit=False, autoflush=False)
     try:
         async with UnitOfWork(sessions) as uow:
-            assert await uow.session.scalar(text("SELECT current_user")) == "mokama_app"
+            assert tuple(
+                (await uow.session.execute(text("SELECT current_user, session_user"))).one()
+            ) == ("mokama_app", "mokama_app")
         initial = await ready(sessions, settings, frozen_clock, ids)
+        assert initial["status"] == "pending" and len(initial["orders"]) == 2
         tranche = uuid.UUID(initial["orders"][0]["tranche_id"])
-        await capture(sessions, settings, frozen_clock, ids, tranche, 1000)
+        split_tranche = uuid.UUID(initial["orders"][1]["tranche_id"])
+        tranche_ids = [tranche, split_tranche]
+        order_ids = [uuid.UUID(row["order_id"]) for row in initial["orders"]]
+        ready_result = await checkout(sessions, frozen_clock, ids)
+        assert ready_result["status"] == "ready"
+        assert {row["order_id"] for row in ready_result["orders"]} == {
+            str(row) for row in order_ids
+        }
+        for tranche_id in tranche_ids:
+            await capture(
+                sessions,
+                settings,
+                frozen_clock,
+                ids,
+                tranche_id,
+                1000,
+                event_id=f"restricted-capture:{tranche_id}",
+            )
+        baseline = provider_for(settings, frozen_clock).logical_effects
         async with UnitOfWork(sessions) as uow:
+            assert (
+                await uow.session.raw.get_one(BookingAssignment, ids["assignment"])
+            ).status == "booked"
+            assert (await uow.session.raw.get_one(Job, ids["job"])).status == "BOOKED"
+            orders = await _p14_rows(
+                uow.session, select(FundingOrder).where(FundingOrder.id.in_(order_ids))
+            )
+            assert len(orders) == 2 and all(
+                row.status == "CAPTURED" and row.provider_order_id and row.expected_paise == 1000
+                for row in orders
+            )
+            captures = await _p14_rows(
+                uow.session,
+                select(PaymentCapture).where(PaymentCapture.tranche_id.in_(tranche_ids)),
+            )
+            assert len(captures) == 2
+            capture_ids = {row.tranche_id: row.id for row in captures}
+            assert all(
+                row.disposition == "APPLIED"
+                and row.actual_paise == 1000
+                and row.provider_payment_id
+                and row.captured_at is not None
+                for row in captures
+            )
+            order_references = {order.id: order.provider_order_id for order in orders}
+            assert all(
+                row.provider_payment_id == f"pay:{order_references[row.funding_order_id]}"
+                for row in captures
+            )
+            for tranche_id, day_id in zip(tranche_ids, ids["days"], strict=True):
+                tranche_row = await uow.session.raw.get_one(EscrowTranche, tranche_id)
+                assert (
+                    tranche_row.assignment_id == ids["assignment"]
+                    and tranche_row.work_day_id == day_id
+                )
+                assert tranche_row.kind == "day" and tranche_row.amount_paise == 1000
+                assert tranche_row.status == "FUNDED" and tranche_row.funded_at is not None
+                assert tranche_row.hold_until is not None
+                assert await settlement.capacity(
+                    uow.session, tranche_id, capture_ids[tranche_id]
+                ) == (1000, 0)
             operation = (
                 await settlement.release_tranche(
                     uow.session,
@@ -2225,36 +2481,268 @@ async def _p14_lifecycle_executes_as_restricted_mokama_app(
                     refund_remainder=False,
                 )
             )[0]
+            split_release = (
+                await settlement.release_tranche(
+                    uow.session,
+                    tranche_id=split_tranche,
+                    worker_amount=700,
+                    reason="restricted split release",
+                    actor=ids["employer"],
+                    now=frozen_clock.now(),
+                    refund_remainder=False,
+                )
+            )[0]
+            split_refund = (
+                await settlement.refund_tranche(
+                    uow.session,
+                    tranche_id=split_tranche,
+                    amount_paise=300,
+                    reason="restricted split refund",
+                    actor=ids["employer"],
+                    now=frozen_clock.now(),
+                )
+            )[0]
+            assert (split_release.kind, split_release.requested_amount_paise) == ("RELEASE", 700)
+            assert (split_refund.kind, split_refund.requested_amount_paise) == ("REFUND", 300)
+            assert split_release.capture_id == split_refund.capture_id == capture_ids[split_tranche]
+            assert operation.capture_id == capture_ids[tranche]
+            assert (
+                len(
+                    {
+                        operation.operation_key,
+                        split_release.operation_key,
+                        split_refund.operation_key,
+                    }
+                )
+                == 3
+            )
+            replay = (
+                await settlement.refund_tranche(
+                    uow.session,
+                    tranche_id=split_tranche,
+                    amount_paise=300,
+                    reason="restricted split refund",
+                    actor=ids["employer"],
+                    now=frozen_clock.now(),
+                )
+            )[0]
+            assert replay.id == split_refund.id
+            assert await settlement.capacity(uow.session, split_tranche) == (1000, 1000)
+        operation_ids = [operation.id, split_release.id, split_refund.id]
         await publish(sessions, settings, frozen_clock)
         async with UnitOfWork(sessions) as uow:
             operation = await uow.session.raw.get_one(PaymentOperation, operation.id)
             assert operation.provider_reference is not None
+            for operation_id in operation_ids:
+                row = await uow.session.raw.get_one(PaymentOperation, operation_id)
+                assert row.status == "SUBMITTED" and row.provider_reference and row.attempts == 1
         await event(
             sessions,
             settings,
             frozen_clock,
-            kind="release.settled",
+            kind="release.allocated",
+            event_id=f"restricted-allocation:{operation.id}",
             operation_key=operation.operation_key,
             provider_reference=operation.provider_reference,
             amount_paise=1000,
         )
         await publish(sessions, settings, frozen_clock)
         async with UnitOfWork(sessions) as uow:
+            operation = await uow.session.raw.get_one(PaymentOperation, operation.id)
+            assert operation.status == "SUBMITTED"
+            assert (
+                await uow.session.raw.get_one(EscrowTranche, tranche)
+            ).released_to_worker_paise == 0
+            phases = await _p14_rows(
+                uow.session,
+                select(LedgerGroup.phase).where(LedgerGroup.operation_id == operation.id),
+            )
+            assert phases == ["P2"]
+        event_ids = [f"restricted-allocation:{operation.id}"]
+        event_ids.extend(f"restricted-capture:{tranche_id}" for tranche_id in tranche_ids)
+        for operation_id in operation_ids:
+            async with UnitOfWork(sessions) as uow:
+                row = await uow.session.raw.get_one(PaymentOperation, operation_id)
+            event_id = f"restricted-final:{operation_id}"
+            event_ids.append(event_id)
+            await event(
+                sessions,
+                settings,
+                frozen_clock,
+                kind="release.settled" if row.kind == "RELEASE" else "refund.processed",
+                event_id=event_id,
+                operation_key=row.operation_key,
+                provider_reference=row.provider_reference,
+                amount_paise=row.requested_amount_paise,
+            )
+            await publish(sessions, settings, frozen_clock)
+        await publish(sessions, settings, frozen_clock)
+        async with UnitOfWork(sessions) as uow:
             assert await uow.session.scalar(text("SELECT current_user")) == "mokama_app"
-            row = await uow.session.raw.get_one(EscrowTranche, tranche)
-            assert row.status == "RELEASED" and row.released_to_worker_paise == 1000
-            attempts = (
-                (
+            assert await uow.session.scalar(text("SELECT session_user")) == "mokama_app"
+            tranche_row = await uow.session.raw.get_one(EscrowTranche, tranche)
+            assert tranche_row.status == "RELEASED" and tranche_row.released_to_worker_paise == 1000
+            assert tranche_row.refunded_to_employer_paise == 0
+            split = await uow.session.raw.get_one(EscrowTranche, split_tranche)
+            assert split.status == "PARTIALLY_RELEASED"
+            assert (split.released_to_worker_paise, split.refunded_to_employer_paise) == (700, 300)
+            assert await settlement.capacity(uow.session, tranche) == (1000, 1000)
+            assert await settlement.capacity(uow.session, split_tranche) == (1000, 1000)
+            for operation_id in operation_ids:
+                row = await uow.session.raw.get_one(PaymentOperation, operation_id)
+                assert row.status == "CONFIRMED" and row.provider == "mock"
+                assert row.confirmed_amount_paise == row.requested_amount_paise
+                assert row.confirmed_at is not None and row.provider_reference
+                call = (
                     await uow.session.execute(
-                        select(PaymentProviderAttempt).where(
-                            PaymentProviderAttempt.operation_key == operation.operation_key
+                        select(ProviderCall).where(
+                            ProviderCall.idempotency_ref == row.operation_key
                         )
                     )
+                ).scalar_one()
+                assert call.status == "succeeded" and call.attempts == 1
+                assert call.response["economic_movement_confirmed"] is True
+                assert call.response["confirmed_amount_paise"] == row.confirmed_amount_paise
+                attempts = await _p14_rows(
+                    uow.session,
+                    select(PaymentProviderAttempt).where(
+                        PaymentProviderAttempt.operation_key == row.operation_key
+                    ),
                 )
-                .scalars()
-                .all()
+                assert len(attempts) == 1 and attempts[0].provider == "mock"
+                assert attempts[0].outcome == "accepted" and attempts[0].attempt_no == 1
+                assert attempts[0].provider_reference == row.provider_reference
+                assert attempts[0].request["kind"] == row.kind
+                assert attempts[0].request["amount_paise"] == row.confirmed_amount_paise
+            for order_id in order_ids:
+                call = (
+                    await uow.session.execute(
+                        select(ProviderCall).where(
+                            ProviderCall.idempotency_ref == f"checkout:{order_id}"
+                        )
+                    )
+                ).scalar_one()
+                assert (
+                    call.operation == "create_order"
+                    and call.status == "succeeded"
+                    and call.attempts == 1
+                )
+                attempt_row = (
+                    await uow.session.execute(
+                        select(PaymentProviderAttempt).where(
+                            PaymentProviderAttempt.operation_key == call.idempotency_ref
+                        )
+                    )
+                ).scalar_one()
+                assert attempt_row.provider == "mock" and attempt_row.outcome == "accepted"
+            events = await _p14_rows(
+                uow.session,
+                select(PaymentEvent).where(PaymentEvent.provider_event_id.in_(event_ids)),
             )
-            assert len(attempts) == 1 and attempts[0].provider == "mock"
+            assert len(events) == 6 and all(
+                row.status == "processed" and row.signature_valid and row.fencing_token >= 1
+                for row in events
+            )
+            await _assert_p14_principal_ledger(
+                uow.session, tranche, captured=1000, released=1000, refunded=0
+            )
+            await _assert_p14_principal_ledger(
+                uow.session, split_tranche, captured=1000, released=700, refunded=300
+            )
+            actions = await _p14_rows(
+                uow.session,
+                select(ScheduledAction).where(
+                    ScheduledAction.entity_id.in_([*order_ids, *tranche_ids]),
+                    ScheduledAction.action_type.in_(
+                        ("TRANCHE_FUNDING_EXPIRE", "HOLD_EXPIRY_WARNING", "TRANCHE_STUCK_CHECK")
+                    ),
+                ),
+            )
+            assert {(row.action_type, row.entity_id, row.status) for row in actions} == {
+                *(("TRANCHE_FUNDING_EXPIRE", row, "cancelled") for row in order_ids),
+                *(("HOLD_EXPIRY_WARNING", row, "pending") for row in tranche_ids),
+                *(("TRANCHE_STUCK_CHECK", row, "pending") for row in tranche_ids),
+            }
+            assert len(actions) == 6
+            outbox = await _p14_rows(
+                uow.session,
+                select(OutboxEvent).where(
+                    OutboxEvent.aggregate_id.in_(
+                        [
+                            *order_ids,
+                            *tranche_ids,
+                            *capture_ids.values(),
+                            *operation_ids,
+                            *(row.id for row in events),
+                        ]
+                    ),
+                    OutboxEvent.event_type.in_(
+                        (
+                            "escrow.checkout_requested",
+                            "escrow.provider_capture_record",
+                            "escrow.settlement_requested",
+                            "escrow.provider_settlement_record",
+                            "escrow.webhook",
+                            "payment.released",
+                            "payment.refund_issued",
+                        )
+                    ),
+                ),
+            )
+            assert {(row.event_type, row.aggregate_id) for row in outbox} >= {
+                *(("escrow.checkout_requested", row) for row in order_ids),
+                *(("escrow.provider_capture_record", row) for row in capture_ids.values()),
+                *(("escrow.settlement_requested", row) for row in operation_ids),
+                *(("escrow.provider_settlement_record", row) for row in operation_ids),
+                *(("escrow.webhook", row.id) for row in events),
+                (("payment.released", operation.id)),
+                (("payment.released", split_release.id)),
+                (("payment.refund_issued", split_refund.id)),
+            }
+            assert all(row.status == "processed" and row.published_at is not None for row in outbox)
+            outbox_id = next(
+                row.id for row in outbox if row.event_type == "escrow.checkout_requested"
+            )
+            audit = await _p14_rows(
+                uow.session,
+                select(AuditLog).where(
+                    AuditLog.entity_id.in_([*order_ids, *tranche_ids, *operation_ids])
+                ),
+            )
+            assert {(row.action, row.entity_id) for row in audit} >= {
+                *(("payment.checkout_created", row) for row in order_ids),
+                *(("payment.tranche_transition", row) for row in tranche_ids),
+                *(("payment.operation_reserved", row) for row in operation_ids),
+            }
+            assert all(
+                row.actor_id == ids["employer"] and row.actor_type == "user"
+                for row in audit
+                if row.action == "payment.operation_reserved"
+            )
+            transitions = {
+                (row.before["status"], row.after["status"])
+                for row in audit
+                if row.action == "payment.tranche_transition"
+            }
+            assert transitions >= {
+                ("PENDING_FUNDING", "FUNDED"),
+                ("FUNDED", "RELEASING"),
+                ("RELEASING", "RELEASED"),
+            }
+            assert any(after == "PARTIALLY_RELEASED" for _, after in transitions)
+            audit_id = next(row.id for row in audit if row.action == "payment.checkout_created")
+            group = (
+                await uow.session.execute(
+                    select(LedgerGroup).where(
+                        LedgerGroup.operation_id == operation.id, LedgerGroup.phase == "P2"
+                    )
+                )
+            ).scalar_one()
+            group_id = group.id
+            entry_id = await uow.session.scalar(
+                select(LedgerEntry.id).where(LedgerEntry.entry_group_id == group_id).limit(1)
+            )
+            assert entry_id is not None
             assert (
                 await uow.session.scalar(
                     text(
@@ -2294,11 +2782,115 @@ async def _p14_lifecycle_executes_as_restricted_mokama_app(
                 )
                 is False
             )
+            for table, column, allowed in (
+                ("funding_orders", "status", True),
+                ("funding_orders", "expected_paise", False),
+                ("payment_captures", "disposition", True),
+                ("payment_captures", "actual_paise", False),
+                ("payment_operations", "status", True),
+                ("payment_operations", "operation_key", False),
+                ("payment_events", "payload", False),
+                ("provider_calls", "status", True),
+                ("provider_calls", "request", False),
+                ("outbox_events", "status", True),
+                ("outbox_events", "fencing_token", True),
+                ("outbox_events", "event_key", False),
+            ):
+                assert (
+                    await uow.session.scalar(
+                        text(
+                            "SELECT has_column_privilege(current_user, :table, :column, 'UPDATE')"
+                        ),
+                        {"table": table, "column": column},
+                    )
+                    is allowed
+                )
+            for table in (
+                "funding_orders",
+                "payment_captures",
+                "payment_operations",
+                "payment_events",
+                "provider_calls",
+                "audit_log",
+                "outbox_events",
+            ):
+                assert (
+                    await uow.session.scalar(
+                        text("SELECT has_table_privilege(current_user, :table, 'DELETE')"),
+                        {"table": table},
+                    )
+                    is False
+                )
+            assert (
+                await uow.session.scalar(
+                    text("SELECT has_table_privilege(current_user, 'audit_log', 'UPDATE')")
+                )
+                is False
+            )
         with pytest.raises(ProgrammingError):
             async with UnitOfWork(sessions) as uow:
                 await uow.session.execute(
                     text("UPDATE payment_provider_attempts SET outcome='changed'")
                 )
+        permission_denials = (
+            ("UPDATE funding_orders SET expected_paise=1 WHERE id=:id", order_ids[0]),
+            ("DELETE FROM funding_orders WHERE id=:id", order_ids[0]),
+            ("UPDATE payment_captures SET actual_paise=1 WHERE id=:id", capture_ids[tranche]),
+            ("DELETE FROM payment_captures WHERE id=:id", capture_ids[tranche]),
+            ("UPDATE payment_operations SET operation_key='x' WHERE id=:id", operation.id),
+            ("UPDATE payment_operations SET requested_amount_paise=1 WHERE id=:id", operation.id),
+            ("DELETE FROM payment_operations WHERE id=:id", operation.id),
+            ("UPDATE payment_events SET payload='{}' WHERE id=:id", events[0].id),
+            ("DELETE FROM payment_events WHERE id=:id", events[0].id),
+            (
+                "UPDATE provider_calls SET request='{}' WHERE idempotency_ref=:id",
+                operation.operation_key,
+            ),
+            ("DELETE FROM provider_calls WHERE idempotency_ref=:id", operation.operation_key),
+            (
+                "DELETE FROM payment_provider_attempts WHERE operation_key=:id",
+                operation.operation_key,
+            ),
+            ("UPDATE ledger_entries SET amount_paise=1 WHERE id=:id", entry_id),
+            ("DELETE FROM ledger_entries WHERE id=:id", entry_id),
+            ("UPDATE audit_log SET action='x' WHERE id=:id", audit_id),
+            ("DELETE FROM audit_log WHERE id=:id", audit_id),
+            ("UPDATE outbox_events SET event_key='x' WHERE id=:id", outbox_id),
+            ("DELETE FROM outbox_events WHERE id=:id", outbox_id),
+        )
+        trigger_denials = (
+            (
+                "UPDATE ledger_groups SET reason='x' WHERE id=:id",
+                group_id,
+                "posted ledger groups are immutable",
+            ),
+            ("DELETE FROM ledger_groups WHERE id=:id", group_id, "ledger groups cannot be deleted"),
+            (
+                "UPDATE escrow_tranches SET amount_paise=1 WHERE id=:id",
+                tranche,
+                "escrow tranche agreed terms are immutable",
+            ),
+            (
+                "DELETE FROM escrow_tranches WHERE id=:id",
+                tranche,
+                "escrow tranche records cannot be deleted",
+            ),
+        )
+        for statement, row_id, message, sqlstate in (
+            *(
+                (statement, row_id, "permission denied", "42501")
+                for statement, row_id in permission_denials
+            ),
+            *(
+                (statement, row_id, message, "55000")
+                for statement, row_id, message in trigger_denials
+            ),
+        ):
+            with pytest.raises(DBAPIError, match=message) as denied:
+                async with UnitOfWork(sessions) as uow:
+                    await uow.session.execute(text(statement), {"id": row_id})
+            assert getattr(denied.value.orig, "sqlstate", None) == sqlstate
+        assert provider_for(settings, frozen_clock).logical_effects == baseline + 3
     finally:
         await runtime.dispose()
         await owner.dispose()
