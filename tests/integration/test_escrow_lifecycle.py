@@ -529,13 +529,15 @@ async def test_late_capture_is_independently_refunded(
 
 
 @pytest.mark.parametrize(
-    ("hours", "arrived", "worker_cancel", "expected"),
+    ("seconds_before", "arrived", "worker_cancel", "expected"),
     [
-        (20, False, False, 0),
-        (12, False, False, 0),
-        (5, False, False, 250),
-        (0, True, False, 500),
-        (5, False, True, 0),
+        pytest.param(20 * 3600, False, False, 0, id="20-False-False-0"),
+        pytest.param(12 * 3600 + 1, False, False, 0, id="12h-plus-1s"),
+        pytest.param(12 * 3600, False, False, 250, id="12-False-False-250"),
+        pytest.param(12 * 3600 - 1, False, False, 250, id="12h-minus-1s"),
+        pytest.param(5 * 3600, False, False, 250, id="5-False-False-250"),
+        pytest.param(0, True, False, 500, id="0-True-False-500"),
+        pytest.param(5 * 3600, False, True, 0, id="5-False-True-0"),
     ],
 )
 async def test_e9_cancellation_policy(
@@ -544,7 +546,7 @@ async def test_e9_cancellation_policy(
     frozen_clock: Any,
     test_settings: Any,
     tmp_path: Any,
-    hours: int,
+    seconds_before: int,
     arrived: bool,
     worker_cancel: bool,
     expected: int,
@@ -555,7 +557,8 @@ async def test_e9_cancellation_policy(
     tranche = uuid.UUID(initial["orders"][0]["tranche_id"])
     await capture(sessionmaker, settings, frozen_clock, ids, tranche, 1000)
     shift = dt.datetime(2026, 12, 20, 3, 30, tzinfo=dt.UTC)
-    frozen_clock.set(shift - dt.timedelta(hours=hours))
+    frozen_clock.set(shift - dt.timedelta(seconds=seconds_before))
+    assert (shift - frozen_clock.now()).total_seconds() == seconds_before
     from app.modules.payments.cancellation import _arrived, cancel_with_settlement
 
     if arrived:
@@ -612,6 +615,9 @@ async def test_e9_cancellation_policy(
             sum(row.requested_amount_paise for row in rows if row.kind == "REFUND")
             == 1000 - expected
         )
+        assert sum(row.requested_amount_paise for row in rows) == 1000
+        assert all(row.status == "REQUESTED" and row.confirmed_amount_paise is None for row in rows)
+        assert await settlement.capacity(uow.session, tranche) == (1000, 1000)
         events = (
             (
                 await uow.session.execute(
@@ -621,10 +627,149 @@ async def test_e9_cancellation_policy(
             .scalars()
             .all()
         )
-        assert sum(event.event_type == "employer_late_cancel" for event in events) == int(
-            not worker_cancel and hours < 12
+        late = [event for event in events if event.event_type == "employer_late_cancel"]
+        assert len(late) == int(not worker_cancel and seconds_before < 12 * 3600)
+        assert all(event.effective_delta == -3 for event in late)
+        worker_events = [event for event in events if event.event_type == "worker_cancel"]
+        assert len(worker_events) == int(worker_cancel)
+        assert all(event.effective_delta == -6 for event in worker_events)
+    await _confirm_cancellation_operations(
+        sessionmaker, settings, frozen_clock, ids["assignment"], 1000
+    )
+    async with UnitOfWork(sessionmaker) as uow:
+        row = await uow.session.raw.get_one(EscrowTranche, tranche)
+        assert (row.released_to_worker_paise, row.refunded_to_employer_paise) == (
+            expected,
+            1000 - expected,
         )
-        assert sum(event.event_type == "worker_cancel" for event in events) == int(worker_cancel)
+        assert await settlement.capacity(uow.session, tranche) == (1000, 1000)
+
+
+async def _confirm_cancellation_operations(
+    sessions: Any, settings: Any, clock: Any, assignment: uuid.UUID, principal: int
+) -> list[PaymentOperation]:
+    await publish(sessions, settings, clock)
+    async with UnitOfWork(sessions) as uow:
+        operations: list[PaymentOperation] = (
+            (
+                await uow.session.execute(
+                    select(PaymentOperation).where(PaymentOperation.assignment_id == assignment)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert operations and all(
+            row.status == "SUBMITTED" and row.provider_reference for row in operations
+        )
+        pending = [
+            (row.kind, row.operation_key, row.provider_reference, row.requested_amount_paise)
+            for row in operations
+        ]
+    for kind, key, reference, amount in pending:
+        await event(
+            sessions,
+            settings,
+            clock,
+            kind="release.settled" if kind == "RELEASE" else "refund.processed",
+            operation_key=key,
+            provider_reference=reference,
+            amount_paise=amount,
+        )
+        await publish(sessions, settings, clock)
+    async with UnitOfWork(sessions) as uow:
+        operations = (
+            (
+                await uow.session.execute(
+                    select(PaymentOperation).where(PaymentOperation.assignment_id == assignment)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert all(
+            row.status == "CONFIRMED" and row.confirmed_amount_paise == row.requested_amount_paise
+            for row in operations
+        )
+        captures = (
+            (
+                await uow.session.execute(
+                    select(PaymentCapture).where(
+                        PaymentCapture.assignment_id == assignment,
+                        PaymentCapture.disposition == "APPLIED",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert sum(row.actual_paise for row in captures) == principal
+        assert sum(row.confirmed_amount_paise or 0 for row in operations) == principal
+        groups = (
+            (
+                await uow.session.execute(
+                    select(LedgerGroup).where(LedgerGroup.assignment_id == assignment)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert groups
+        for group in groups:
+            entries = (
+                (
+                    await uow.session.execute(
+                        select(LedgerEntry).where(LedgerEntry.entry_group_id == group.id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert sum(row.amount_paise for row in entries if row.direction == "debit") == sum(
+                row.amount_paise for row in entries if row.direction == "credit"
+            )
+    return operations
+
+
+async def test_cancellation_preserves_completed_prior_day_wage(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    settings = settings_for(test_settings, tmp_path)
+    ids = await booking(sessionmaker, frozen_clock, wage=1000, days=2)
+    initial = await ready(sessionmaker, settings, frozen_clock, ids)
+    tranches = [uuid.UUID(order["tranche_id"]) for order in initial["orders"]]
+    for tranche in tranches:
+        await capture(sessionmaker, settings, frozen_clock, ids, tranche, 1000)
+    async with UnitOfWork(sessionmaker) as uow:
+        prior = await uow.session.raw.get_one(WorkDay, ids["days"][0])
+        prior.status = "WORK_FINISHED"
+        prior.work_finished_at = prior.scheduled_end_at
+        shift = (await uow.session.raw.get_one(WorkDay, ids["days"][1])).scheduled_start_at
+    frozen_clock.set(shift - dt.timedelta(hours=12))
+    from app.modules.payments.cancellation import cancel_with_settlement
+
+    async with UnitOfWork(sessionmaker) as uow:
+        await cancel_with_settlement(
+            uow.session,
+            job_id=ids["job"],
+            actor=ids["employer"],
+            worker_cancel=False,
+            reason="other",
+            now=frozen_clock.now(),
+            settings=SettingsStub(),
+        )
+    operations = await _confirm_cancellation_operations(
+        sessionmaker, settings, frozen_clock, ids["assignment"], 2000
+    )
+    by_tranche: dict[uuid.UUID, dict[str, int]] = {}
+    for operation in operations:
+        by_tranche.setdefault(operation.tranche_id, {})[operation.kind] = (
+            operation.confirmed_amount_paise or 0
+        )
+    assert by_tranche == {tranches[0]: {"RELEASE": 1000}, tranches[1]: {"REFUND": 1000}}
+    async with UnitOfWork(sessionmaker) as uow:
+        assert (await uow.session.raw.get_one(WorkDay, ids["days"][0])).status == "WORK_FINISHED"
+        assert (await uow.session.raw.get_one(WorkDay, ids["days"][1])).status == "CANCELLED"
 
 
 async def admin_user(sessions: Any, role: str = "super_admin") -> uuid.UUID:

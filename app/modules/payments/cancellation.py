@@ -60,6 +60,7 @@ async def _honour(
         )
     else:
         window = int(assignment.terms_snapshot.get("cancel_free_window_hours", 12))
+        # E9 compensation includes equality; the employer Honour penalty does not.
         if now > start - dt.timedelta(hours=window):
             await apply_event(
                 session,
@@ -252,7 +253,7 @@ async def cancel_with_settlement(
                 if arrived is not None and unit.id == arrived.id
                 else (
                     int(assignment.terms_snapshot.get("cancel_late_comp_pct", 25))
-                    if unit.id == work[0].id and now > start - dt.timedelta(hours=free_hours)
+                    if unit.id == work[0].id and now >= start - dt.timedelta(hours=free_hours)
                     else 0
                 )
             )

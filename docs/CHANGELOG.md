@@ -8,6 +8,7 @@
 - Work/dispute settlement state follows confirmed operations only; compensation is carved from the base capture, and mock crash/outage recovery reuses the same operation key after provider status lookup.
 - P2 allocation and P3 payout are independently evidenced; funding/order expiry, stuck admin retry and reconciliation mismatch scenarios are covered with PostgreSQL and the mock provider. Financial admin writes reauthorize the exact session and recent TOTP inside the mutation transaction; E9 post-arrival compensation requires trusted arrival evidence, not a platform auto-confirm marker.
 - Funding/order/booking deadlines are enforced at capture processing as well as at provider occurrence time; a late capture cannot revive an expired window. The 24-hour rolling cancellation also derives an unresolved cutoff if its earlier timer did not run; both paths preserve one Honour event for the missed obligation.
+- E9 cancellation compensation includes exactly 12 hours before start; employer Honour remains strictly under 12 hours. Boundary regressions confirm 12h±1s, confirmed principal conservation and protection of prior earned wages.
 - Work/dispute integration points remain explicitly owned by Prompts 15–17; no live provider or fee policy is enabled.
 
 ## Prompt 12 — requests and booking (2026-12-12)
