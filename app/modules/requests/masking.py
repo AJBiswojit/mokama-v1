@@ -108,6 +108,16 @@ def offer_view(offer: dict[str, Any] | None, *, payment_mode: str | None) -> dic
         "funding_plan",
         "policy_version",
         "offered_at",
+        "funding_plan_effective",
+        "worker_commission_bps",
+        "platform_fee_bps",
+        "platform_fee_payer",
+        "gateway_fee_payer",
+        "cancel_free_window_hours",
+        "cancel_late_comp_pct",
+        "cancel_after_arrival_pct",
+        "funding_window_seconds",
+        "funding_cutoff_before_start_seconds",
     )
     view = {key: offer.get(key) for key in allowed}
     view["payment_mode"] = payment_mode
@@ -129,7 +139,9 @@ def assignment_view(
         "payment_mode": payment_mode,
         "accepted_at": _iso(accepted_at),
         "booking_mode": "RECORD_ONLY" if payment_mode == "RECORD_ONLY" else "ESCROW",
-        "funded": False if payment_mode == "ESCROW" else None,
+        "funded": assignment_status in {"booked", "in_progress", "completed"}
+        if payment_mode == "ESCROW"
+        else None,
         "wage_per_day_paise": terms.get("wage_per_day_paise"),
         "rate_per_hour_paise": terms.get("rate_per_hour_paise"),
         "max_minutes": terms.get("max_minutes"),

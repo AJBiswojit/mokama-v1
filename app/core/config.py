@@ -187,6 +187,7 @@ class Settings(BaseSettings):
     # --- Payments ----------------------------------------------------------
     payment_mode: PaymentMode = PaymentMode.MOCK
     payment_provider: str = "mock"
+    mock_payment_state_path: str | None = None
 
     # --- Storage -----------------------------------------------------------
     storage_backend: StorageBackend = StorageBackend.LOCAL

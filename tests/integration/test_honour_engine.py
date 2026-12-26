@@ -1096,6 +1096,26 @@ async def test_employer_late_cancel_window(sessionmaker: Any, truncate_tables: N
         employer_id=employer,
         accepted_at=NOW - dt.timedelta(hours=30),
     )
+    # Twelve hours or more before start is not a late cancellation for Honour.
+    # Use the same scope as the evidence so the boundary itself is evaluated.
+    for seconds in (12 * 3600, 12 * 3600 + 1):
+        with pytest.raises(ValidationFailed) as exc:
+            await apply(
+                sessionmaker,
+                user_id=employer,
+                role="employer",
+                event_type=HonourEventType.EMPLOYER_LATE_CANCEL,
+                scope_type="assignment",
+                scope_id=str(assignment),
+                now=NOW,
+                evidence={
+                    "assignment_id": str(assignment),
+                    "cancelled_at": NOW.isoformat(),
+                    "shift_start_at": (NOW + dt.timedelta(seconds=seconds)).isoformat(),
+                },
+            )
+        assert exc.value.details["reason"] == "cancellation_not_late"
+
     shift_start = NOW + dt.timedelta(hours=6)
     applied = await apply(
         sessionmaker,
@@ -1111,24 +1131,7 @@ async def test_employer_late_cancel_window(sessionmaker: Any, truncate_tables: N
             "shift_start_at": shift_start.isoformat(),
         },
     )
-    assert applied.requested_delta == -3
-
-    # Twelve hours or more before start is not a late cancellation.
-    with pytest.raises(ValidationFailed):
-        await apply(
-            sessionmaker,
-            user_id=employer,
-            role="employer",
-            event_type=HonourEventType.EMPLOYER_LATE_CANCEL,
-            scope_type="assignment",
-            scope_id=str(uuid.uuid4()),
-            now=NOW,
-            evidence={
-                "assignment_id": str(assignment),
-                "cancelled_at": NOW.isoformat(),
-                "shift_start_at": (NOW + dt.timedelta(hours=12)).isoformat(),
-            },
-        )
+    assert applied.requested_delta == applied.effective_delta == -3
 
 
 async def test_dispute_event_matrix(sessionmaker: Any, truncate_tables: None) -> None:

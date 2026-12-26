@@ -82,7 +82,11 @@ def service_for(
     clock: Any, *, payment_mode: str = "RECORD_ONLY", **overrides: Any
 ) -> RequestService:
     return RequestService(
-        None, clock, SettingsStub(**overrides), deployment_payment_mode=payment_mode
+        None,
+        clock,
+        SettingsStub(**overrides),
+        deployment_payment_mode=payment_mode,
+        mock_allowed=True,
     )
 
 

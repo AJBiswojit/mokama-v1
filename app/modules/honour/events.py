@@ -272,12 +272,13 @@ class EmployerOnTimeEvidence(AssignmentEvidence):
 
 
 class FundingMissedEvidence(AssignmentEvidence):
-    pass
+    obligation_id: uuid.UUID | None = None
 
 
 class EmployerLateCancelEvidence(AssignmentEvidence):
     cancelled_at: dt.datetime
     shift_start_at: dt.datetime
+    free_window_hours: int | None = Field(default=None, ge=0)
 
 
 class WorkUnitEvidence(EvidenceBase):

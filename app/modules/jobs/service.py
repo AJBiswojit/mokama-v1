@@ -60,6 +60,7 @@ from app.modules.jobs.state import (
     edge_for,
     occurrence_key,
 )
+from app.modules.payments.cancellation import cancel_with_settlement
 
 #: Employment-local timezone for dates, shifts and the expiry deadline.
 IST: ZoneInfo = ZoneInfo("Asia/Kolkata")
@@ -692,36 +693,72 @@ class JobService:
         principal: Principal,
         job_id: uuid.UUID,
         body: JobCancel,
-        actor_is_worker: bool = False,
+        actor_is_worker: bool | None = None,
     ) -> dict[str, Any]:
-        """Cancel an uncommitted ``OPEN`` job. Settlement-dependent work defers.
-
-        Prompt 10 owns no money and no penalty policy, so anything with a
-        commitment (a request, an assignment, a reservation, a tranche, or
-        recorded work) fails safely with the structured conflict envelope rather
-        than deleting history or inventing a refund. The owning prompt completes
-        ``cancel_with_settlement``.
-        """
+        """Cancel an uncommitted listing or settle an active ESCROW assignment."""
         now = self.clock.now()
-        if actor_is_worker:
-            # The authoritative worker assignment and its cancellation workflow
-            # belong to Prompts 12/14. Pretending to succeed here would let a
-            # worker "cancel" with no obligation record to back it.
-            job = await repo.job(session, job_id)
-            if (
-                job is None
-                or await self._audience(session, job=job, user_id=principal.user_id)
-                is not masking.Audience.WORKER
-            ):
+        if actor_is_worker is None:
+            job = await repo.lock_job(session, job_id)
+            if job is None:
                 raise NotFound()
-            raise JobConflict(
-                details={
-                    "reason": "worker_cancellation_not_supported",
-                    "owner_prompt": "12",
+            actor_is_worker = (
+                job.employer_id != principal.user_id
+                and await repo.assigned_worker(session, job_id) == principal.user_id
+            )
+        if actor_is_worker:
+            job = await repo.lock_job(session, job_id)
+            if job is None:
+                raise NotFound()
+            if await repo.assigned_worker(session, job_id) != principal.user_id:
+                if (
+                    await self._audience(session, job=job, user_id=principal.user_id)
+                    is not masking.Audience.WORKER
+                ):
+                    raise NotFound()
+                raise JobConflict(
+                    details={"reason": "worker_cancellation_not_supported", "owner_prompt": "12"}
+                )
+            if job.status in {"ACCEPTED_AWAITING_FUNDING", "BOOKED", "IN_PROGRESS"}:
+                result = await cancel_with_settlement(
+                    session,
+                    job_id=job_id,
+                    actor=principal.user_id,
+                    worker_cancel=True,
+                    reason=body.reason_code.value,
+                    now=now,
+                    settings=self.settings,
+                )
+                job = result["job"]
+                await self._cancel_scheduled_actions(session, job=job, now=now)
+                _enqueue_cancellation(session, job=job, now=now, origin="worker")
+                return {
+                    "job": masking.project(job, audience=masking.Audience.WORKER, now=now),
+                    "assignment_id": result["assignment_id"],
+                    "operations": result["operations"],
                 }
+            raise JobConflict(
+                details={"reason": "worker_cancellation_not_supported", "owner_prompt": "12"}
             )
         await self._authorize_employer(session, principal.user_id)
         job = await self._owned_job(session, job_id=job_id, user_id=principal.user_id)
+        if job.status in {"ACCEPTED_AWAITING_FUNDING", "BOOKED", "IN_PROGRESS"}:
+            result = await cancel_with_settlement(
+                session,
+                job_id=job_id,
+                actor=principal.user_id,
+                worker_cancel=False,
+                reason=body.reason_code.value,
+                now=now,
+                settings=self.settings,
+            )
+            job = result["job"]
+            await self._cancel_scheduled_actions(session, job=job, now=now)
+            _enqueue_cancellation(session, job=job, now=now, origin="employer")
+            return {
+                "job": masking.project(job, audience=masking.Audience.OWNER, now=now),
+                "assignment_id": result["assignment_id"],
+                "operations": result["operations"],
+            }
         if job.status not in {OPEN, JobStatus.REQUEST_PENDING.value}:
             raise InvalidStateTransition(
                 details={"reason": "job_not_open", "current_status": job.status}

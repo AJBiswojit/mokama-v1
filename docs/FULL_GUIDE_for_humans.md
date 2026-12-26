@@ -740,7 +740,7 @@ Start at 50. Range 0 to 100. Labels: 85+ Excellent, 70-84 Good, 50-69 Average, 3
 | Worker cancels after booking | Worker | −6 |
 | Funded and approved on time | Employer | +3 |
 | Funding window missed | Employer | −2 |
-| Employer cancels within 12 hours of start (after booking) | Employer | −3 |
+| Employer cancels less than 12 hours before start (after booking; not at exactly 12 hours) | Employer | −3 |
 | Employer silent past the review window (auto-approve used) | Employer | −1 |
 | Dispute raised | Either | **0** (no penalty for raising) |
 | Dispute lost | Loser | −5 |
@@ -759,7 +759,7 @@ Start at 50. Range 0 to 100. Labels: 85+ Excellent, 70-84 Good, 50-69 Average, 3
 |---|---|
 | Employer cancels before the worker accepts | Nothing funded, no cost |
 | Employer cancels after funding, more than 12 hours before start | Full refund |
-| Employer cancels after funding, within 12 hours of start | Worker gets `CANCEL_LATE_COMP_PCT` (default 25%) of the first day's wage, rest refunded |
+| Employer cancels after funding, at or within 12 hours of start | Worker gets `CANCEL_LATE_COMP_PCT` (default 25%) of the first day's wage, rest refunded |
 | Employer cancels after the worker has arrived | Worker gets `CANCEL_AFTER_ARRIVAL_PCT` (default 50%) of that day's wage |
 | Worker cancels after booking | Pay earned wages; refund only unearned funds, reopen future unworked dates separately or cancel |
 | Worker no-show | Full refund of that day, job reopens or cancels (employer's choice) |
@@ -768,6 +768,8 @@ Start at 50. Range 0 to 100. Labels: 85+ Excellent, 70-84 Good, 50-69 Average, 3
 | Employer wants to pay less | Only through an accepted `wage_proposal` or a dispute decision |
 | Advance payment | Not in version 1. Escrow replaces the need for it. |
 | Partial completion of a multi-day job | Each day is its own tranche. Finished days are paid. Unfinished days are refunded. |
+
+Exactly 12 hours before start is in the E9 compensation window, but not in the E8 employer Honour window. The Honour penalty applies only when less than 12 hours remain; no penalty applies at equality.
 
 ## E10. Required fields before "submit for review"
 - **Worker:** name, date of birth (18+), primary trade, state/district/block, experience years, at least one verified phone, consent records (privacy notice and terms), language.
@@ -1004,7 +1006,7 @@ Accounts: `EMPLOYER_PAID_IN`, `ESCROW_HELD`, `WORKER_PAYABLE`, `WORKER_PAID_OUT`
 3. Employer disputes, funds freeze, admin favours worker, payout happens, honour changes only for the employer.
 4. Admin splits 70/30, both payouts happen once.
 5. Worker no-show, full refund, worker −8, job reopens.
-6. Employer cancels 20 hours before start: full refund. Cancels 5 hours before: 25% compensation, rest refunded.
+6. Employer cancels 20 hours before start: full refund. Cancels 5 hours before: 25% compensation, rest refunded. At 12h+1s: full refund/no Honour; exactly 12h: 25% compensation/no Honour; at 12h−1s: 25% compensation/employer −3 Honour.
 7. Duplicate `payment.captured` webhook processed once.
 8. Late payment after expiry is auto-refunded.
 9. Release call times out then succeeds on retry, no double payout.
@@ -1493,8 +1495,8 @@ Scheduler lag over 60 s · stuck tranches · ledger verification failure · reco
 | `PROVIDER_MAX_HOLD_DAYS` | (set from provider) | Hard cap; **required before ESCROW mode** |
 | `FULL_UPFRONT_MAX_DAYS` | 3 | Multi-day jobs up to this are funded up front |
 | `FUND_NEXT_DAY_BY` | 20:00 | IST, evening before |
-| `CANCEL_FREE_WINDOW_HOURS` | 12 | Full refund before this |
-| `CANCEL_LATE_COMP_PCT` | 25 | Of first day's wage |
+| `CANCEL_FREE_WINDOW_HOURS` | 12 | Full refund only when more than this many hours remain before start |
+| `CANCEL_LATE_COMP_PCT` | 25 | Of first day's wage at or within the free window |
 | `CANCEL_AFTER_ARRIVAL_PCT` | 50 | Of that day's wage |
 | `PLATFORM_FEE_BPS` | 0 | Basis points (100 = 1%) |
 | `PLATFORM_FEE_PAYER` | employer | worker / employer / split |

@@ -12,6 +12,9 @@ class ProviderCapability(enum.StrEnum):
     PAYOUTS = "payouts"
     STATUS_LOOKUP = "status_lookup"
     WEBHOOKS = "webhooks"
+    ORDERS = "orders"
+    HOLDS = "holds"
+    TRANSACTIONS = "transactions"
 
 
 class ProviderOutcome(enum.StrEnum):

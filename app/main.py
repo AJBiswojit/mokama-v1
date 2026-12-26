@@ -41,6 +41,7 @@ from app.modules.discovery.router import router as discovery_router
 from app.modules.honour.router import router as honour_router
 from app.modules.jobs.router import router as jobs_router
 from app.modules.notifications.router import router as notifications_router
+from app.modules.payments.router import dev_router as mock_payments_router
 from app.modules.payments.router import router as payments_router
 from app.modules.reference.settings_service import (
     SETTINGS_LISTENER_CLEANUP_TIMEOUT_SECONDS,
@@ -208,6 +209,8 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     app.include_router(recovery_router, prefix="/api/v1")
     app.include_router(notifications_router, prefix="/api/v1")
     app.include_router(payments_router, prefix="/api/v1")
+    if not settings.is_production:
+        app.include_router(mock_payments_router)
 
     return app
 

@@ -72,8 +72,10 @@ own contract never fails for lacking escrow). A funding failure is never a
 worker rejection or no-show. No-show requires the cutoff
 `min(start + 4 h, end)` reached, and is rejected under any no-fault exception
 or recorded arrival. Late cancellation needs `cancelled_at > shift_start −
-12 h`. Dispute penalties need explicit fault attribution; losing is never
-frivolous and payout splits never imply fault.
+12 h`: exactly 12 hours is not penalised. E9 compensation still applies at
+exactly 12 hours; that separate monetary boundary does not create an Honour event.
+Dispute penalties need explicit fault attribution; losing is never frivolous and
+payout splits never imply fault.
 
 ## Durable identity and dedupe
 

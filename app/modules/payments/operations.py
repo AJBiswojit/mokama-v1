@@ -214,7 +214,32 @@ async def submit_synthetic_operation(
                 PaymentCapture.captured_at.is_not(None),
             )
         )
-        if amount_paise + int(reserved or 0) > int(captured_principal or 0):
+        capture_reserved = await uow.session.scalar(
+            select(
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                PaymentOperation.status.in_(tuple(_RESERVED)),
+                                PaymentOperation.requested_amount_paise,
+                            ),
+                            (
+                                PaymentOperation.status == "CONFIRMED",
+                                func.coalesce(PaymentOperation.confirmed_amount_paise, 0),
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                )
+            ).where(
+                PaymentOperation.tranche_id == tranche_id, PaymentOperation.capture_id == capture_id
+            )
+        )
+        if (
+            amount_paise + int(reserved or 0) > int(captured_principal or 0)
+            or amount_paise + int(capture_reserved or 0) > capture.actual_paise
+        ):
             raise Conflict(details={"reason": "capture_capacity_exceeded"})
 
         operation = PaymentOperation(
@@ -297,10 +322,18 @@ async def submit_synthetic_operation(
             status = operation.status
         else:
             operation.provider_reference = evidence.provider_reference
-            if evidence.outcome is ProviderOutcome.REJECTED:
+            if evidence.outcome is ProviderOutcome.REJECTED and (
+                evidence.provider_reference is None
+                and evidence.response_code
+                in {"synthetic_rejection", "known_pre_submit_timeout_no_effect", "invalid_intent"}
+            ):
                 operation.status = "FAILED"
                 operation.last_error = evidence.response_code[:120]
                 call.status = "failed"
+            elif evidence.outcome is ProviderOutcome.REJECTED:
+                operation.status = "UNKNOWN"
+                operation.last_error = evidence.response_code[:120]
+                call.status = "unknown"
             elif evidence.outcome is ProviderOutcome.UNSUPPORTED:
                 operation.status = "FAILED"
                 operation.last_error = "unsupported_provider_capability"

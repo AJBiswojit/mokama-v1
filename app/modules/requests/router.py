@@ -59,6 +59,7 @@ def service(request: Request) -> RequestService:
         request.app.state.clock,
         request.app.state.settings_service,
         deployment_payment_mode=request.app.state.settings.payment_mode.value,
+        mock_allowed=request.app.state.settings.app_env.value != "prod",
     )
 
 
