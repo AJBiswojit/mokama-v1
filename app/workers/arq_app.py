@@ -72,7 +72,7 @@ class WorkerSettings:
         ctx["settings_service"] = settings_service
         ctx["engine"] = engine
         ctx["notification_outbox_publisher"] = OutboxPublisher(
-            sessions, settings, ctx["clock"], ctx["redis"]
+            sessions, settings, ctx["clock"], ctx["redis"], settings_service=settings_service
         )
         # No production adapters are registered until actual provider contracts
         # are approved. DeliveryWorker fails closed for all external channels.

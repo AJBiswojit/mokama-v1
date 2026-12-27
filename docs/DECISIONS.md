@@ -1891,3 +1891,84 @@ The producer and Honour authority retain separate comparisons: compensation is
 inclusive, Honour remains strict. The canonical E8/E9 and settings descriptions
 now state the boundary explicitly; tests verify both sides, equality, confirmed
 principal conservation and prior earned wage.
+
+## D-15-01 — The no-show cutoff is shared, and an unresolved NO_SHOW blocks job completion (2026-12-27)
+
+**Context.** Part E4 derives a job outcome when every day is PAID, ABSENT,
+NO_SHOW *(resolved)* or CANCELLED. The parenthetical is load-bearing: after
+a verified no-show the employer still has 24 hours to choose reopen or
+cancel, and the expiry timer auto-reopens. An early implementation treated
+NO_SHOW as unconditionally terminal, so on a single-day job the declaration
+itself completed the job and assignment — leaving the decision endpoint and
+the decision-expiry handler with no live assignment to act on.
+
+**Decision.** (1) The cutoff `min(start + 4h, shift end)` is calculated once
+(`app.modules.honour.events.no_show_cutoff`, re-exported by work state) and
+shared by the declaration timer and the Honour evidence, so they can never
+disagree. (2) `maybe_complete_job` refuses to complete while any NO_SHOW day
+has no recorded decision event (`noshow-decision:{day_id}:…`), exactly like
+a DISPUTED day blocks completion for Prompt 17. The decision writes its
+event before the reopen/cancel/completion branches run, so the cascade
+after a decision is unaffected.
+
+**Consequence.** Single-day and last-day no-shows keep the job `BOOKED` and
+the assignment live until the employer (or the expiry) decides; only then
+does the job reopen, cancel, or complete. Refunds in flight for the
+no-show day do not block because they are employer money returning, not an
+unresolved obligation.
+
+**Verified by.** `test_single_day_no_show_waits_for_employer_decision`
+(service), `test_work_endpoint_no_show_decision_cancel` (HTTP), and the
+multi-day decision/expiry cases in `tests/integration/test_work_daily.py`.
+
+## D-15-02 — A funded bonus top-up may capture after assignment completion, for approved days only (2026-12-27)
+
+**Context.** An approval-time bonus is a distinct top-up tranche and never
+blocks the base wage: the base release settles first, which flips the day
+to PAID and completes a single-day assignment. Prompt 14's capture gate
+then classified the employer's subsequent bonus capture as
+`LATE_REFUND_REQUIRED` solely because `assignment.status == "completed"`,
+even though the top-up carried its own live funding deadline
+(`funding_window_seconds` from the immutable snapshot) and live order.
+
+**Decision.** The capture disposition keeps every existing check (order
+status/expiry, tranche deadline, account validity, amount identity) and
+adds one narrow exception: a `topup` tranche for a work day in
+APPROVED/AUTO_APPROVED/PAID may capture when the assignment is completed.
+Base tranches, hourly top-ups, and top-ups for unapproved/cancelled days
+are unchanged. `on_topup_funded` then releases the bonus against the
+already-paid day through the ordinary reserve path.
+
+**Consequence.** The base wage settles at provider speed regardless of the
+optional bonus, and the bonus is never lost merely because it was funded
+second. Nothing about expiry is relaxed: an expired order or deadline
+still makes the capture late and refundable.
+
+**Verified by.** `test_bonus_cap_and_topup_funded_after_approval_releases`
+in `tests/integration/test_work_daily.py` (base PAID first, then capture →
+release 10000, tranche RELEASED).
+
+## D-15-03 — Webhook-driven settlement threads the settings service (2026-12-27)
+
+**Context.** Prompt 15 made provider confirmation the trigger for
+work-day PAID, job completion and the completed-work/on-time Honour
+events. The HTTP and scheduler paths passed the registry settings service,
+but the webhook/inbox path (`OutboxPublisher → dispatcher.inbox →
+confirm_operation`) carried no settings reader, so lifecycle code fell back
+to typed registry defaults there — configured Honour deltas and policy
+values silently did not apply to the path that actually completes jobs.
+
+**Decision.** `OutboxPublisher` accepts an optional `settings_service`;
+the production ARQ worker passes its shared `SettingsService`, and
+`dispatcher.inbox` threads it into `confirm_operation`. Publishers built
+without one (existing tests/stubs) keep the previous registry-default
+fallback in the lifecycle reader, so no caller changes are forced.
+
+**Consequence.** One settings authority governs completion Honour and
+policy on every path that can settle money. The fallback remains only as a
+defensive default for unconfigured callers, matching the Prompt 14
+precedent in `funding.py`.
+
+**Verified by.** `mypy` strict on the touched files and the full
+Prompt 14/15 PostgreSQL suites settling through the publisher path
+(`test_escrow_lifecycle`, `test_work_daily`, `test_payments_*`).

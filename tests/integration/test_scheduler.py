@@ -674,12 +674,13 @@ async def test_unsupported_actions_fail_observably(
     sessionmaker: Any, test_settings: Any, truncate_tables: None, frozen_clock: Any
 ) -> None:
     # Scheduling an unimplemented production action is refused up front.
-    # Funding is implemented in Prompt 14; a still-unimplemented type remains blocked.
+    # Funding is implemented in Prompt 14 and daily work in Prompt 15; a
+    # still-unimplemented type (disputes, Prompt 17) remains blocked.
     async with UnitOfWork(sessionmaker) as uow:
         with pytest.raises(UnsupportedActionError):
             await service.schedule(
                 uow.session,
-                action_type="ARRIVAL_AUTO_CONFIRM",
+                action_type="DISPUTE_RESPONSE_DUE",
                 entity_type="work_unit",
                 entity_id=uuid.uuid4(),
                 run_at=DUE,
@@ -688,8 +689,8 @@ async def test_unsupported_actions_fail_observably(
     async with UnitOfWork(sessionmaker) as uow:
         inserted = await repository.insert_action(
             uow.session,
-            logical_key="ARRIVAL_AUTO_CONFIRM:work_unit:x:v1",
-            action_type="ARRIVAL_AUTO_CONFIRM",
+            logical_key="DISPUTE_RESPONSE_DUE:dispute:x:v1",
+            action_type="DISPUTE_RESPONSE_DUE",
             entity_type="work_unit",
             entity_id=uuid.uuid4(),
             generation=1,

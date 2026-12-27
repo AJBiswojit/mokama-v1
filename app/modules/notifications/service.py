@@ -78,6 +78,21 @@ EVENT_NOTIFICATION_TYPES: dict[str, str] = {
     "payment.hold_expiry_warning": "hold_expiry_warning",
     "payment.refund_issued": "refund_issued",
     "payment.cancellation_compensation": "cancellation_compensation",
+    # Prompt 15 daily work execution. The worker-arrival notice is an
+    # employer-only in-app type; the remaining types are per-recipient
+    # occurrences keyed off their own durable outbox identities.
+    "work.worker_arrived": "worker_arrived",
+    "work.arrival_auto_confirmed": "arrival_auto_confirmed",
+    "work.arrival_confirmed_to_worker": "arrival_auto_confirmed",
+    "work.finished": "work_finished_review_started",
+    "work.approval_reminder": "approval_reminder",
+    "work.auto_approved": "work_auto_approved",
+    "work.no_show_reminder": "no_show_reminder",
+    "work.no_show_declared": "no_show_declared",
+    "work.no_show_decided": "no_show_declared",
+    "work.wage_proposal_received": "wage_proposal_received",
+    "work.wage_proposal_decided": "wage_proposal_decided",
+    "external_payment.due": "external_payment_update",
 }
 EVENT_FIELDS: dict[str, frozenset[str]] = {
     "account_approved": frozenset({"user_id", "role", "state", "language"}),
@@ -118,6 +133,26 @@ EVENT_FIELDS: dict[str, frozenset[str]] = {
             "payment.cancellation_compensation",
         )
     },
+    # Prompt 15 events carry exactly the recipient; role is a locked
+    # recipient context, not payload data. No amount, location or identity
+    # detail is permitted in notification payloads.
+    **{
+        event: frozenset({"user_id"})
+        for event in (
+            "work.worker_arrived",
+            "work.arrival_auto_confirmed",
+            "work.arrival_confirmed_to_worker",
+            "work.finished",
+            "work.approval_reminder",
+            "work.auto_approved",
+            "work.no_show_reminder",
+            "work.no_show_declared",
+            "work.no_show_decided",
+            "work.wage_proposal_received",
+            "work.wage_proposal_decided",
+        )
+    },
+    "external_payment.due": frozenset({"user_id", "update_kind"}),
 }
 
 

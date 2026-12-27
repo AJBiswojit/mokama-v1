@@ -345,6 +345,7 @@ async def _respond(
             declaration_id=declaration_id,
             decision=decision,
             now=request.app.state.clock.now(),
+            settings=request.app.state.settings_service,
         ),
     )
 

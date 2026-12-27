@@ -225,7 +225,7 @@ async def _resolve_scope(
             )
             if arrived is not None:
                 raise ValidationFailed(details={"reason": "arrival_already_recorded"})
-            cutoff = min(unit.scheduled_start_at + NO_SHOW_CUTOFF, unit.scheduled_end_at)
+            cutoff = policy.no_show_cutoff(unit.scheduled_start_at, unit.scheduled_end_at)
             if now < cutoff:
                 raise ValidationFailed(details={"reason": "no_show_cutoff_not_reached"})
         else:

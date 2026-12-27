@@ -18,11 +18,15 @@ approved overrides and exact policy wording are in `docs/DECISIONS.md`.
 At the end of Prompt 02 the linear head was `0004_schema_integrity`; later
 prompts advanced it through `0005_reference_data_contract`, `0006_auth_sessions`,
 `0007_profiles_verification`, `0008_admin_security`, notification/Honour/scheduler
-revisions, `a7c3f5e82b41`, `e91f4d0a72c3`, and Prompt 12's
-`f1c8d3a65b92`. The current sole head is `0005_payment_integrity`, extending
-`f1c8d3a65b92` without adding tables (67 application tables). Its downgrade is
-data-protective: it refuses while payment identity or external-declaration data
-exists. Historical revisions contain literal DDL and do not import mutable
+revisions, `a7c3f5e82b41`, `e91f4d0a72c3`, Prompt 12's `f1c8d3a65b92`,
+Prompt 13's `0005_payment_integrity` (no new tables), and Prompt 14's
+`0006_escrow_lifecycle`. The current sole head is `0007_work_execution`
+(Prompt 15), extending `0006_escrow_lifecycle` without adding tables
+(68 ORM-registered tables including `idempotency_keys`). Its downgrade is
+data-protective: it refuses while Prompt 15 work-execution facts (declared
+no-shows, wage proposals, site coordinates) exist, just as
+`0005_payment_integrity` refuses while payment identity or
+external-declaration data exists. Historical revisions contain literal DDL and do not import mutable
 application models or enums. Downgrading Prompt 02 drops only Prompt 02 tables
 and database-scoped objects; `0001` remains independently reversible. The
 extension downgrade is a no-op by design because shared extensions may be used
@@ -34,16 +38,16 @@ by unrelated objects.
 | --- | --- | --- |
 | Identity (`identity.py`) | `users`, `user_roles`, `worker_profiles`, `employer_profiles`, `files`, `verification_documents`, `consents`, `auth_sessions`, `otp_events`, `admin_users`, `admin_sessions`, `approval_requests`, `profile_change_requests`, `admin_action_approvals`, `phone_change_requests`, `worker_trades` | Role/profile ownership FKs, Indian E.164 format, lifecycle CHECKs, file ownership, one primary trade, consent and session history, review/approval workflows. |
 | Reference (`reference.py`) | `states`, `districts`, `blocks`, `trades`, `employer_categories`, `settings` | Localized lookup data, parent/child geographic keys, stable unique codes/slugs, controlled settings. No launch district is seeded or hard-coded. |
-| Jobs (`jobs.py`) | `jobs`, `job_requests`, `job_interests`, `job_status_events`, `match_blasts`, `booking_assignments`, `booking_reservations` | Immutable accepted terms snapshot; assignment history; composite employer/job/worker ownership; partial uniqueness for pending requests and one active assignment; finite nonempty `[)` `tstzrange` reservation slots with GiST overlap exclusion; adjacency allowed and inactive history excluded. |
-| Work (`work.py`) | `work_days`, `hourly_sessions`, `work_day_events`, `hourly_session_events`, `wage_proposals`, `arrival_checks` | Assignment/job composite integrity, one daily record per assignment/date, explicit work dates and aware event timestamps, nonnegative minute/money checks, auditable events, actor/status CHECKs. V3 requires the future job/work services to reject overnight shifts using the job's employment timezone; the schema does not compare local start/end clock times. |
+| Jobs (`jobs.py`) | `jobs`, `job_requests`, `job_interests`, `job_status_events`, `match_blasts`, `booking_assignments`, `booking_reservations` | Immutable accepted terms snapshot; assignment history; composite employer/job/worker ownership; partial uniqueness for pending requests and one active assignment; finite nonempty `[)` `tstzrange` reservation slots with GiST overlap exclusion; adjacency allowed and inactive history excluded. Prompt 15 adds allowlist-protected nullable `site_latitude`/`site_longitude` on `jobs` (pair and range CHECKs) used only transiently by the optional arrival location check. |
+| Work (`work.py`) | `work_days`, `hourly_sessions`, `work_day_events`, `hourly_session_events`, `wage_proposals`, `arrival_checks` | Assignment/job composite integrity, one daily record per assignment/date, explicit work dates and aware event timestamps, nonnegative minute/money checks, auditable events, actor/status CHECKs. Prompt 15 adds `work_days.no_show_declared_at`, nonnegative due/adjustment CHECKs, partial unique indexes limiting each work day/session to one pending wage proposal, and distance-only `arrival_checks` (no raw coordinates). V3 requires the future job/work services to reject overnight shifts using the job's employment timezone; the schema does not compare local start/end clock times. |
 | Payments (`payments.py`) | `payment_accounts`, `escrow_tranches`, `funding_orders`, `payment_captures`, `payment_operations`, `ledger_groups`, `ledger_entries`, `payment_events`, `provider_calls`, `reconciliation_runs`, `reconciliation_items`, `external_payment_records`, `external_payment_declarations` | Integer paise, expected funding versus confirmed capture, provider and operation idempotency, durable event identities, composite ownership links, release/refund limits, canonical `payment_operations`, and RECORD_ONLY declarations without provider-confirmed claims. |
 | Disputes (`disputes.py`) | `disputes`, `dispute_messages`, `dispute_evidence` | Typed scope and status/category/decision CHECKs, unique active scope/kind, settlement decisions, append-only discussion/evidence records. |
 | Trust and operations (`trust_ops.py`) | `honour_events`, `honour_appeals`, `notifications`, `notification_deliveries`, `notification_preferences`, `scheduled_actions`, `outbox_events`, `audit_log`, `risk_flags`, `data_requests`, `user_reports`, `user_blocks`, `ai_suggestions` | Durable trust/audit history, delivery/event dedupe, leased scheduler/outbox work, privacy requests and safety reporting. |
 | Prompt 01 infrastructure | `idempotency_keys` | Preserved as the existing `0001_idempotency_keys` contract; not modified by Prompt 02. |
 
-The inventory has **65 ORM-registered tables**: 64 Prompt 02 domain tables plus
+The inventory has **68 ORM-registered tables**: 67 domain tables plus
 Prompt 01's `idempotency_keys`. It does not count Alembic's own
-`alembic_version` table.
+`alembic_version` table. Prompt 15 added no tables.
 
 ## Cross-table and special protections
 

@@ -110,9 +110,9 @@ def test_future_edges_are_declared_but_not_executable() -> None:
         details = raised.value.details
         assert details["boundary"] == "future_prompt_owned"
         assert details["owner_prompt"] == owner
-    # Prompt 14 made the booking and cancellation funding edges executable;
-    # only reopening from BOOKED and cancellation from DISPUTED remain refusable.
-    assert exercised == 2
+    # Prompt 15 made the work-execution edges executable; only cancellation
+    # from DISPUTED remains refusable through a Prompt 10 transition.
+    assert exercised == 1
 
 
 def test_prompt_12_edges_are_executable_from_their_declared_state() -> None:

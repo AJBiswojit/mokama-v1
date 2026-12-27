@@ -48,6 +48,11 @@ class WorkDay(UUIDPrimaryKey, Timestamped, Base):
         UniqueConstraint("assignment_id", "work_date"),
         UniqueConstraint("id", "assignment_id"),
         CheckConstraint("agreed_wage_paise > 0", name="agreed_wage_positive"),
+        CheckConstraint("agreed_wage_paise + wage_adjustment_paise >= 0", name="due_nonnegative"),
+        CheckConstraint(
+            "status <> 'NO_SHOW' OR no_show_declared_at IS NOT NULL",
+            name="no_show_declared_coherent",
+        ),
         CheckConstraint("scheduled_end_at > scheduled_start_at", name="schedule_positive"),
         enum_check(WorkStatus, column="status", name="status_valid"),
         enum_check(WorkPaymentState, column="payment_state", name="payment_state_valid"),
@@ -82,6 +87,9 @@ class WorkDay(UUIDPrimaryKey, Timestamped, Base):
     response_overdue: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false")
     )
+    #: Server instant a NO_SHOW was declared (Prompt 15). Required by CHECK
+    #: whenever status is NO_SHOW; anchors the employer decision window.
+    no_show_declared_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
 
 
 class HourlySession(UUIDPrimaryKey, Timestamped, Base):
@@ -105,6 +113,9 @@ class HourlySession(UUIDPrimaryKey, Timestamped, Base):
             "approved_minutes IS NULL OR approved_minutes >= 0", name="approved_minutes_nonnegative"
         ),
         CheckConstraint("computed_amount_paise >= 0", name="computed_amount_nonnegative"),
+        CheckConstraint(
+            "computed_amount_paise + wage_adjustment_paise >= 0", name="due_nonnegative"
+        ),
         CheckConstraint(
             "final_amount_paise IS NULL OR final_amount_paise >= 0", name="final_amount_nonnegative"
         ),
@@ -219,6 +230,18 @@ class WageProposal(UUIDPrimaryKey, Timestamped, Base):
         CheckConstraint("amount_paise > 0", name="amount_positive"),
         enum_check(WageProposalKind, column="kind", name="kind_valid"),
         enum_check(WageProposalStatus, column="status", name="status_valid"),
+        Index(
+            "uq_wage_proposals_one_pending_day",
+            "work_day_id",
+            unique=True,
+            postgresql_where=text("status = 'PENDING' AND work_day_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_wage_proposals_one_pending_session",
+            "session_id",
+            unique=True,
+            postgresql_where=text("status = 'PENDING' AND session_id IS NOT NULL"),
+        ),
         Index("ix_wage_proposals_status_expiry", "status", "expires_at"),
         Index("ix_wage_proposals_assignment", "assignment_id"),
     )

@@ -51,6 +51,7 @@ from app.modules.requests.router import router as requests_router
 from app.modules.users.file_router import router as files_router
 from app.modules.users.recovery_router import router as recovery_router
 from app.modules.users.router import router as users_router
+from app.modules.work.router import router as work_router
 
 APP_NAME: Final[str] = "MoKama API"
 
@@ -209,6 +210,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     app.include_router(recovery_router, prefix="/api/v1")
     app.include_router(notifications_router, prefix="/api/v1")
     app.include_router(payments_router, prefix="/api/v1")
+    app.include_router(work_router, prefix="/api/v1")
     if not settings.is_production:
         app.include_router(mock_payments_router)
 

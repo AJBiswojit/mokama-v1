@@ -366,6 +366,33 @@ REGISTRY: Final[tuple[SettingDef, ...]] = (
         description="Arrival location check. Off until the privacy review approves it.",
         owner="15",
     ),
+    _int(
+        "LOCATION_CHECK_RADIUS_M",
+        500,
+        unit="metres",
+        description=(
+            "Arrival location-check radius (provisional product policy, not a "
+            "verified device-accuracy claim). Only the rounded distance and "
+            "within-radius result are stored; raw worker coordinates never are."
+        ),
+        owner="15",
+        minimum=1,
+        maximum=100000,
+    ),
+    _int(
+        "WAGE_FLOOR_PER_DAY_PAISE",
+        None,
+        unit="paise",
+        description=(
+            "Authoritative minimum daily wage floor for accepting wage "
+            "reductions. NULL means no authoritative floor is configured and "
+            "reductions fail closed; no rate is ever invented here."
+        ),
+        owner="15",
+        minimum=0,
+        maximum=10**11,
+        nullable=True,
+    ),
     # --- External payments ------------------------------------------------------
     _int(
         "EXTERNAL_DECLARATION_TTL_SECONDS",

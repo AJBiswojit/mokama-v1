@@ -1,5 +1,15 @@
 # Changelog
 
+## Prompt 15 — per-day work execution (2026-12-27)
+
+- New `app/modules/work/` module: shared lifecycle state machine for all E4 day states, HTTP service, Part G6 router, and the 12 Prompt 15 Mode A scheduler handlers. Prompt 12 work rows are reused via the existing idempotent bootstrap; nothing is recreated.
+- Migration `0007_work_execution`: `work_days.no_show_declared_at`, nonnegative due/adjustment CHECKs, one-pending-wage-proposal partial unique indexes, and allowlist-protected nullable job site coordinates with pair/range CHECKs. Downgrade refuses while Prompt 15 facts exist. No new tables (68 application tables).
+- Timers activated: arrival auto-confirm (+30m), no-show reminder/declare (frozen cutoff `min(start+4h, end)`, shared with the Honour authority), approval reminders (12h/22h), auto-approve (+24h, dispute-blocked), wage-proposal expiry, finish reminder and completion-overdue support alerts, no-show decision expiry (future-only reopen), and external-payment reminder/escalation (+24h/+72h). Hourly siblings remain Prompt 16.
+- Wages: reductions require accepted proposals and fail closed without an authoritative floor; bonuses are capped and funded through a distinct top-up tranche that never blocks the base wage; PAID is set only on provider confirmation (ESCROW) or both-side external confirmation (RECORD_ONLY). Job/assignment completion derives exactly once, with Honour only for actually paid work; disputed and unresolved-no-show days block completion (D-15-01).
+- Bonus top-ups funded after base settlement still capture and release: the capture gate's completed-assignment exception is scoped to approved/paid-day top-ups under their own deadlines (D-15-02). Webhook-driven settlement now threads the settings service through the outbox publisher so configured Honour/policy values apply on that path (D-15-03).
+- Optional location check stores only rounded distance and within-radius; raw coordinates are never persisted and never block arrival.
+- Tests: `tests/unit/test_work_state.py` (9), `tests/integration/test_work_daily.py` (19), `tests/integration/test_work_api.py` (3), plus migration-head updates in the migration suites.
+
 ## Prompt 14 — ESCROW lifecycle (2026-12-24)
 
 - Forward migration `0006_escrow_lifecycle`: base-tranche/occurrence uniqueness, phase-scoped ledger groups, fenced payment inbox and append-only provider attempts.

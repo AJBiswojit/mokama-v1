@@ -671,6 +671,12 @@ class RequestService:
             )
             await repo.add_reservation(session, reservation)
         await session.flush()
+        if mode == PaymentMode.RECORD_ONLY.value:
+            # Prompt 15: RECORD_ONLY bookings activate attendance timers at
+            # acceptance (ESCROW activates when funding completes the booking).
+            from app.modules.work.lifecycle import schedule_activation
+
+            await schedule_activation(session, assignment, now, settings=self.settings)
 
         # The request records the answered observation; the transition is the
         # single source of truth for both the status and the measurement.

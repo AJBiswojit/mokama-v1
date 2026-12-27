@@ -750,6 +750,43 @@ def production_registry() -> HandlerRegistry:
             )
         )
 
+    from app.modules.work.handlers import (
+        approval_reminder,
+        arrival_auto_confirm,
+        auto_approve,
+        external_payment_escalate,
+        external_payment_reminder,
+        no_show_decision_expire,
+        no_show_declare,
+        no_show_reminder,
+        wage_proposal_expire,
+        work_completion_overdue,
+        work_finish_reminder,
+    )
+
+    for action_type, handler in {
+        "ARRIVAL_AUTO_CONFIRM": arrival_auto_confirm,
+        "NO_SHOW_REMINDER": no_show_reminder,
+        "NO_SHOW_DECLARE": no_show_declare,
+        "APPROVAL_REMINDER_12H": approval_reminder,
+        "APPROVAL_REMINDER_22H": approval_reminder,
+        "AUTO_APPROVE": auto_approve,
+        "WAGE_PROPOSAL_EXPIRE": wage_proposal_expire,
+        "WORK_FINISH_REMINDER": work_finish_reminder,
+        "WORK_COMPLETION_OVERDUE": work_completion_overdue,
+        "NO_SHOW_DECISION_EXPIRE": no_show_decision_expire,
+        "EXTERNAL_PAYMENT_REMINDER": external_payment_reminder,
+        "EXTERNAL_PAYMENT_ESCALATE": external_payment_escalate,
+    }.items():
+        registry.register(
+            Handler(
+                action_type=action_type,
+                mode=HandlerMode.TRANSACTIONAL,
+                run=handler,
+                description="Prompt 15 fenced per-day work execution",
+            )
+        )
+
     from app.modules.scheduler.manifest import ALIAS_TO_CANONICAL
 
     registered = registry.action_types()

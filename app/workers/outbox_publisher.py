@@ -32,11 +32,18 @@ class OutboxPublisher:
         settings: Settings,
         clock: Clock,
         redis: redis_asyncio.Redis,
+        settings_service: Any = None,
     ) -> None:
         self.sessions = sessions
         self.settings = settings
         self.clock = clock
         self.redis = redis
+        # Registry settings reader for payment-webhook completions (Prompt 15:
+        # provider confirmation drives work-day PAID + job completion + Honour,
+        # which must honour configured values, not registry defaults). The
+        # production worker passes its shared SettingsService; test/stub
+        # publishers may omit it and settlement falls back to typed defaults.
+        self.settings_service = settings_service
         self.notifications = NotificationService(sessions, settings, clock)
 
     async def run_once(self, *, batch_size: int = 50) -> dict[str, int]:
@@ -165,7 +172,9 @@ class OutboxPublisher:
             if event is None:
                 return None
             if event_type == "escrow.webhook":
-                terminal = await dispatcher.inbox(uow.session, event, self.clock.now())
+                terminal = await dispatcher.inbox(
+                    uow.session, event, self.clock.now(), settings=self.settings_service
+                )
             elif event_type == "escrow.capture_refund":
                 await dispatcher.capture_refund(uow.session, event, self.clock.now())
                 terminal = True

@@ -50,6 +50,19 @@ FAST_ACCEPT_WINDOW: Final[dt.timedelta] = dt.timedelta(minutes=5)
 #: Fast-acceptance rewards land on the worker's local day (Asia/Kolkata).
 IST: Final[dt.timezone] = dt.timezone(dt.timedelta(hours=5, minutes=30), "Asia/Kolkata")
 
+#: Frozen no-show cutoff policy (owner decision C4, Prompt 15): one shared
+#: calculation across the work service, the scheduler handlers and Honour
+#: validation — ``min(scheduled_start + 4h, scheduled_end)``. The offset is a
+#: frozen constant, never a live setting, so an operator change can never
+#: create inconsistent cutoffs between the HTTP, scheduler and Honour paths.
+NO_SHOW_CUTOFF: Final[dt.timedelta] = dt.timedelta(hours=4)
+
+
+def no_show_cutoff(scheduled_start_at: dt.datetime, scheduled_end_at: dt.datetime) -> dt.datetime:
+    """The single authoritative no-show cutoff for one scheduled shift."""
+    return min(scheduled_start_at + NO_SHOW_CUTOFF, scheduled_end_at)
+
+
 #: Mandatory zero-weight fairness events. The engine treats these as weight 0
 #: unconditionally: a nonzero configured value could never change them.
 FAIRNESS_ZERO_TYPES: Final[frozenset[HonourEventType]] = frozenset(

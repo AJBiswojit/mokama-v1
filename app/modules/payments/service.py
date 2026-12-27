@@ -361,12 +361,14 @@ def _eligible_obligation(unit: WorkDay | HourlySession) -> int:
             and unit.payment_state in {"DUE", "PARTIALLY_PAID", "OUTSTANDING"}
         ):
             return 0
-        # Prompt 15 owns accepted wage-adjustment semantics. Until it supplies
-        # authoritative adjustment evidence, Prompt 13 refuses to derive a
-        # reduced payable amount from this placeholder column.
+        # Pure-row rule (Prompt 13): an unexplained adjustment is not
+        # evidence. Prompt 15 adjustments become payable only through the
+        # async declaration path below, which requires the matching
+        # ExternalPaymentRecord created at approval (accepted proposal or
+        # approval-time bonus) — see `_record_backed_due`.
         if unit.wage_adjustment_paise != 0:
             return 0
-        return unit.agreed_wage_paise
+        return max(0, unit.agreed_wage_paise + unit.wage_adjustment_paise)
     if not (
         unit.status in {"APPROVED", "AUTO_APPROVED"}
         and unit.approved_at is not None
@@ -377,6 +379,26 @@ def _eligible_obligation(unit: WorkDay | HourlySession) -> int:
     ):
         return 0
     return max(0, unit.final_amount_paise)
+
+
+def _record_backed_due(unit: WorkDay, record: ExternalPaymentRecord) -> int:
+    """Prompt 15 adjusted due, trusted only when approval already recorded it.
+
+    The ExternalPaymentRecord is created by the work-approval transition
+    under lock (accepted wage proposal or approval-time bonus), so its
+    agreed due matching agreed + signed adjustment is the evidence the
+    pure-row `_eligible_obligation` guard deliberately cannot see.
+    """
+    if not (
+        unit.status in {"APPROVED", "AUTO_APPROVED"}
+        and unit.approved_at is not None
+        and unit.approved_by is not None
+        and unit.work_finished_at is not None
+        and unit.payment_state in {"DUE", "PARTIALLY_PAID", "OUTSTANDING"}
+    ):
+        return 0
+    candidate = max(0, unit.agreed_wage_paise + unit.wage_adjustment_paise)
+    return candidate if candidate == record.agreed_due_paise else 0
 
 
 async def declare_external_payment(
@@ -411,9 +433,6 @@ async def declare_external_payment(
     unit = await session.scalar(select(model).where(model.id == unit_id).with_for_update())
     if unit is None or unit.assignment_id != assignment.id:
         raise NotFound()
-    due = _eligible_obligation(unit)
-    if due <= 0:
-        raise Conflict(details={"reason": "earned_payable_obligation_required"})
     record = await session.scalar(
         select(ExternalPaymentRecord)
         .where(
@@ -423,6 +442,16 @@ async def declare_external_payment(
         )
         .with_for_update()
     )
+    # A contested record blocks new declarations with its own reason, ahead
+    # of the due computation (contesting also mirrors CONTESTED onto the
+    # unit, which the pure eligibility rule treats as not currently due).
+    if record is not None and record.state == "CONTESTED":
+        raise Conflict(details={"reason": "external_payment_record_contested"})
+    due = _eligible_obligation(unit)
+    if due <= 0 and isinstance(unit, WorkDay) and record is not None:
+        due = _record_backed_due(unit, record)
+    if due <= 0:
+        raise Conflict(details={"reason": "earned_payable_obligation_required"})
     if record is None:
         record = ExternalPaymentRecord(
             assignment_id=assignment.id,
@@ -436,8 +465,6 @@ async def declare_external_payment(
         await session.flush()
     elif record.agreed_due_paise != due:
         raise Conflict(details={"reason": "obligation_amount_changed"})
-    if record.state == "CONTESTED":
-        raise Conflict(details={"reason": "external_payment_record_contested"})
     pending = await session.scalar(
         select(ExternalPaymentDeclaration)
         .where(
@@ -511,6 +538,7 @@ async def respond_external_payment(
     declaration_id: uuid.UUID,
     decision: str,
     now: dt.datetime,
+    settings: Any = None,
 ) -> dict[str, Any]:
     declaration = await session.scalar(
         select(ExternalPaymentDeclaration).where(ExternalPaymentDeclaration.id == declaration_id)
@@ -565,6 +593,24 @@ async def respond_external_payment(
     else:
         record.state = "CONTESTED"
         record.version += 1
+    # Prompt 15: mirror the confirmed facts onto the work unit. Full worker
+    # confirmation settles the obligation and (for daily units) flips the
+    # day to PAID inside the work lifecycle; silence never settles anything.
+    unit_model = WorkDay if record.work_day_id is not None else HourlySession
+    unit_id = record.work_day_id or record.session_id
+    unit = None
+    if unit_id is not None:
+        unit = await session.scalar(select(unit_model).where(unit_model.id == unit_id))
+    if unit is not None and unit.payment_state != "WAIVED_BY_VALID_DECISION":
+        if decision == "confirm":
+            unit.payment_state = "SETTLED" if record.state == "SETTLED" else "PARTIALLY_PAID"
+        else:
+            unit.payment_state = "CONTESTED"
+        unit.updated_at = now
+        if decision == "confirm" and record.state == "SETTLED" and isinstance(unit, WorkDay):
+            from app.modules.work.lifecycle import on_external_settled
+
+            await on_external_settled(session, assignment, unit, now=now, settings=settings)
     await scheduler.cancel(
         session,
         action_type="EXTERNAL_DECLARATION_EXPIRE",

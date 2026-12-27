@@ -98,7 +98,8 @@ def _completed(unit: WorkDay | HourlySession) -> bool:
 def _earned(unit: WorkDay | HourlySession) -> int:
     if isinstance(unit, WorkDay):
         if _completed(unit):
-            return unit.agreed_wage_paise
+            # Prompt 15: accepted wage proposals adjust the earned amount.
+            return max(0, unit.agreed_wage_paise + unit.wage_adjustment_paise)
         return 0
     if unit.final_amount_paise is not None and unit.status in {"APPROVED", "AUTO_APPROVED", "PAID"}:
         return unit.final_amount_paise

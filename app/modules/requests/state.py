@@ -181,22 +181,43 @@ class AssignmentTransition(enum.StrEnum):
     """Assignment edges a caller may ask this module for."""
 
     BOOK_RECORD_ONLY = "book_record_only"
+    START_WORK = "start_work"
+    COMPLETE = "complete"
 
 
 #: Prompt 12 creates exactly one assignment edge, and only for RECORD_ONLY.
+#: Prompt 15 adds the work-execution edges: the first recorded arrival starts
+#: the assignment, and full terminal settlement completes it (from either
+#: booked — a no-show-only assignment — or in_progress).
 ASSIGNMENT_EDGES: Final[tuple[tuple[AssignmentTransition, str | None, str, str], ...]] = (
     (AssignmentTransition.BOOK_RECORD_ONLY, None, ASSIGNMENT_BOOKED, "12"),
+    (
+        AssignmentTransition.START_WORK,
+        ASSIGNMENT_BOOKED,
+        AssignmentStatus.IN_PROGRESS.value,
+        "15",
+    ),
+    (
+        AssignmentTransition.COMPLETE,
+        ASSIGNMENT_BOOKED,
+        AssignmentStatus.COMPLETED.value,
+        "15",
+    ),
+    (
+        AssignmentTransition.COMPLETE,
+        AssignmentStatus.IN_PROGRESS.value,
+        AssignmentStatus.COMPLETED.value,
+        "15",
+    ),
 )
 
 #: Declared, never reachable here. Each is refused with its owner prompt so no
 #: caller can mistake an unimplemented financial/workflow step for success.
 FUTURE_ASSIGNMENT_EDGES: Final[tuple[tuple[str, str, str], ...]] = (
     (ASSIGNMENT_AWAITING_FUNDING, ASSIGNMENT_BOOKED, "14"),
-    (ASSIGNMENT_BOOKED, AssignmentStatus.IN_PROGRESS.value, "15/16"),
     (ASSIGNMENT_AWAITING_FUNDING, AssignmentStatus.EXPIRED.value, "14"),
     (ASSIGNMENT_AWAITING_FUNDING, AssignmentStatus.CANCELLED.value, "14"),
     (ASSIGNMENT_BOOKED, AssignmentStatus.CANCELLED.value, "14/15"),
-    (AssignmentStatus.IN_PROGRESS.value, AssignmentStatus.COMPLETED.value, "15/16"),
 )
 
 
@@ -212,6 +233,19 @@ def assignment_edge(transition: AssignmentTransition) -> tuple[str, str]:
             "transition": transition.value,
         }
     )
+
+
+def assignment_transition_for(from_status: str, to_status: str) -> AssignmentTransition:
+    """Resolve one Prompt 15 assignment edge, or refuse with its owner prompt.
+
+    Used by the work-execution lifecycle before it moves an assignment between
+    booked/in_progress/completed, so the state table — not ad-hoc literals in
+    the work module — remains the authorization authority.
+    """
+    for transition, source, target, _owner in ASSIGNMENT_EDGES:
+        if source == from_status and target == to_status:
+            return transition
+    raise refuse_future_assignment(from_status, to_status)
 
 
 def refuse_future_assignment(from_status: str, to_status: str) -> InvalidStateTransition:
@@ -270,6 +304,7 @@ __all__ = [
     "RequestEdge",
     "RequestTransition",
     "assignment_edge",
+    "assignment_transition_for",
     "edge_for",
     "refuse_future_assignment",
     "request_occurrence_key",

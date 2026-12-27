@@ -78,6 +78,10 @@ class Transition(enum.StrEnum):
     ESCROW_ACCEPT = "escrow_accept"
     ESCROW_BOOK = "escrow_book"
     FUNDING_EXPIRE = "funding_expire"
+    # --- Prompt 15 additions ------------------------------------------------
+    WORK_START = "work_start"
+    WORK_COMPLETE = "work_complete"
+    REOPEN = "reopen"
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,8 +198,53 @@ PROMPT_14_EDGES: Final[tuple[Edge, ...]] = (
     ),
 )
 
+#: The complete Prompt 15 edge set, appended to the same machine. Work
+#: execution starts a booked listing exactly once (first recorded arrival),
+#: completes it exactly once (every unit of the live assignment terminal and
+#: settled), and reopens it only from BOOKED/IN_PROGRESS when a verified
+#: no-show decision supersedes the remaining unworked dates (owner C9/C10).
+PROMPT_15_EDGES: Final[tuple[Edge, ...]] = (
+    Edge(
+        Transition.WORK_START,
+        JobStatus.BOOKED.value,
+        JobStatus.IN_PROGRESS.value,
+        frozenset({JobActorKind.WORKER, JobActorKind.SYSTEM}),
+        "15",
+    ),
+    Edge(
+        Transition.WORK_COMPLETE,
+        JobStatus.BOOKED.value,
+        JobStatus.COMPLETED.value,
+        frozenset({JobActorKind.SYSTEM}),
+        "15",
+    ),
+    Edge(
+        Transition.WORK_COMPLETE,
+        JobStatus.IN_PROGRESS.value,
+        JobStatus.COMPLETED.value,
+        frozenset({JobActorKind.SYSTEM}),
+        "15",
+    ),
+    Edge(
+        Transition.REOPEN,
+        JobStatus.BOOKED.value,
+        OPEN,
+        frozenset({JobActorKind.EMPLOYER, JobActorKind.SYSTEM}),
+        "15",
+    ),
+    Edge(
+        Transition.REOPEN,
+        JobStatus.IN_PROGRESS.value,
+        OPEN,
+        frozenset({JobActorKind.EMPLOYER, JobActorKind.SYSTEM}),
+        "15",
+    ),
+)
+
 #: Every executable edge, in one place. ``edge_for`` resolves against this.
-ALL_EDGES: Final[tuple[Edge, ...]] = PROMPT_10_EDGES + PROMPT_12_EDGES + PROMPT_14_EDGES
+ALL_EDGES: Final[tuple[Edge, ...]] = (
+    PROMPT_10_EDGES + PROMPT_12_EDGES + PROMPT_14_EDGES + PROMPT_15_EDGES
+)
 
 _BY_KEY: Final[dict[tuple[Transition, str | None, str], Edge]] = {
     (edge.transition, edge.from_status, edge.to_status): edge for edge in ALL_EDGES
@@ -204,9 +253,6 @@ _BY_KEY: Final[dict[tuple[Transition, str | None, str], Edge]] = {
 #: Part E2 edges owned by later prompts. Declared so refusals are explicit and
 #: greppable; nothing here is executable, scheduled or reported as successful.
 FUTURE_EDGES: Final[tuple[tuple[str, str, str], ...]] = (
-    (JobStatus.BOOKED.value, JobStatus.IN_PROGRESS.value, "15/16"),
-    (JobStatus.BOOKED.value, OPEN, "15"),
-    (JobStatus.IN_PROGRESS.value, JobStatus.COMPLETED.value, "15/16"),
     (JobStatus.IN_PROGRESS.value, JobStatus.DISPUTED.value, "17"),
     (JobStatus.BOOKED.value, JobStatus.DISPUTED.value, "17"),
     (JobStatus.DISPUTED.value, JobStatus.IN_PROGRESS.value, "17"),
@@ -272,6 +318,9 @@ def _target_for(transition: Transition) -> str:
         Transition.ESCROW_ACCEPT: JobStatus.ACCEPTED_AWAITING_FUNDING.value,
         Transition.ESCROW_BOOK: JobStatus.BOOKED.value,
         Transition.FUNDING_EXPIRE: OPEN,
+        Transition.WORK_START: JobStatus.IN_PROGRESS.value,
+        Transition.WORK_COMPLETE: JobStatus.COMPLETED.value,
+        Transition.REOPEN: OPEN,
     }[transition]
 
 
@@ -296,6 +345,7 @@ __all__ = [
     "PROMPT_10_EDGES",
     "PROMPT_12_EDGES",
     "PROMPT_14_EDGES",
+    "PROMPT_15_EDGES",
     "Edge",
     "JobActorKind",
     "Transition",

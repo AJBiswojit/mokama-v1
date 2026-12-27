@@ -1,30 +1,54 @@
 # Session handover
 
-## Current task — Prompt 13: Payment infrastructure and RECORD_ONLY declarations
+## Current task — Prompt 15: Per-day work execution
 
-Branch `arena/6813430c-mokama-v1`, based on `main` at
-`0ade5f238f29fa6a9cc55afbe0dff6c76ed7fef2`. The payment infrastructure and
-external declaration flows are implemented locally. Migration `0005_payment_integrity`
-protects payment identities/lifecycles and narrows runtime grants without adding
-tables. Worker payment routes and signed webhook ingress are registered; external
-payment declarations support partial confirmations, contests and durable expiry;
-a contested RECORD_ONLY record blocks further declarations pending authorized
-resolution.
+Branch `arena/aae02a25-mokama-v1`, based on `main` at
+`924b67bccd30f6524eca58721cee6f8fe97e915a` (merged PR #18, Prompt 14).
+Implemented locally: the complete per-day work flow in new
+`app/modules/work/` (state/repository/schemas/lifecycle/service/handlers/
+router) reusing Prompt 12 work rows and Prompt 14 settlement seams.
+Migration `0007_work_execution` is the sole head (no-show provenance,
+due CHECKs, one-pending-proposal indexes, job site coordinates; guarded
+downgrade; 68 ORM-registered tables).
 
-Safety boundary: `RECORD_ONLY` records evidence of an external arrangement, not
-provider settlement. The synthetic provider is non-production only. Do not enable
-live ESCROW or move real money. Prompt 14 remains out of scope. Targeted corrective
-work has added bounded per-test CI diagnostics, restart-persistent synthetic
-provider state for tests, independent PostgreSQL concurrency regressions, and
-payment notification/log confidentiality evidence. A concurrent declaration test
-also exposed and fixed stale ORM identity-map reads after `FOR UPDATE` in the
-counterparty response path. Latest local chained `make ci-tests`: 621 integration,
-555 unit, 1,176 total, 0 skipped, 87.07% overall coverage; the 85% floor and
-coverage scope are unchanged. The payment-file selection collects 36 cases
-(previously 29); one additional Prompt 13 payment-notification integration case
-runs outside that selection. The new GitHub run for the corrective head must still
-finish green before acceptance. PR #17 remains open and unmerged; owner approval
-is required.
+Key semantics (see `docs/WORK_EXECUTION.md`, D-15-01..03): PAID only on
+provider or both-side external confirmation; the no-show cutoff is shared
+with the Honour authority and an unresolved NO_SHOW blocks job completion;
+wage reductions fail closed without an authoritative floor; bonuses are
+capped distinct top-ups that never block base wage (funded-after-PAID
+capture allowed for approved-day top-ups only); webhook settlement threads
+the settings service. All 12 Prompt 15 timers are registered Mode A
+handlers. Hourly execution (Prompt 16) and dispute resolution (Prompt 17,
+DISPUTED days block but are not resolved here) remain untouched.
+
+Evidence: `tests/unit/test_work_state.py` (9),
+`tests/integration/test_work_daily.py` (19),
+`tests/integration/test_work_api.py` (3) — all on real
+PostgreSQL/Redis with the frozen clock, including the single-day
+unresolved-no-show regression found during development.
+Full suite (single pytest run with coverage): **1,270 passed, 0 failed, 0 skipped**, **85.48% coverage** (85% floor). `ruff check`/`ruff format --check` clean (272 files), strict `mypy` clean (272 source files), `scripts/check_docs.py` and docker-config validation pass, `pip-audit` clean (sandbox venv setuptools upgraded to 84.2.1; not a project dependency).
+
+Safety boundary unchanged: the mock provider is non-production only;
+RECORD_ONLY records evidence, never provider settlement. Do not enable
+live ESCROW or move real money. Next step after merge: Prompt 16 (hourly).
+
+## Previous task — Prompt 14: ESCROW lifecycle (merged PR #18)
+
+Prompt 14 merged into `main` at `924b67bc` (migration
+`0006_escrow_lifecycle`). Its full evidence remains in the Prompt 14
+section of `docs/PROGRESS.md` and the Prompt 14 CHANGELOG entry.
+
+## Prompt 13 (historical) — Payment infrastructure and RECORD_ONLY declarations
+
+Implemented on `arena/6813430c-mokama-v1`; PR #17 has since merged into
+`main`. Migration `0005_payment_integrity` protects payment
+identities/lifecycles and narrows runtime grants without adding tables.
+Worker payment routes and signed webhook ingress are registered; external
+payment declarations support partial confirmations, contests and durable
+expiry; a contested RECORD_ONLY record blocks further declarations pending
+authorized resolution. A concurrent declaration test exposed and fixed
+stale ORM identity-map reads after `FOR UPDATE` in the counterparty
+response path.
 
 ## Previous task — Prompt 12: Requests and booking (merged into this branch's base)
 

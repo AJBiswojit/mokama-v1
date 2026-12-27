@@ -12,6 +12,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Date,
+    Double,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
@@ -96,6 +97,19 @@ class Job(UUIDPrimaryKey, Timestamped, Base):
             "cancelled_by IS NULL OR cancelled_by IN ('worker', 'employer', 'admin', 'system')",
             name="cancelled_by_valid",
         ),
+        CheckConstraint(
+            "(site_latitude IS NULL AND site_longitude IS NULL) "
+            "OR (site_latitude IS NOT NULL AND site_longitude IS NOT NULL)",
+            name="site_coordinates_pair",
+        ),
+        CheckConstraint(
+            "site_latitude IS NULL OR site_latitude BETWEEN -90 AND 90",
+            name="site_latitude_range",
+        ),
+        CheckConstraint(
+            "site_longitude IS NULL OR site_longitude BETWEEN -180 AND 180",
+            name="site_longitude_range",
+        ),
         enum_check(JobType, column="job_type", name="job_type_valid"),
         enum_check(JobStatus, column="status", name="status_valid"),
         enum_check(FundingPlan, column="funding_plan", name="funding_plan_valid"),
@@ -146,6 +160,12 @@ class Job(UUIDPrimaryKey, Timestamped, Base):
     #: Authoritative *qualifying* activity instant (Part E2 idle expiry).
     #: Only substantive authorized employer edits refresh it.
     last_activity_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    #: Optional employer-asserted job-site coordinates for the Prompt 15
+    #: arrival location check (owner decision C2). Allowlist-protected: no API
+    #: schema, snapshot or projection exposes them; raw worker coordinates are
+    #: never persisted anywhere.
+    site_latitude: Mapped[float | None] = mapped_column(Double, nullable=True)
+    site_longitude: Mapped[float | None] = mapped_column(Double, nullable=True)
     is_hidden: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     visibility_expires_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     version: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
