@@ -49,15 +49,21 @@ localized reminder template (en/hi/or) reusing existing templates elsewhere.
 
 Evidence: `tests/unit/test_hourly_state.py` (23), `tests/integration/test_work_hourly.py`
 (3, invalid D-1/D-5 assertions corrected), `tests/integration/test_work_hourly_execution.py`
-(23, one or more per audit finding, including a real `mokama_app` restricted-role
-run plus denied UPDATE/DELETE/TRUNCATE, and a real claim/fence/complete
-auto-approval cycle). Local gates on the final tree: `ruff check` and
-`ruff format --check` clean, strict `mypy` clean, `scripts/check_docs.py` and
-docker-config validation pass, `alembic heads`/`current`/`upgrade head`/`check`
-(no autogenerate drift) pass on a schema recreated from scratch, integration
-**769 passed**, unit **609 passed**, full suite **1,378 passed, 0 failed, 0
-skipped** with coverage on the 85% floor. No merge, no Prompt 17 work and no
-real-money movement was enabled.
+(24, one or more per audit finding, including a real `mokama_app` restricted-role
+run plus denied UPDATE/DELETE/TRUNCATE, a real claim/fence/complete auto-approval
+cycle, and the zero-due closure of a fully reduced ESCROW session); 50 hourly
+tests in total. Local gates on the final tree: `ruff check` and
+`ruff format --check` clean (345 files), strict `mypy` clean (279 source files),
+`scripts/check_docs.py` (9/9), docker-config validation, CI-workflow structure
+validation and `pip-audit` (no known vulnerabilities) pass; `alembic heads`
+(`0008_hourly_work_execution`) and `alembic check` report no autogenerate drift on
+a schema recreated from scratch. `make ci-tests`: gate 1 integration **749
+passed**, gate 2 unit **609 passed**, gate 3 full suite+coverage **1,359 passed, 0
+failed, 0 skipped**, coverage **88.39%** (85% floor retained). Remote CI on the
+final head `4dd8f5b`: run `52122421542` (pull_request) and run `52122417023`
+(push), five jobs each — lint+types+tests on Python 3.11 and 3.12, dependency
+audit, workflow syntax and webhook async diagnostics — all green. No merge, no
+Prompt 17 work and no real-money movement was enabled.
 
 ## Prompt 15 — Per-day work execution (active branch)
 
