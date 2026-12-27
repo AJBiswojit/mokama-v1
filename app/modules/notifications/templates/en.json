@@ -32,6 +32,10 @@
       "body": "There is an update about cancellation compensation.",
       "title": "Cancellation update"
     },
+    "clock_out_reminder": {
+      "body": "Your hourly session is still open. Please clock out to record your hours.",
+      "title": "Clock-out reminder"
+    },
     "dispute_decided": {
       "body": "A dispute decision was recorded. Review the app for details.",
       "title": "Dispute decision"
@@ -63,6 +67,10 @@
     "early_finish_requested": {
       "body": "The worker asked to finish early. Accept or reject the request.",
       "title": "Early finish requested"
+    },
+    "external_payment_update": {
+      "body": "{update_kind}",
+      "title": "External payment update"
     },
     "funding_expired": {
       "body": "The funding window for this booking has expired.",
@@ -105,8 +113,8 @@
       "title": "Job expired"
     },
     "job_reopened": {
-      "title": "Job open again",
-      "body": "The worker did not respond in time. Your job is visible again."
+      "body": "The worker did not respond in time. Your job is visible again.",
+      "title": "Job open again"
     },
     "match_blast_new_job": {
       "body": "A new work opportunity may be relevant to you.",
@@ -173,8 +181,8 @@
       "title": "Request declined"
     },
     "request_withdrawn": {
-      "title": "Request withdrawn",
-      "body": "The employer withdrew their work request."
+      "body": "The employer withdrew their work request.",
+      "title": "Request withdrawn"
     },
     "scheduler_action_failed": {
       "body": "A scheduled action failed after exhausting its retries and needs operator attention.",
@@ -207,10 +215,6 @@
     "worker_arrived": {
       "body": "The worker reported arrival for the booking.",
       "title": "Worker arrival reported"
-    },
-    "external_payment_update": {
-      "title": "External payment update",
-      "body": "{update_kind}"
     }
   },
   "version": 1

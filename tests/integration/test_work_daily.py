@@ -3251,3 +3251,150 @@ async def test_timer_reconciliation_batches_with_cursor(
     second_batch = await _reconcile(sessionmaker, now, batch_size=1, cursor=first_batch.next_cursor)
     assert second_batch.inspected == 1 and second_batch.unchanged == 4
     assert second_batch.next_cursor is None
+
+
+async def test_auto_approve_through_the_real_engine_completes_its_own_action(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    """The registered AUTO_APPROVE runs through claim -> fence -> complete.
+
+    The action being executed must never be cancelled by the transition it
+    performs, otherwise ``complete_locked`` would mark a row ``done`` while
+    ``cancelled_at`` is still set and violate
+    ``ck_scheduled_actions_cancelled_state_coherent``.
+    """
+    from app.modules.scheduler import repository as scheduler_repository
+    from app.modules.scheduler.contracts import Claim, HandlerContext
+    from app.modules.scheduler.handlers import production_registry
+
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock)
+    day_id = ids["days"][0]
+    day = await _arrive_and_finish(sessionmaker, frozen_clock, ids, day_id)
+    frozen_clock.set((day.work_finished_at or day.scheduled_end_at) + dt.timedelta(seconds=86_400))
+
+    async with UnitOfWork(sessionmaker) as uow:
+        due = await scheduler_repository.claim_due(
+            uow.session,
+            now=frozen_clock.now(),
+            limit=50,
+            max_attempts=5,
+            lease_seconds=60,
+        )
+    target = next(row for row in due if row.action_type == "AUTO_APPROVE")
+    claim = Claim(
+        action_id=target.id,
+        action_type=target.action_type,
+        entity_type=target.entity_type,
+        entity_id=target.entity_id,
+        logical_key=target.logical_key,
+        payload=dict(target.payload or {}),
+        lease_token=target.lease_token,
+        fencing_token=target.fencing_token,
+        attempts=target.attempts,
+        original_run_at=target.original_run_at,
+    )
+    from app.modules.scheduler import service as scheduler_service
+
+    async with UnitOfWork(sessionmaker) as uow:
+        handler = production_registry().get("AUTO_APPROVE")
+        assert handler is not None
+        ctx = HandlerContext(
+            session=uow.session, claim=claim, clock=frozen_clock, settings=SettingsStub()
+        )
+        result = await handler.run(ctx)  # type: ignore[arg-type]
+        fenced = ctx.fenced_row
+        assert fenced is not None
+        await scheduler_service.complete_locked(fenced, result=result, now=frozen_clock.now())
+    assert result.result == {"status": "AUTO_APPROVED"}
+
+    row = await _action(sessionmaker, "AUTO_APPROVE", day_id)
+    assert (row.status, row.cancelled_at) == ("done", None)
+    approve_rows = await _action(sessionmaker, "APPROVAL_REMINDER_12H", day_id)
+    assert approve_rows is None or approve_rows.status == "cancelled"
+
+    day = await _day(sessionmaker, day_id)
+    assert day.status == "AUTO_APPROVED" and day.approved_by == "system"
+    async with UnitOfWork(sessionmaker) as uow:
+        ops = (
+            (
+                await uow.session.execute(
+                    select(PaymentOperation).where(
+                        PaymentOperation.assignment_id == ids["assignment"],
+                        PaymentOperation.kind == "RELEASE",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert len(ops) == 1
+    rows = await _honour_rows(sessionmaker, ids["employer"], "employer_silent_review")
+    assert len(rows) == 1 and rows[0].effective_delta == -1
+
+    # Replay through a second claim is a safe no-op with no new effects.
+    async with UnitOfWork(sessionmaker) as uow:
+        replay = await scheduler_repository.claim_due(
+            uow.session, now=frozen_clock.now(), limit=50, max_attempts=5, lease_seconds=60
+        )
+    assert not [row for row in replay if row.action_type == "AUTO_APPROVE"]
+    assert len(await _honour_rows(sessionmaker, ids["employer"], "employer_silent_review")) == 1
+
+
+async def test_no_show_decision_expiry_completes_its_own_action(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    """The 24h expiry decision cancels the pending decision timer it runs on.
+
+    The self-cancel must not corrupt the claimed row: the completion path clears
+    the artifact, records it in the result, and the business effect survives.
+    """
+    from app.modules.scheduler import repository as scheduler_repository
+    from app.modules.scheduler import service as scheduler_service
+    from app.modules.scheduler.contracts import Claim, HandlerContext
+    from app.modules.scheduler.handlers import production_registry
+
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock)
+    day_id = ids["days"][0]
+    day = await _day(sessionmaker, day_id)
+    frozen_clock.set(day.scheduled_start_at + dt.timedelta(hours=4))
+    await _run_handler(
+        sessionmaker, frozen_clock, work_handlers.no_show_declare, "NO_SHOW_DECLARE", day_id
+    )
+    assert (await _day(sessionmaker, day_id)).status == "NO_SHOW"
+    await _settle_all(sessionmaker, settings, frozen_clock)
+    frozen_clock.advance(seconds=86_401)
+
+    async with UnitOfWork(sessionmaker) as uow:
+        due = await scheduler_repository.claim_due(
+            uow.session, now=frozen_clock.now(), limit=50, max_attempts=5, lease_seconds=60
+        )
+    target = next(row for row in due if row.action_type == "NO_SHOW_DECISION_EXPIRE")
+    claim = Claim(
+        action_id=target.id,
+        action_type=target.action_type,
+        entity_type=target.entity_type,
+        entity_id=target.entity_id,
+        logical_key=target.logical_key,
+        payload=dict(target.payload or {}),
+        lease_token=target.lease_token,
+        fencing_token=target.fencing_token,
+        attempts=target.attempts,
+        original_run_at=target.original_run_at,
+    )
+    async with UnitOfWork(sessionmaker) as uow:
+        handler = production_registry().get("NO_SHOW_DECISION_EXPIRE")
+        assert handler is not None
+        ctx = HandlerContext(
+            session=uow.session, claim=claim, clock=frozen_clock, settings=SettingsStub()
+        )
+        result = await handler.run(ctx)  # type: ignore[arg-type]
+        fenced = ctx.fenced_row
+        assert fenced is not None
+        await scheduler_service.complete_locked(fenced, result=result, now=frozen_clock.now())
+    action = await _action(sessionmaker, "NO_SHOW_DECISION_EXPIRE", day_id)
+    assert action.status == "done" and action.cancelled_at is None
+    assert (action.result or {}).get("timer_cancelled_during_execution") == "funding_state_changed"
+    assert (action.result or {}).get("decision") in {"reopen", "cancel"}
+    assert (await _day(sessionmaker, day_id)).status == "NO_SHOW"

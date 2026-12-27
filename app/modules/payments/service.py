@@ -629,10 +629,19 @@ async def respond_external_payment(
         else:
             unit.payment_state = "CONTESTED"
         unit.updated_at = now
-        if decision == "confirm" and record.state == "SETTLED" and isinstance(unit, WorkDay):
-            from app.modules.work.lifecycle import on_external_settled
+        if decision == "confirm" and record.state == "SETTLED":
+            if isinstance(unit, WorkDay):
+                from app.modules.work.lifecycle import on_external_settled
 
-            await on_external_settled(session, assignment, unit, now=now, settings=settings)
+                await on_external_settled(session, assignment, unit, now=now, settings=settings)
+            else:
+                # Prompt 16: RECORD_ONLY hourly obligations settle through the
+                # same counterparty-confirmed receipt path as daily units.
+                from app.modules.work.hourly_lifecycle import on_hourly_external_settled
+
+                await on_hourly_external_settled(
+                    session, assignment, unit, now=now, settings=settings
+                )
     await scheduler.cancel(
         session,
         action_type="EXTERNAL_DECLARATION_EXPIRE",

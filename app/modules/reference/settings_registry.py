@@ -393,6 +393,22 @@ REGISTRY: Final[tuple[SettingDef, ...]] = (
         maximum=10**11,
         nullable=True,
     ),
+    _int(
+        "WAGE_FLOOR_PER_HOUR_PAISE",
+        None,
+        unit="paise",
+        description=(
+            "Authoritative minimum hourly wage floor (O1A) for accepting hourly "
+            "wage reductions. Typed and separate from the daily floor: it is "
+            "never derived automatically from a daily rate. NULL means no "
+            "authoritative floor is configured and hourly reductions fail "
+            "closed; no statutory rate is ever invented here."
+        ),
+        owner="16",
+        minimum=0,
+        maximum=10**11,
+        nullable=True,
+    ),
     # --- External payments ------------------------------------------------------
     _int(
         "EXTERNAL_DECLARATION_TTL_SECONDS",

@@ -339,10 +339,25 @@ async def complete_locked(
     result: HandlerResult,
     now: dt.datetime,
 ) -> None:
-    """Record completion on an already-fenced, locked action row (Mode A)."""
+    """Record completion on an already-fenced, locked action row (Mode A).
+
+    A business transition may cancel *the very timer that is executing it*
+    (for example a silent auto-approval that also makes the remaining approval
+    reminders moot). Because the row is fenced and locked by this transaction,
+    no other writer can have cancelled it, so a populated ``cancelled_at`` here
+    is always that self-cancel artifact. Completion wins — the business effect
+    already committed — and the cancel fields are cleared so the row stays
+    coherent with ``cancelled_state_coherent``; the artifact is recorded in the
+    result instead of being silently lost.
+    """
+    payload = dict(result.result or {})
+    if row.cancelled_at is not None:
+        payload["timer_cancelled_during_execution"] = row.cancel_reason
+        row.cancelled_at = None
+        row.cancel_reason = None
     row.status = "done"
     row.completed_at = now
-    row.result = dict(result.result or {})
+    row.result = payload
     row.last_error = None
     row.lease_token = None
     row.lease_expires_at = None

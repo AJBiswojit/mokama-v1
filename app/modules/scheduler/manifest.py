@@ -509,6 +509,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "hourly session still open after reminder",
         "support queue escalation",
         "admin alert + audit",
+        readiness="implemented",
     ),
     _business(
         "NEXT_DAY_FUNDING_REMINDER_18",
@@ -637,6 +638,11 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "session still active",
         "reminder for the planned clock-out",
         "notification; audit",
+        # Owner decision O5' (Prompt 16): this canonical name is the ONLY
+        # hourly clock-out reminder. It is implemented by Prompt 16's hourly
+        # handler; the Part M8 narrative alias HOURLY_CLOCK_OUT_REMINDER above
+        # stays permanently `future` and must never be registered or executed.
+        readiness="implemented",
     ),
     _business(
         "MATCH_AUTOEXPIRE",
