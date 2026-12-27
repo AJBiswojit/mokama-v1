@@ -18,11 +18,12 @@ from app.core.idempotency import (
 )
 from app.core.uow import TransactionSession, UnitOfWork
 from app.modules.auth.router import Current
-from app.modules.work import service
+from app.modules.work import hourly_lifecycle, service
 from app.modules.work.schemas import (
     ApproveRequest,
     ArriveRequest,
     EarlyFinishRequestCreate,
+    HourlyApproveRequest,
     MarkAbsentRequest,
     NoShowDecisionRequest,
     ReportNoShowRequest,
@@ -478,6 +479,150 @@ async def get_work_day(
     response = JSONResponse(content=_jsonable(body))
     _private(response)
     return response
+
+
+@router.get("/sessions/{session_id}")
+async def get_hourly_session(
+    session_id: uuid.UUID,
+    request: Request,
+    current: Current,
+) -> JSONResponse:
+    user_id = _principal(current)
+    async with UnitOfWork(request.app.state.sessionmaker) as uow:
+        body = await hourly_lifecycle.hourly_session_view(
+            uow.session, session_id=session_id, actor_id=user_id
+        )
+    response = JSONResponse(content=_jsonable(body))
+    _private(response)
+    return response
+
+
+@router.post("/sessions/{session_id}/on-the-way")
+async def session_on_the_way(
+    session_id: uuid.UUID,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    _require_role(current, "worker")
+    user_id = _principal(current)
+    return await _mutate(
+        request,
+        user_id=user_id,
+        key=idempotency_key,
+        route="work.hourly_on_the_way",
+        body={"session_id": str(session_id)},
+        work=lambda session: hourly_lifecycle.on_the_way(
+            session,
+            session_id=session_id,
+            actor_id=user_id,
+            now=request.app.state.clock.now(),
+        ),
+    )
+
+
+@router.post("/sessions/{session_id}/clock-in")
+async def session_clock_in(
+    session_id: uuid.UUID,
+    body: ArriveRequest,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    _require_role(current, "worker")
+    user_id = _principal(current)
+    return await _mutate(
+        request,
+        user_id=user_id,
+        key=idempotency_key,
+        route="work.hourly_clock_in",
+        body={"session_id": str(session_id)},
+        work=lambda session: hourly_lifecycle.clock_in(
+            session,
+            session_id=session_id,
+            actor_id=user_id,
+            now=request.app.state.clock.now(),
+            latitude=body.latitude,
+            longitude=body.longitude,
+        ),
+    )
+
+
+@router.post("/sessions/{session_id}/confirm-clock-in")
+async def session_confirm_clock_in(
+    session_id: uuid.UUID,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    _require_role(current, "employer")
+    user_id = _principal(current)
+    return await _mutate(
+        request,
+        user_id=user_id,
+        key=idempotency_key,
+        route="work.hourly_confirm_clock_in",
+        body={"session_id": str(session_id)},
+        work=lambda session: hourly_lifecycle.confirm_clock_in(
+            session,
+            session_id=session_id,
+            actor_id=user_id,
+            actor_type="employer",
+            now=request.app.state.clock.now(),
+        ),
+    )
+
+
+@router.post("/sessions/{session_id}/clock-out")
+async def session_clock_out(
+    session_id: uuid.UUID,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    _require_role(current, "worker")
+    user_id = _principal(current)
+    return await _mutate(
+        request,
+        user_id=user_id,
+        key=idempotency_key,
+        route="work.hourly_clock_out",
+        body={"session_id": str(session_id)},
+        work=lambda session: hourly_lifecycle.clock_out(
+            session,
+            session_id=session_id,
+            actor_id=user_id,
+            now=request.app.state.clock.now(),
+        ),
+    )
+
+
+@router.post("/sessions/{session_id}/approve")
+async def session_approve(
+    session_id: uuid.UUID,
+    body: HourlyApproveRequest,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    _require_role(current, "employer")
+    user_id = _principal(current)
+    return await _mutate(
+        request,
+        user_id=user_id,
+        key=idempotency_key,
+        route="work.hourly_approve",
+        body={"session_id": str(session_id), **body.model_dump(mode="json")},
+        work=lambda session: hourly_lifecycle.approve(
+            session,
+            session_id=session_id,
+            actor_id=user_id,
+            actor_type="employer",
+            now=request.app.state.clock.now(),
+            approved_minutes=body.approved_minutes,
+            bonus_paise=body.bonus_paise,
+        ),
+    )
 
 
 __all__ = ["router"]

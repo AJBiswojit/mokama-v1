@@ -2138,3 +2138,48 @@ remains Prompt 17 work.
 `test_timer_reconciliation_skips_unfunded_escrow_days`,
 `test_timer_reconciliation_wrong_run_at_is_review_required`, and
 `test_timer_reconciliation_batches_with_cursor`.
+
+## D-16-A — Hourly seconds-to-minutes rounding (2026-12-27)
+
+**Context.** Prompt 16 computes `worked_minutes` from authoritative server
+`clock_in_at` and `clock_out_at` timestamps. A deterministic rounding rule is
+needed for second boundaries without truncating individual timestamps or using
+floating-point arithmetic.
+
+**Decision.** Use `ROUND_HALF_UP` to the nearest whole minute for the complete
+recorded session elapsed duration (`Decimal` / integer arithmetic only). Preserve
+original `clock_in_at` and `clock_out_at` timestamps at full precision; apply
+minute rounding once to total elapsed duration (`0m00s→0`, `0m29s→0`, `0m30s→1`,
+`0m59s→1`, `1m00s→1`, `1m29s→1`, `1m30s→2`, `59m30s→60`, `60m30s→61`).
+Zero or negative elapsed durations are rejected as ordinary completion. Positive
+sessions that round to zero retain recorded evidence for correction/review and
+are never silently marked paid, forfeited, or awarded completion Honour. This
+rounding policy remains subject to applicable wage-policy validation before
+production activation.
+
+## D-16-B — Wage proposal representation for hourly reductions (2026-12-27)
+
+**Context.** `WageProposal` stores monetary `amount_paise` for daily work.
+Hourly reduction proposals also need explicit minute-level provenance so the
+worker sees both time and monetary consequences before accepting.
+
+**Decision.** Reuse `WageProposal.amount_paise` without changing its monetary
+meaning. Preserve explicit minute-level provenance (original recorded minutes,
+original calculated wage, proposed approved minutes, proposed wage, monetary
+adjustment, accepted rate/policy, session/assignment/proposal identity, worker
+acceptance evidence, and server timestamps) in immutable `HourlySessionEvent`
+and audit metadata. Never infer `approved_minutes` solely by dividing a rounded
+monetary amount by the hourly rate. No unilateral reduction is permitted.
+
+## D-16-C — Minimal forward schema for hourly execution (2026-12-27)
+
+**Context.** Prompt 15's `0007_work_execution` already created
+`hourly_sessions`, `hourly_session_events`, and `session_id` support on
+`wage_proposals` and `arrival_checks`.
+
+**Decision.** Add a single minimal forward migration
+`0008_hourly_work_execution` adding two nullable provenance columns to
+`hourly_sessions`: `clock_in_confirmed_by VARCHAR(16)` (CHECK against
+`WorkActor`) and `no_show_declared_at TIMESTAMPTZ` (CHECK coherent with
+`status = 'NO_SHOW'`). Historical rows and previous migrations are untouched;
+no duplicate employment, attendance, or payment tables are introduced.

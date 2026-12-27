@@ -122,7 +122,12 @@ class HourlySession(UUIDPrimaryKey, Timestamped, Base):
         ),
         enum_check(SessionStatus, column="status", name="status_valid"),
         enum_check(WorkPaymentState, column="payment_state", name="payment_state_valid"),
+        enum_check(WorkActor, column="clock_in_confirmed_by", name="clock_in_confirmed_by_valid"),
         enum_check(WorkActor, column="approved_by", name="approved_by_valid"),
+        CheckConstraint(
+            "status <> 'NO_SHOW' OR no_show_declared_at IS NOT NULL",
+            name="no_show_declared_coherent",
+        ),
         Index("ix_hourly_sessions_assignment_status", "assignment_id", "status"),
         Index("ix_hourly_sessions_schedule", "scheduled_start_at", "status"),
         Index("ix_hourly_sessions_payment_state", "payment_state"),
@@ -138,6 +143,7 @@ class HourlySession(UUIDPrimaryKey, Timestamped, Base):
     on_the_way_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     clock_in_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     clock_in_confirmed_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    clock_in_confirmed_by: Mapped[str | None] = mapped_column(String(16), nullable=True)
     clock_out_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     max_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
     worked_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -156,6 +162,8 @@ class HourlySession(UUIDPrimaryKey, Timestamped, Base):
     response_overdue: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false")
     )
+    #: Server instant a NO_SHOW was declared (Prompt 16, mirrors work_days).
+    no_show_declared_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
 
 
 class WorkDayEvent(UUIDPrimaryKey, CreatedAt, Base):

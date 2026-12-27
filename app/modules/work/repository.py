@@ -18,7 +18,7 @@ from app.core.errors import Forbidden, NotFound
 from app.core.uow import TransactionSession
 from app.db.models.identity import User, UserRoleAssignment
 from app.db.models.jobs import BookingAssignment, Job
-from app.db.models.work import WageProposal, WorkDay, WorkFinishRequest
+from app.db.models.work import HourlySession, WageProposal, WorkDay, WorkFinishRequest
 
 
 async def lock_work_chain(
@@ -42,6 +42,33 @@ async def lock_work_chain(
     if job is None or assignment is None or day is None:
         raise NotFound()
     return job, assignment, day
+
+
+async def lock_hourly_chain(
+    session: TransactionSession, session_id: uuid.UUID
+) -> tuple[Job, BookingAssignment, HourlySession]:
+    """Lock job -> assignment -> hourly session for one hourly unit."""
+    peek = (
+        await session.execute(
+            select(HourlySession.job_id, HourlySession.assignment_id).where(
+                HourlySession.id == session_id
+            )
+        )
+    ).one_or_none()
+    if peek is None:
+        raise NotFound()
+    job = await session.scalar(select(Job).where(Job.id == peek.job_id).with_for_update())
+    assignment = await session.scalar(
+        select(BookingAssignment)
+        .where(BookingAssignment.id == peek.assignment_id)
+        .with_for_update()
+    )
+    hourly = await session.scalar(
+        select(HourlySession).where(HourlySession.id == session_id).with_for_update()
+    )
+    if job is None or assignment is None or hourly is None:
+        raise NotFound()
+    return job, assignment, hourly
 
 
 async def lock_proposal_chain(

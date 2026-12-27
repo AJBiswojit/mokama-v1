@@ -57,3 +57,8 @@ class RespondProposalRequest(StrictModel):
 
 class NoShowDecisionRequest(StrictModel):
     decision: Literal["reopen", "cancel"]
+
+
+class HourlyApproveRequest(StrictModel):
+    approved_minutes: int | None = Field(default=None, ge=0, le=24 * 60 * 7)
+    bonus_paise: int = Field(default=0, ge=0, le=10**11)
