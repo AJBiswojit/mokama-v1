@@ -1,5 +1,76 @@
 # Implementation progress
 
+## Prompt 16 — Hourly work execution (active branch, PR #20)
+
+Branch `arena/568ec0a0-mokama-v1` (PR #20), based on `main` at
+`833dce1de5df2f92dc797e532ebb2924b54341a7` (merged PR #19, Prompt 15).
+Migration `0008_hourly_work_execution` is the sole head: `hourly_sessions`
+`clock_in_confirmed_by` / `no_show_declared_at` / O3A `payable_minutes` / O7A
+`approved_additional_minutes` with `worked_requires_clock_out`,
+`payable_within_worked` and `approved_within_bounds` CHECKs,
+`hourly_session_events.evidence` (JSONB, strict allowlist), and the
+`hourly_additional_work_authorizations` + `hourly_attendance_corrections` ledgers
+(runtime SELECT/INSERT/UPDATE, never DELETE). 71 ORM-registered tables; both
+downgrades refuse while their facts exist. Decisions D-16-A..D-16-N.
+
+The Prompt 16 final acceptance gate (§1–§9) added executed HTTP, RECORD_ONLY and
+concurrency evidence and corrected four demonstrated defects (D-16-I daily
+self-cancel, D-16-K double bonus payment, D-16-L approval after cancellation,
+D-16-N non-party read disclosure) plus the never-armed hourly no-show reminder
+(D-16-M). See the gate report and `docs/CHANGELOG.md`.
+
+The Prompt 16 review of PR #20 found 18 defects; all are corrected:
+D-1 immutable funding anchor (clock-out writes `worked_minutes`/`payable_minutes`
+only); D-2 approval performs settlement (ESCROW release + refund of the unearned
+remainder, RECORD_ONLY obligation with 24h/72h timers); D-3 ESCROW clock-in
+requires a funded base principal; D-4 bonuses funded via `topup:bonus:{session}`;
+D-5 an accepted reduction is a minute ceiling applied once (never also deducted);
+D-6/O7A approval can never exceed `min(payable, contracted_max)`; D-7 no-show
+refunds principal, records `worker_no_show`, arms the decision timer and notifies
+both parties; D-8 the clock-out reminder is a durable localized notification;
+D-9 the fixtures now detect all of the above; D-10 `schedule_activation` arms the
+hourly timers (no-show reminder/declare, `SESSION_REMINDER`, 24h overdue; clock-out
+arms 12h/22h reminders + auto-approval); D-11 hourly audit rows use
+`hourly_session`; D-12 accept/reject re-check the worker role + live role row;
+D-13 one proposal namespace dispatching on the persisted owner; D-14 TTL from
+`WAGE_PROPOSAL_TTL_SECONDS`; D-15 the durable timer is the single expiry writer and
+the HTTP path refuses without mutating; D-16 a zero-rounded session is routed to
+support review (flagged, never silently paid or forfeited); D-17 the party read
+view never takes `FOR UPDATE`; D-18 one constant per policy value
+(`CLOCK_OUT_OVERDUE_HOURS`).
+
+Owner decisions: O5′ `SESSION_REMINDER` is the only hourly clock-out reminder and
+its handler is activated while `HOURLY_CLOCK_OUT_REMINDER` stays a permanently
+non-executable alias (owner field left at Prompt 12 provenance; the semantic
+conflict is recorded in `docs/DECISIONS.md` D-16-H and `docs/SCHEDULER.md` §16);
+O2A strict allowlisted structured provenance on every monetary event; O1A typed
+`WAGE_FLOOR_PER_HOUR_PAISE` (never derived from the daily floor, consulted only for
+reductions, fails closed, never blocks full-wage approval, synthetic test
+fixtures); O3A `payable_minutes` from `max(scheduled_start, clock_in)` with early
+presence preserved; O4A append-only attendance corrections; O6 durable
+occurrence-specific additional-hours authorizations with
+`topup:overage:{session}:{authorization}` identity; O7A bounded base minutes with
+separately identified additional minutes and preserved overage; O8A one minimal
+localized reminder template (en/hi/or) reusing existing templates elsewhere.
+
+Evidence: `tests/unit/test_hourly_state.py` (23), `tests/integration/test_work_hourly.py`
+(3, invalid D-1/D-5 assertions corrected), `tests/integration/test_work_hourly_execution.py`
+(24, one or more per audit finding, including a real `mokama_app` restricted-role
+run plus denied UPDATE/DELETE/TRUNCATE, a real claim/fence/complete auto-approval
+cycle, and the zero-due closure of a fully reduced ESCROW session); 50 hourly
+tests in total. Local gates on the final tree: `ruff check` and
+`ruff format --check` clean (345 files), strict `mypy` clean (279 source files),
+`scripts/check_docs.py` (9/9), docker-config validation, CI-workflow structure
+validation and `pip-audit` (no known vulnerabilities) pass; `alembic heads`
+(`0008_hourly_work_execution`) and `alembic check` report no autogenerate drift on
+a schema recreated from scratch. `make ci-tests`: gate 1 integration **749
+passed**, gate 2 unit **609 passed**, gate 3 full suite+coverage **1,359 passed, 0
+failed, 0 skipped**, coverage **88.39%** (85% floor retained). Remote CI on the
+final head `4dd8f5b`: run `52122421542` (pull_request) and run `52122417023`
+(push), five jobs each — lint+types+tests on Python 3.11 and 3.12, dependency
+audit, workflow syntax and webhook async diagnostics — all green. No merge, no
+Prompt 17 work and no real-money movement was enabled.
+
 ## Prompt 15 — Per-day work execution (active branch)
 
 Branch `arena/aae02a25-mokama-v1`, based on `924b67bccd30f6524eca58721cee6f8fe97e915a` (merged PR #18, Prompt 14). Migration `0007_work_execution` (sole head) adds `work_days.no_show_declared_at`, due-nonnegative CHECKs, one-pending-wage-proposal partial unique indexes, allowlist-protected nullable job site coordinates with pair/range CHECKs, and (targeted corrections) the `work_finish_requests` mutual early-finish ledger; downgrade refuses while Prompt 15 facts exist. 69 ORM-registered tables. See `docs/WORK_EXECUTION.md` and decisions D-15-01..D-15-08.
@@ -639,7 +710,7 @@ Status options: PLANNED / IN_PROGRESS / IMPLEMENTED / SANDBOX_VERIFIED / CI_VERI
 | 13 | Payments core (ledger, provider interface, mock provider, webhooks) | MERGED | PR #17 merged into `main` (base of Prompt 14). Payment API, signed webhook inbox, column-scoped integrity migration, RECORD_ONLY declaration lifecycle. No live ESCROW or real-money movement. |
 | 14 | Escrow flows (fund, release, refund, compensation, top-up, reconciliation) | MERGED | PR #18 merged into `main` at `924b67bc`. Migration `0006_escrow_lifecycle`; see Prompt 14 section. |
 | 15 | Per-day work execution | IMPLEMENTED | Branch `arena/aae02a25-mokama-v1` (PR pending). Migration `0007_work_execution`; see Prompt 15 section and `docs/WORK_EXECUTION.md`. |
-| 16 | Hourly work execution | PLANNED | — |
+| 16 | Hourly work execution | IMPLEMENTED | Branch `arena/568ec0a0-mokama-v1` (PR #20). Migration `0008_hourly_work_execution`; see the Prompt 16 section, `docs/WORK_EXECUTION.md` and decisions D-16-A..H. |
 | 17 | Disputes | PLANNED | — |
 | 18 | Admin console APIs | PLANNED | — |
 | 19 | AI module | PLANNED | — |

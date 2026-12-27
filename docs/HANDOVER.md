@@ -1,6 +1,42 @@
 # Session handover
 
-## Current task — Prompt 15: Per-day work execution
+## Current task — Prompt 16: Hourly work execution (audit corrections complete)
+
+PR **#20** (head `arena/568ec0a0-mokama-v1`) implements Prompt 16. The PR #20
+review produced 18 findings (D-1…D-18) plus owner decisions O1A/O2A/O3A/O4A/O5′/
+O7A/O8A; all corrections are implemented on that branch and the repo gates are
+green locally (see the implementation report in the PR conversation).
+
+State: `0008_hourly_work_execution` is the sole head (71 ORM-registered tables).
+The hourly machine is `app/modules/work/hourly.py` (pure policy) plus
+`hourly_lifecycle.py` (durable transitions); it reuses the Prompt 15 session row,
+the append-only `hourly_session_events` ledger, the Prompt 14 settlement verbs and
+the Prompt 09 scheduler. `computed_amount_paise` is the immutable funding anchor;
+O3A payable minutes, O7A approved base/additional minutes and the outstanding
+overage stay separately identifiable; approval settles, and `PAID` comes only from
+provider/counterparty confirmation. See `docs/WORK_EXECUTION.md` (hourly section),
+`docs/DECISIONS.md` D-16-A..H, `docs/SCHEDULER.md` §16 and `docs/SCHEMA_INVENTORY.md`.
+
+The Prompt 16 **final targeted acceptance gate** (§1–§9) then re-used that
+evidence and added: real-ASGI HTTP coverage of every hourly route
+(`test_work_hourly_api.py`), RECORD_ONLY end to end
+(`test_work_hourly_record_only.py`), hourly races on independent PostgreSQL
+connections (`test_work_hourly_concurrency.py`), a contested-obligation/ledger
+conservation proof, a cancellation-then-approval convergence proof and an executed
+timer inventory. Four demonstrated defects were corrected: the daily self-cancel
+constraint violation (D-16-I, reproduced on the real engine), the double bonus
+payment (D-16-K), approval-after-cancellation raising `capture_capacity_exceeded`
+(D-16-L), non-party reads disclosing existence (D-16-N) and the never-armed hourly
+no-show reminder (D-16-M). Decisions D-16-I..D-16-N.
+
+Not done / next owners: Prompt 17 adjudicates contested attendance corrections,
+claimed no-shows and unfunded overage obligations (they are preserved, never
+silently paid or dropped), and owns the undefined hourly cancellation compensation
+basis (D-16-J keeps paying only recorded earned time; D-14-01 is unchanged).
+Cancellation compensation percentages for hourly units remain an owner decision,
+not an invented formula. Real provider execution is Prompt 21.
+
+## Previous task — Prompt 15: Per-day work execution
 
 Branch `arena/aae02a25-mokama-v1`, based on `main` at
 `924b67bccd30f6524eca58721cee6f8fe97e915a` (merged PR #18, Prompt 14).
