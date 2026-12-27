@@ -29,6 +29,7 @@ from app.modules.requests.state import (
     RequestActor,
     RequestTransition,
     assignment_edge,
+    assignment_transition_for,
     edge_for,
     refuse_future_assignment,
     request_occurrence_key,
@@ -140,8 +141,6 @@ def test_only_the_record_only_assignment_edge_exists() -> None:
     ("source", "target", "owner"),
     [
         ("accepted_awaiting_funding", "booked", "14"),
-        ("booked", "in_progress", "15/16"),
-        ("in_progress", "completed", "15/16"),
     ],
 )
 def test_forward_assignment_boundaries_name_their_owner(
@@ -150,6 +149,15 @@ def test_forward_assignment_boundaries_name_their_owner(
     error = refuse_future_assignment(source, target)
     assert error.details["owner_prompt"] == owner
     assert error.details["boundary"] == "future_prompt_owned"
+
+
+def test_prompt_15_work_assignment_edges_are_executable() -> None:
+    """Prompt 15 made the start/complete assignment edges executable."""
+    assert assignment_transition_for("booked", "in_progress") is AssignmentTransition.START_WORK
+    assert assignment_transition_for("booked", "completed") is AssignmentTransition.COMPLETE
+    assert assignment_transition_for("in_progress", "completed") is AssignmentTransition.COMPLETE
+    error = refuse_future_assignment("booked", "in_progress")
+    assert "owner_prompt" not in error.details
 
 
 # ---------------------------------------------------------------------------

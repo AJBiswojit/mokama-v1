@@ -328,7 +328,10 @@ async def create_orders(
         select(BookingAssignment)
         .where(
             BookingAssignment.job_id == job.id,
-            BookingAssignment.status.in_(("accepted_awaiting_funding", "booked")),
+            # Prompt 15: once the first arrival moves the assignment to
+            # in_progress, later rolling tranches must still be fundable —
+            # the capture path already accepts in_progress below.
+            BookingAssignment.status.in_(("accepted_awaiting_funding", "booked", "in_progress")),
         )
         .with_for_update()
     )
@@ -614,7 +617,9 @@ async def _reported_gateway_fee(
     )
 
 
-async def capture(session: TransactionSession, event: PaymentEvent, *, now: dt.datetime) -> str:
+async def capture(
+    session: TransactionSession, event: PaymentEvent, *, now: dt.datetime, settings: Any = None
+) -> str:
     payload = event.payload
     reference = payload.get("order_id") or payload.get("provider_reference")
     if not reference:
@@ -690,6 +695,27 @@ async def capture(session: TransactionSession, event: PaymentEvent, *, now: dt.d
         and account.verified_at is not None
         and payload.get("provider_account_id") == account.provider_account_id
     )
+    # A Prompt 15 bonus top-up keeps its own funding deadline from approval.
+    # The base wage may already have settled and completed the assignment
+    # before the employer funds that bonus, so "completed" must not by itself
+    # make an otherwise live top-up capture late. Only top-ups (never base
+    # tranches) for approved/paid work days qualify; the order- and
+    # tranche-deadline checks below still apply unchanged.
+    assignment_allows_capture = assignment.status in {
+        "accepted_awaiting_funding",
+        "booked",
+        "in_progress",
+    }
+    if (
+        not assignment_allows_capture
+        and assignment.status == "completed"
+        and tranche.kind == "topup"
+        and tranche.work_day_id is not None
+    ):
+        day_status = await session.scalar(
+            select(WorkDay.status).where(WorkDay.id == tranche.work_day_id)
+        )
+        assignment_allows_capture = day_status in {"APPROVED", "AUTO_APPROVED", "PAID"}
     if amount_paise > remaining or (
         amount_paise != remaining
         and not (
@@ -700,7 +726,7 @@ async def capture(session: TransactionSession, event: PaymentEvent, *, now: dt.d
     elif (
         order.status not in {"READY", "OPEN", "PARTIALLY_CAPTURED"}
         or not account_valid
-        or assignment.status not in {"accepted_awaiting_funding", "booked", "in_progress"}
+        or not assignment_allows_capture
         # The signed occurrence cannot revive an order/booking that has already
         # expired in this transaction, even if its scheduler is late. Conversely,
         # a backdated event received before expiry must not bypass provider time.
@@ -809,6 +835,11 @@ async def capture(session: TransactionSession, event: PaymentEvent, *, now: dt.d
             - dt.timedelta(seconds=int(assignment.terms_snapshot["hold_warning_seconds"])),
         )
         await cancel_action(session, "TRANCHE_FUNDING_EXPIRE", order.id, now)
+        if tranche.kind == "topup":
+            # Prompt 15: a bonus top-up funded after approval releases now.
+            from app.modules.work.lifecycle import on_topup_funded
+
+            await on_topup_funded(session, tranche, now=now)
     if assignment.status == "accepted_awaiting_funding" and await funded(session, assignment):
         from app.modules.work.bootstrap import bootstrap
 
@@ -840,6 +871,10 @@ async def capture(session: TransactionSession, event: PaymentEvent, *, now: dt.d
         from app.modules.payments.handlers import schedule_rolling
 
         await schedule_rolling(session, assignment, now)
+        # Prompt 15: the booking is now active; attendance timers start here.
+        from app.modules.work.lifecycle import schedule_activation
+
+        await schedule_activation(session, assignment, now, settings=settings)
         request = await session.scalar(
             select(JobRequest).where(
                 JobRequest.job_id == job.id,
@@ -868,7 +903,7 @@ async def capture(session: TransactionSession, event: PaymentEvent, *, now: dt.d
                 actor_type="system",
                 actor_id=None,
                 now=now,
-                settings=Defaults(),
+                settings=settings if settings is not None else Defaults(),
                 evidence={
                     "assignment_id": str(assignment.id),
                     "request_id": str(request.id),

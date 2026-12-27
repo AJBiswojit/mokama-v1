@@ -398,6 +398,28 @@ async def any_assignment_exists(session: TransactionSession, job_id: uuid.UUID) 
     )
 
 
+async def live_assignment_exists(session: TransactionSession, job_id: uuid.UUID) -> bool:
+    """Whether an assignment that has not reached a terminal state exists.
+
+    Mirrors the ``uq_booking_assignments_active_job`` partial unique index:
+    terminal assignments (completed/cancelled/expired — e.g. the original
+    worker after a Prompt 15 no-show reopen) no longer block a replacement
+    solicitation for the job's remaining dates.
+    """
+    return bool(
+        await session.scalar(
+            select(BookingAssignment.id)
+            .where(
+                BookingAssignment.job_id == job_id,
+                BookingAssignment.status.in_(
+                    ("accepted_awaiting_funding", "booked", "in_progress")
+                ),
+            )
+            .limit(1)
+        )
+    )
+
+
 __all__ = [
     "active_assignment_for_job",
     "add_assignment",
@@ -411,6 +433,7 @@ __all__ = [
     "blocked_between",
     "job_assignments",
     "list_requests",
+    "live_assignment_exists",
     "lock_interest",
     "lock_request",
     "pending_request_for_job",

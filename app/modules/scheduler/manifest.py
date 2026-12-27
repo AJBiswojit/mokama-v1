@@ -261,6 +261,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "arrival recorded, employer confirmation still pending; arrival protections apply",
         "auto-confirm arrival",
         "arrival_auto_confirmed notification; work event audit",
+        readiness="implemented",
     ),
     _business(
         "NO_SHOW_REMINDER",
@@ -270,6 +271,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "shift started, neither arrival nor no-fault exception recorded",
         "remind both parties",
         "no_show_reminder notification via outbox",
+        readiness="implemented",
     ),
     _business(
         "NO_SHOW_DECLARE",
@@ -281,6 +283,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "required before honour effect",
         "mark no-show, refund day",
         "no_show_declared notification; honour event only with eligible evidence; audit",
+        readiness="implemented",
     ),
     _business(
         "APPROVAL_REMINDER_12H",
@@ -290,6 +293,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "work submitted for review, employer not yet decided",
         "remind employer",
         "approval_reminder notification via outbox",
+        readiness="implemented",
     ),
     _business(
         "APPROVAL_REMINDER_22H",
@@ -299,6 +303,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "work submitted for review, employer not yet decided",
         "remind employer",
         "approval_reminder notification via outbox",
+        readiness="implemented",
     ),
     _business(
         "AUTO_APPROVE",
@@ -308,6 +313,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "work submitted for review, employer still silent; uses the module state machine",
         "approve and release",
         "work_auto_approved notification; employer_silent_review honour event; audit",
+        readiness="implemented",
     ),
     _business(
         "WAGE_PROPOSAL_EXPIRE",
@@ -317,6 +323,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "proposal still pending decision",
         "expire proposal",
         "wage_proposal_decided notification (expired)",
+        readiness="implemented",
     ),
     _business(
         "DISPUTE_RESPONSE_DUE",
@@ -472,7 +479,8 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "shift_end",
         "shift ended without a completion submission",
         "support queue reminder",
-        "work_finished_review_started notification",
+        "admin alert + audit (support queue)",
+        readiness="implemented",
     ),
     _business(
         "WORK_COMPLETION_OVERDUE",
@@ -482,6 +490,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "completion still missing after reminder",
         "support queue escalation",
         "admin alert + audit",
+        readiness="implemented",
     ),
     _business(
         "HOURLY_CLOCK_OUT_REMINDER",
@@ -550,6 +559,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "exceptions and appeal rights preserved",
         "expire no-show decision window",
         "audit; dispute/appeal paths unchanged",
+        readiness="implemented",
     ),
     _recurring(
         "DISPUTE_OVERDUE_DIGEST",
@@ -567,15 +577,17 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "external payment still outstanding",
         "remind responsible party",
         "notification via outbox; audit",
+        readiness="implemented",
     ),
     _business(
         "EXTERNAL_PAYMENT_ESCALATE",
-        "16",
+        "15/16",
         "external_payment_record",
         "agreed due + 72 hours",
         "external payment still outstanding after reminder",
         "escalate to support",
         "admin alert + audit",
+        readiness="implemented",
     ),
     _business(
         "EXTERNAL_DECLARATION_EXPIRE",

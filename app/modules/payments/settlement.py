@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
@@ -98,8 +99,19 @@ async def derive_status(session: TransactionSession, tranche: EscrowTranche) -> 
         await transition(session, tranche, "FUNDED")
 
 
-async def sync_work_payment(session: TransactionSession, tranche: EscrowTranche) -> None:
-    """Mirror confirmed financial facts, never approval or provider acknowledgement."""
+async def sync_work_payment(
+    session: TransactionSession,
+    tranche: EscrowTranche,
+    *,
+    now: dt.datetime,
+    settings: Any = None,
+) -> None:
+    """Mirror confirmed financial facts, never approval or provider acknowledgement.
+
+    Prompt 15: the transition into SETTLED is the only moment a daily unit
+    may become PAID, so the work lifecycle hook runs here (provider-confirmed
+    evidence only) with the caller's clock/settings threaded through.
+    """
     model = WorkDay if tranche.work_day_id is not None else HourlySession
     unit_id = tranche.work_day_id or tranche.session_id
     if unit_id is None:
@@ -173,7 +185,17 @@ async def sync_work_payment(session: TransactionSession, tranche: EscrowTranche)
                 )
                 optional_due = optional_due or settled < principal
         if not optional_due:
+            was_settled = unit.payment_state == "SETTLED"
             unit.payment_state = "SETTLED"
+            if not was_settled and isinstance(unit, WorkDay):
+                from app.modules.work.lifecycle import on_unit_payment_settled
+
+                await on_unit_payment_settled(
+                    session,
+                    unit,
+                    now=now,
+                    settings=settings,
+                )
             return
     if any(row.kind == "RELEASE" and row.capture_id in base_captures for row in confirmed):
         unit.payment_state = "PARTIALLY_PAID"
@@ -359,7 +381,7 @@ async def reserve(
         raise Conflict(details={"reason": "capture_capacity_exceeded"})
     if not unexpected:
         await derive_status(session, tranche)
-        await sync_work_payment(session, tranche)
+        await sync_work_payment(session, tranche, now=now)
     await scheduler.schedule(
         session,
         action_type="TRANCHE_STUCK_CHECK",
@@ -519,7 +541,7 @@ async def freeze_tranche(
     if captured <= reserved:
         raise Conflict(details={"reason": "financial_operation_committed_or_unfunded"})
     await transition(session, tranche, "ON_HOLD_DISPUTE", actor_id=actor)
-    await sync_work_payment(session, tranche)
+    await sync_work_payment(session, tranche, now=now)
     work_id = tranche.work_day_id or tranche.session_id
     if work_id is None:
         raise Conflict(details={"reason": "tranche_work_unit_missing"})
@@ -681,7 +703,7 @@ async def _sync_dispute_settlement(
 
 
 async def confirm_operation(
-    session: TransactionSession, event: PaymentEvent, *, now: dt.datetime
+    session: TransactionSession, event: PaymentEvent, *, now: dt.datetime, settings: Any = None
 ) -> str:
     payload = event.payload
     reference = payload.get("provider_reference") or payload.get("payment_id")
@@ -925,7 +947,7 @@ async def confirm_operation(
         )
     await derive_status(session, tranche)
     if capture is None or capture.disposition == "APPLIED":
-        await sync_work_payment(session, tranche)
+        await sync_work_payment(session, tranche, now=now, settings=settings)
     await _sync_dispute_settlement(session, call, operation)
     await session.execute(
         insert(OutboxEvent)

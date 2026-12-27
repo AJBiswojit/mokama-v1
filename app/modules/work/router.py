@@ -1,0 +1,483 @@
+"""Authenticated daily-work HTTP boundaries (Part G6, Prompt 15)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import uuid
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Header, Request, Response
+from fastapi.responses import JSONResponse
+
+from app.core.errors import Forbidden
+from app.core.idempotency import (
+    EndpointResult,
+    IdempotencyContext,
+    request_fingerprint,
+    validate_key,
+)
+from app.core.uow import TransactionSession, UnitOfWork
+from app.modules.auth.router import Current
+from app.modules.work import service
+from app.modules.work.schemas import (
+    ApproveRequest,
+    ArriveRequest,
+    EarlyFinishRequestCreate,
+    MarkAbsentRequest,
+    NoShowDecisionRequest,
+    ReportNoShowRequest,
+    RespondEarlyFinishRequest,
+    RespondProposalRequest,
+    WageProposalCreate,
+)
+
+router = APIRouter(tags=["work"])
+Key = Annotated[str | None, Header(alias="Idempotency-Key")]
+
+
+def _principal(current: Any) -> uuid.UUID:
+    user, _session, _roles = current
+    return uuid.UUID(str(user.id))
+
+
+def _require_role(current: Any, role: str) -> None:
+    if not any(r.role == role and r.role_status == "active" for r in current[2]):
+        raise Forbidden(details={"reason": f"{role}_role_not_active"})
+
+
+def _private(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, (dt.datetime, dt.date)):
+        return value.isoformat()
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    return value
+
+
+async def _mutate(
+    request: Request,
+    *,
+    user_id: uuid.UUID,
+    key: Key,
+    route: str,
+    body: dict[str, Any],
+    work: Any,
+    status_code: int = 200,
+) -> JSONResponse:
+    context = IdempotencyContext(
+        key=validate_key(key),
+        scope=user_id,
+        route=route,
+        request_hash=request_fingerprint(
+            scope=user_id,
+            method=request.method,
+            route=route,
+            path_params=request.path_params,
+            body=body,
+        ),
+    )
+
+    async def operation(session: Any) -> EndpointResult:
+        transaction = TransactionSession(session)
+        return EndpointResult(status_code=status_code, body=_jsonable(await work(transaction)))
+
+    result = await context.execute(
+        store=request.app.state.idempotency_store,
+        sessionmaker=request.app.state.sessionmaker,
+        work=operation,
+        settings=request.app.state.settings,
+        clock=request.app.state.clock,
+    )
+    response = JSONResponse(content=result.body, status_code=result.status_code)
+    _private(response)
+    return response
+
+
+def _settings(request: Request) -> Any:
+    return request.app.state.settings_service
+
+
+async def _day_route(
+    request: Request,
+    current: Any,
+    key: Key,
+    *,
+    work_day_id: uuid.UUID,
+    route: str,
+    body: dict[str, Any],
+    call: Any,
+    status_code: int = 200,
+) -> JSONResponse:
+    user_id = _principal(current)
+    return await _mutate(
+        request,
+        user_id=user_id,
+        key=key,
+        route=route,
+        body={"work_day_id": str(work_day_id), **body},
+        status_code=status_code,
+        work=lambda session: call(session, user_id),
+    )
+
+
+@router.post("/work-days/{work_day_id}/arrive")
+async def arrive(
+    work_day_id: uuid.UUID,
+    body: ArriveRequest,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    _require_role(current, "worker")
+    return await _day_route(
+        request,
+        current,
+        idempotency_key,
+        work_day_id=work_day_id,
+        route="work.arrive",
+        body=body.model_dump(mode="json"),
+        call=lambda session, uid: service.arrive(
+            session,
+            actor_id=uid,
+            work_day_id=work_day_id,
+            latitude=body.latitude,
+            longitude=body.longitude,
+            now=request.app.state.clock.now(),
+            settings=_settings(request),
+        ),
+    )
+
+
+@router.post("/work-days/{work_day_id}/confirm-arrival")
+async def confirm_arrival(
+    work_day_id: uuid.UUID,
+    body: MarkAbsentRequest,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    _require_role(current, "employer")
+    return await _day_route(
+        request,
+        current,
+        idempotency_key,
+        work_day_id=work_day_id,
+        route="work.confirm_arrival",
+        body={},
+        call=lambda session, uid: service.confirm_arrival(
+            session,
+            actor_id=uid,
+            work_day_id=work_day_id,
+            now=request.app.state.clock.now(),
+            settings=_settings(request),
+        ),
+    )
+
+
+@router.post("/work-days/{work_day_id}/finish")
+async def finish(
+    work_day_id: uuid.UUID,
+    body: MarkAbsentRequest,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    _require_role(current, "worker")
+    return await _day_route(
+        request,
+        current,
+        idempotency_key,
+        work_day_id=work_day_id,
+        route="work.finish",
+        body={},
+        call=lambda session, uid: service.finish(
+            session,
+            actor_id=uid,
+            work_day_id=work_day_id,
+            now=request.app.state.clock.now(),
+            settings=_settings(request),
+        ),
+    )
+
+
+@router.post("/work-days/{work_day_id}/early-finish-requests", status_code=201)
+async def request_early_finish(
+    work_day_id: uuid.UUID,
+    body: EarlyFinishRequestCreate,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    _require_role(current, "worker")
+    return await _day_route(
+        request,
+        current,
+        idempotency_key,
+        work_day_id=work_day_id,
+        route="work.early_finish_request",
+        body={},
+        call=lambda session, uid: service.request_early_finish(
+            session,
+            actor_id=uid,
+            work_day_id=work_day_id,
+            now=request.app.state.clock.now(),
+            settings=_settings(request),
+        ),
+        status_code=201,
+    )
+
+
+async def _respond_early_finish(
+    request_id: uuid.UUID,
+    decision: str,
+    request: Request,
+    current: Current,
+    idempotency_key: Key,
+) -> JSONResponse:
+    _require_role(current, "employer")
+    user_id = _principal(current)
+    return await _mutate(
+        request,
+        user_id=user_id,
+        key=idempotency_key,
+        route=f"work.early_finish_{decision}",
+        body={"finish_request_id": str(request_id)},
+        work=lambda session: service.respond_early_finish(
+            session,
+            actor_id=user_id,
+            finish_request_id=request_id,
+            decision=decision,
+            now=request.app.state.clock.now(),
+            settings=_settings(request),
+        ),
+    )
+
+
+@router.post("/early-finish-requests/{request_id}/accept")
+async def accept_early_finish(
+    request_id: uuid.UUID,
+    body: RespondEarlyFinishRequest,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    return await _respond_early_finish(request_id, "accept", request, current, idempotency_key)
+
+
+@router.post("/early-finish-requests/{request_id}/reject")
+async def reject_early_finish(
+    request_id: uuid.UUID,
+    body: RespondEarlyFinishRequest,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    return await _respond_early_finish(request_id, "reject", request, current, idempotency_key)
+
+
+@router.post("/work-days/{work_day_id}/approve")
+async def approve(
+    work_day_id: uuid.UUID,
+    body: ApproveRequest,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    _require_role(current, "employer")
+    return await _day_route(
+        request,
+        current,
+        idempotency_key,
+        work_day_id=work_day_id,
+        route="work.approve",
+        body=body.model_dump(mode="json"),
+        call=lambda session, uid: service.approve(
+            session,
+            actor_id=uid,
+            work_day_id=work_day_id,
+            bonus_paise=body.bonus_paise,
+            now=request.app.state.clock.now(),
+            settings=_settings(request),
+        ),
+    )
+
+
+@router.post("/work-days/{work_day_id}/mark-absent")
+async def mark_absent(
+    work_day_id: uuid.UUID,
+    body: MarkAbsentRequest,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    _require_role(current, "employer")
+    return await _day_route(
+        request,
+        current,
+        idempotency_key,
+        work_day_id=work_day_id,
+        route="work.mark_absent",
+        body={},
+        call=lambda session, uid: service.mark_absent(
+            session,
+            actor_id=uid,
+            work_day_id=work_day_id,
+            now=request.app.state.clock.now(),
+            settings=_settings(request),
+        ),
+    )
+
+
+@router.post("/work-days/{work_day_id}/report-no-show")
+async def report_no_show(
+    work_day_id: uuid.UUID,
+    body: ReportNoShowRequest,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    _require_role(current, "employer")
+    return await _day_route(
+        request,
+        current,
+        idempotency_key,
+        work_day_id=work_day_id,
+        route="work.report_no_show",
+        body={},
+        call=lambda session, uid: service.report_no_show(
+            session,
+            actor_id=uid,
+            work_day_id=work_day_id,
+            now=request.app.state.clock.now(),
+            settings=_settings(request),
+        ),
+    )
+
+
+@router.post("/work-days/{work_day_id}/wage-proposals", status_code=201)
+async def create_wage_proposal(
+    work_day_id: uuid.UUID,
+    body: WageProposalCreate,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    _require_role(current, "employer")
+    return await _day_route(
+        request,
+        current,
+        idempotency_key,
+        work_day_id=work_day_id,
+        route="work.wage_proposal_create",
+        body=body.model_dump(mode="json"),
+        call=lambda session, uid: service.create_proposal(
+            session,
+            actor_id=uid,
+            work_day_id=work_day_id,
+            kind=body.kind,
+            amount_paise=body.amount_paise,
+            reason=body.reason,
+            now=request.app.state.clock.now(),
+            settings=_settings(request),
+        ),
+        status_code=201,
+    )
+
+
+async def _respond_proposal(
+    proposal_id: uuid.UUID,
+    decision: str,
+    request: Request,
+    current: Current,
+    idempotency_key: Key,
+) -> JSONResponse:
+    user_id = _principal(current)
+    return await _mutate(
+        request,
+        user_id=user_id,
+        key=idempotency_key,
+        route=f"work.wage_proposal_{decision}",
+        body={"proposal_id": str(proposal_id)},
+        work=lambda session: service.respond_proposal(
+            session,
+            actor_id=user_id,
+            proposal_id=proposal_id,
+            decision=decision,
+            now=request.app.state.clock.now(),
+            settings=_settings(request),
+        ),
+    )
+
+
+@router.post("/wage-proposals/{proposal_id}/accept")
+async def accept_wage_proposal(
+    proposal_id: uuid.UUID,
+    body: RespondProposalRequest,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    return await _respond_proposal(proposal_id, "accept", request, current, idempotency_key)
+
+
+@router.post("/wage-proposals/{proposal_id}/reject")
+async def reject_wage_proposal(
+    proposal_id: uuid.UUID,
+    body: RespondProposalRequest,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    return await _respond_proposal(proposal_id, "reject", request, current, idempotency_key)
+
+
+@router.post("/jobs/{job_id}/no-show/decision")
+async def no_show_decision(
+    job_id: uuid.UUID,
+    body: NoShowDecisionRequest,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    _require_role(current, "employer")
+    user_id = _principal(current)
+    return await _mutate(
+        request,
+        user_id=user_id,
+        key=idempotency_key,
+        route="work.no_show_decision",
+        body={"job_id": str(job_id), **body.model_dump(mode="json")},
+        work=lambda session: service.no_show_decision(
+            session,
+            actor_id=user_id,
+            job_id=job_id,
+            decision=body.decision,
+            now=request.app.state.clock.now(),
+            settings=_settings(request),
+        ),
+    )
+
+
+@router.get("/work-days/{work_day_id}")
+async def get_work_day(
+    work_day_id: uuid.UUID,
+    request: Request,
+    current: Current,
+) -> JSONResponse:
+    user_id = _principal(current)
+    async with UnitOfWork(request.app.state.sessionmaker) as uow:
+        body = await service.get_work_day(uow.session, actor_id=user_id, work_day_id=work_day_id)
+    response = JSONResponse(content=_jsonable(body))
+    _private(response)
+    return response
+
+
+__all__ = ["router"]

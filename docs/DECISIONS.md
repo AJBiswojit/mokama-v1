@@ -1891,3 +1891,250 @@ The producer and Honour authority retain separate comparisons: compensation is
 inclusive, Honour remains strict. The canonical E8/E9 and settings descriptions
 now state the boundary explicitly; tests verify both sides, equality, confirmed
 principal conservation and prior earned wage.
+
+## D-15-01 — The no-show cutoff is shared, and an unresolved NO_SHOW blocks job completion (2026-12-27)
+
+**Context.** Part E4 derives a job outcome when every day is PAID, ABSENT,
+NO_SHOW *(resolved)* or CANCELLED. The parenthetical is load-bearing: after
+a verified no-show the employer still has 24 hours to choose reopen or
+cancel, and the expiry timer auto-reopens. An early implementation treated
+NO_SHOW as unconditionally terminal, so on a single-day job the declaration
+itself completed the job and assignment — leaving the decision endpoint and
+the decision-expiry handler with no live assignment to act on.
+
+**Decision.** (1) The cutoff `min(start + 4h, shift end)` is calculated once
+(`app.modules.honour.events.no_show_cutoff`, re-exported by work state) and
+shared by the declaration timer and the Honour evidence, so they can never
+disagree. (2) `maybe_complete_job` refuses to complete while any NO_SHOW day
+has no recorded decision event (`noshow-decision:{day_id}:…`), exactly like
+a DISPUTED day blocks completion for Prompt 17. The decision writes its
+event before the reopen/cancel/completion branches run, so the cascade
+after a decision is unaffected.
+
+**Consequence.** Single-day and last-day no-shows keep the job `BOOKED` and
+the assignment live until the employer (or the expiry) decides; only then
+does the job reopen, cancel, or complete. Refunds in flight for the
+no-show day do not block because they are employer money returning, not an
+unresolved obligation.
+
+**Verified by.** `test_single_day_no_show_waits_for_employer_decision`
+(service), `test_work_endpoint_no_show_decision_cancel` (HTTP), and the
+multi-day decision/expiry cases in `tests/integration/test_work_daily.py`.
+
+## D-15-02 — A funded bonus top-up may capture after assignment completion, for approved days only (2026-12-27)
+
+**Context.** An approval-time bonus is a distinct top-up tranche and never
+blocks the base wage: the base release settles first, which flips the day
+to PAID and completes a single-day assignment. Prompt 14's capture gate
+then classified the employer's subsequent bonus capture as
+`LATE_REFUND_REQUIRED` solely because `assignment.status == "completed"`,
+even though the top-up carried its own live funding deadline
+(`funding_window_seconds` from the immutable snapshot) and live order.
+
+**Decision.** The capture disposition keeps every existing check (order
+status/expiry, tranche deadline, account validity, amount identity) and
+adds one narrow exception: a `topup` tranche for a work day in
+APPROVED/AUTO_APPROVED/PAID may capture when the assignment is completed.
+Base tranches, hourly top-ups, and top-ups for unapproved/cancelled days
+are unchanged. `on_topup_funded` then releases the bonus against the
+already-paid day through the ordinary reserve path.
+
+**Consequence.** The base wage settles at provider speed regardless of the
+optional bonus, and the bonus is never lost merely because it was funded
+second. Nothing about expiry is relaxed: an expired order or deadline
+still makes the capture late and refundable.
+
+**Verified by.** `test_bonus_cap_and_topup_funded_after_approval_releases`
+in `tests/integration/test_work_daily.py` (base PAID first, then capture →
+release 10000, tranche RELEASED).
+
+## D-15-03 — Webhook-driven settlement threads the settings service (2026-12-27)
+
+**Context.** Prompt 15 made provider confirmation the trigger for
+work-day PAID, job completion and the completed-work/on-time Honour
+events. The HTTP and scheduler paths passed the registry settings service,
+but the webhook/inbox path (`OutboxPublisher → dispatcher.inbox →
+confirm_operation`) carried no settings reader, so lifecycle code fell back
+to typed registry defaults there — configured Honour deltas and policy
+values silently did not apply to the path that actually completes jobs.
+
+**Decision.** `OutboxPublisher` accepts an optional `settings_service`;
+the production ARQ worker passes its shared `SettingsService`, and
+`dispatcher.inbox` threads it into `confirm_operation`. Publishers built
+without one (existing tests/stubs) keep the previous registry-default
+fallback in the lifecycle reader, so no caller changes are forced.
+
+**Consequence.** One settings authority governs completion Honour and
+policy on every path that can settle money. The fallback remains only as a
+defensive default for unconfigured callers, matching the Prompt 14
+precedent in `funding.py`.
+
+**Verified by.** `mypy` strict on the touched files and the full
+Prompt 14/15 PostgreSQL suites settling through the publisher path
+(`test_escrow_lifecycle`, `test_work_daily`, `test_payments_*`).
+
+## D-15-04 — A no-show reopen relists only the remaining dates (2026-12-27)
+
+**Context.** Final-acceptance review proved a reopened listing could not
+actually be rebooked through the supported services: past shifts are never
+reopened (Part M1), so the historical `start_date` made every request-path
+gate fail (`job_already_started`, expired listing, infeasible response
+window), the any-assignment-ever probe refused a second solicitation, and
+the bootstrap would have derived all five original dates for a replacement.
+Rolling funding had a parallel seam defect: `create_orders` accepted only
+`accepted_awaiting_funding`/`booked`, so once the first arrival moved an
+assignment to `in_progress` no later day tranche could ever be funded —
+while the capture path already accepted `in_progress`.
+
+**Decision.** The reopen branch relists the job for its remaining dates:
+`start_date` moves to the first still-future cancelled day, `days_count`
+shrinks to the remaining span, the reopen refreshes `last_activity_at`
+(it is the employer's relisting act), and the Prompt 10 `JOB_EXPIRE`
+obligation is re-armed with the new provenance (supersede, else next
+generation). The original assignment's snapshots, work days, tranches and
+Honour history are untouched. `create_request` now refuses only on a
+*live* assignment (`accepted_awaiting_funding`/`booked`/`in_progress`,
+mirroring the partial unique index); the one-solicitation-per-worker-per-
+listing identity still bars re-offering the no-show worker. Separately,
+`create_orders` accepts `in_progress` assignments so rolling tranches stay
+fundable during execution, exactly like the capture gate.
+
+**Consequence.** A replacement booked through the real request/booking
+services receives fresh identities for the remaining dates only; prior
+settled/outstanding wages are preserved, a late confirmation on the
+cancelled original assignment remains valid and cannot complete the
+relisted job (its status is terminal), and expiry provenance stays honest
+for the new span.
+
+**Verified by.** `test_five_day_no_show_replacement_escrow_end_to_end` and
+`test_five_day_no_show_replacement_record_only_end_to_end` (D1 settled, D2
+completed-outstanding, D3 verified NO_SHOW, D4/D5 replacement-only, late
+old-assignment confirmation, money conservation, single derivations), plus
+the rolling/`in_progress` funding path exercised inside the ESCROW case.
+
+## D-15-05 — Worker-reported receipts and capture-path settings (2026-12-27)
+
+**Context.** Two settlement seams still diverged from their contracts.
+Part M M4 lets the worker report receipt independently, but
+`declare_external_payment` was employer-only, so a worker who was actually
+paid without an employer declaration had no supported path. And while
+D-15-03 threaded settings into settlement confirmation, the capture path
+(`dispatcher.inbox → funding.capture`) still activated work timers and the
+fast-accept Honour event with registry defaults.
+
+**Decision.** Either party may declare an external payment (employer:
+payment made; worker: receipt reported); only the declarer's counterparty
+may confirm or contest that exact declaration, self-response stays
+forbidden, and notifications route to the party who must act/respond.
+`funding.capture` accepts the settings reader and threads it into
+`schedule_activation` and the fast-accept derivation, with the previous
+registry-default reader retained for callers that pass none.
+
+**Consequence.** Worker-reported receipts settle only on employer
+acknowledgment (silence still confirms nothing), contested reports mirror
+`CONTESTED` without fabricating payment, and configured settings govern
+activation timers on the webhook path as they already did on HTTP and
+scheduler paths.
+
+**Verified by.** `test_record_only_worker_reported_receipt_settles_on_employer_ack`
+and `test_record_only_worker_receipt_contested_by_employer`; capture-path
+threading exercised by the full escrow/work suites through the publisher.
+
+## D-15-06 — Mutual early finish belongs to Prompt 15 (2026-12-27)
+
+**Context.** Part M M5 allows early finish only by mutual agreement or
+support review, and the finish window opens at `end − 60m`. The initial
+Prompt 15 build let the worker finish unilaterally anywhere in that window,
+starting the 24h approval clock before the scheduled end without the
+employer — the acceptance review flagged this as a completeness gap, not a
+deferral: mutual worker–employer early completion is Prompt 15 scope, while
+human support adjudication stays Prompt 17.
+
+**Decision.** Inside `[end − 60m, end)` the worker requests
+(`work_finish_requests`, one pending per day) and the employer explicitly
+accepts or rejects. A request alone never finishes the day and schedules no
+timer; silence never completes it. Only acceptance runs the shared finish
+transition (single `work.finished` event, approval timers from the
+acceptance instant). The ordinary unilateral tap is available at/after the
+scheduled end regardless of any pending request, which is superseded in the
+same transition; acceptance after the scheduled end lapses
+(`early_finish_request_lapsed`). No wage reduction, unused-time refund,
+invented presence evidence, or duplicate timers/Honour/financial operations
+are introduced. Support-review early finish (employer unreachable, contested
+finish) remains Prompt 17.
+
+**Consequence.** `record_finish` refuses before the scheduled end with
+`finish_window_not_open` (before the window) or
+`early_finish_requires_mutual_agreement` (inside it); tests that finished
+unilaterally in the last hour now finish at the scheduled end or through the
+mutual path. The day GET exposes the latest `early_finish_request`.
+
+**Verified by.** `test_early_finish_request_window_and_single_pending`,
+`test_early_finish_reject_keeps_day_and_allows_new_request`,
+`test_early_finish_accept_starts_approval_clock`,
+`test_early_finish_silence_never_completes_and_normal_finish_supersedes`,
+`test_early_finish_accept_after_scheduled_end_is_refused`,
+`test_early_finish_party_authorization`, and
+`test_work_endpoint_mutual_early_finish` over HTTP.
+
+## D-15-07 — No-show timing uses one shared immutable booking policy (2026-12-27)
+
+**Context.** The cutoff was a frozen constant in `honour/events.py` while
+`NO_SHOW_DECLARE_SECONDS`/`NO_SHOW_REMINDER_SECONDS` existed as registered
+settings that the reminder/materialization paths read live. Changing a live
+setting would have moved deadlines for already-accepted bookings on some
+paths and not others — HTTP, scheduler and Honour could disagree.
+
+**Decision.** One authoritative calculation, fed by the immutable
+booking-policy snapshot: cutoff `min(scheduled_start + declare_after,
+scheduled_end)`, reminder `min(scheduled_start + reminder_after,
+cutoff − 15m)`, scheduled only if in the future. The offsets are captured at
+offer time into the financial-terms snapshot
+(`no_show_declare_seconds`/`no_show_reminder_seconds`, defaults 14400/7200,
+registry bounds 60..86400) via `payments.policy.financial_terms`; snapshot
+validation tolerates their absence in historical snapshots and refuses
+corrupt present values. Resolution (`honour.events.no_show_policy_seconds`)
+falls back per-field to the previously binding 4h/2h defaults for historical
+snapshots — deterministic compatibility with no fabricated provenance. No
+new public or admin setting-mutation endpoints are exposed.
+
+**Consequence.** Later live-setting changes never reinterpret accepted
+bookings; the reminder handler, activation materialization, manual declare
+eligibility and Honour validation all resolve the same snapshot policy. The
+exact cutoff still applies when the scheduler runs late, `UNFUNDED`
+ESCROW shifts keep the no-penalty path, and no penalty can fire after a
+recorded arrival.
+
+**Verified by.** `test_no_show_timing_uses_immutable_snapshot_policy`
+(offer-time settings → snapshot → timer instants → manual eligibility under
+a conflicting live setting); unit coverage in `test_work_state.py`
+(snapshot resolution, historical defaults, corrupt fallback, reminder cap)
+and `test_payments_policy.py` (historical snapshot acceptance, corrupt
+refusal).
+
+## D-15-08 — Historical timer reconciliation never fabricates facts (2026-12-27)
+
+**Context.** Bookings accepted before an incident (or under pre-correction
+materialization) may be missing activation timers or carry deadlines computed
+from then-live settings. Operators need a safe sweep that restores missing
+timers without rewriting history or inventing outcomes.
+
+**Decision.** `work/reconcile.reconcile_work_timers` is a small internal,
+batched (keyset-cursor, restart-safe), idempotent operator command. Under
+the canonical chain lock it revalidates each pre-finish daily unit on a live
+booking and schedules only missing applicable timers at their original
+snapshot-derived deadlines; correct timers are untouched. `UNFUNDED` and
+waiting-funding ESCROW days are skipped, terminal scheduler history is
+preserved, and wrong-deadline/terminal/past-due cases become review-required
+with day ids — never silently moved, resurrected, or auto-executed. Dry-run
+reports the plan and writes nothing. Reconciliation never invents
+attendance, declares fault, penalizes retroactively, manufactures
+confirmation, alters wages, reopens assignments, or initiates
+approval/release/refund. Support adjudication of review-required days
+remains Prompt 17 work.
+
+**Verified by.** `test_timer_reconciliation_schedules_missing_and_is_idempotent`
+(including dry-run), `test_timer_reconciliation_past_deadline_is_review_required`,
+`test_timer_reconciliation_skips_unfunded_escrow_days`,
+`test_timer_reconciliation_wrong_run_at_is_review_required`, and
+`test_timer_reconciliation_batches_with_cursor`.

@@ -49,6 +49,8 @@ REQUIRED_TYPES: Final[frozenset[str]] = frozenset(
         "cancellation_compensation",
         "wage_proposal_received",
         "wage_proposal_decided",
+        "early_finish_requested",
+        "early_finish_decided",
         "dispute_raised",
         "dispute_response_due",
         "dispute_decided",
@@ -91,7 +93,7 @@ ALL_TYPES: Final[frozenset[str]] = REQUIRED_TYPES | INTEGRATION_TYPES
 #: One message communicates both the appeal outcome and any score correction.
 APPEAL_DECISION_STATES: Final[frozenset[str]] = frozenset({"approved", "rejected"})
 EXTERNAL_PAYMENT_UPDATE_KINDS: Final[frozenset[str]] = frozenset(
-    {"declared", "partially_confirmed", "fully_confirmed", "contested", "expired"}
+    {"declared", "partially_confirmed", "fully_confirmed", "contested", "expired", "due"}
 )
 EXTERNAL_PAYMENT_UPDATE_LABELS: Final[dict[str, dict[str, str]]] = {
     "en": {
@@ -100,6 +102,7 @@ EXTERNAL_PAYMENT_UPDATE_LABELS: Final[dict[str, dict[str, str]]] = {
         "fully_confirmed": "A declaration was confirmed; no outstanding balance remains recorded.",
         "contested": "A declaration was contested. The record is frozen; no amount was added.",
         "expired": "A declaration expired without a recorded confirmation.",
+        "due": "Approved wages are now due outside the app and stay outstanding until confirmed.",
     },
     "hi": {
         "declared": "भुगतान घोषणा दूसरे पक्ष की प्रतिक्रिया की प्रतीक्षा में है।",
@@ -107,6 +110,7 @@ EXTERNAL_PAYMENT_UPDATE_LABELS: Final[dict[str, dict[str, str]]] = {
         "fully_confirmed": "भुगतान घोषणा की पुष्टि हुई; कोई बकाया दर्ज नहीं है।",
         "contested": "भुगतान घोषणा पर आपत्ति हुई। रिकॉर्ड स्थगित है; कोई राशि नहीं जोड़ी गई।",
         "expired": "भुगतान घोषणा बिना दर्ज पुष्टि के समाप्त हो गई।",
+        "due": "स्वीकृत मजदूरी अब ऐप के बाहर देय है; पुष्टि होने तक बकाया दर्ज रहेगा।",
     },
     "or": {
         "declared": "ଅର୍ଥପ୍ରଦାନ ଘୋଷଣା ଅନ୍ୟ ପକ୍ଷର ଉତ୍ତର ଅପେକ୍ଷାରେ ଅଛି।",
@@ -114,6 +118,7 @@ EXTERNAL_PAYMENT_UPDATE_LABELS: Final[dict[str, dict[str, str]]] = {
         "fully_confirmed": "ଅର୍ଥପ୍ରଦାନ ଘୋଷଣା ପୁଷ୍ଟି ହୋଇଛି; କୌଣସି ବକେୟା ରେକର୍ଡ ହୋଇନାହିଁ।",
         "contested": "ଅର୍ଥପ୍ରଦାନ ଘୋଷଣାକୁ ବିବାଦ କରାଯାଇଛି। ରେକର୍ଡ ସ୍ଥଗିତ; କୌଣସି ରାଶି ଯୋଡ଼ାଯାଇନାହିଁ।",
         "expired": "ଅର୍ଥପ୍ରଦାନ ଘୋଷଣା ବିନା ଦର୍ଜା ହୋଇଥିବା ପୁଷ୍ଟିରେ ମেয়ାଦ ଶେଷ ହୋଇଛି।",
+        "due": "ଅନୁମୋଦିତ ମଜୁରି ଏବେ ଆପ୍ ବାହାରେ ଦେୟ; ନିଶ୍ଚିତ ନହେବା ପର୍ଯ୍ୟନ୍ତ ବାକି ରେକର୍ଡ ହୋଇ ରହିବ।",
     },
 }
 PARAMETER_SCHEMAS: Final[dict[str, dict[str, type[str] | type[int]]]] = {

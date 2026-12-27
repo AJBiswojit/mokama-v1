@@ -404,7 +404,11 @@ class RequestService:
                     "worker_id": str(outstanding.worker_id),
                 }
             )
-        if await repo.any_assignment_exists(session, job.id):
+        # A live assignment blocks a second solicitation; a terminal one does
+        # not. Prompt 15 reopens a no-showed listing for its remaining dates
+        # with the original assignment cancelled, and that relisted job must
+        # be able to solicit a replacement worker.
+        if await repo.live_assignment_exists(session, job.id):
             raise RequestConflict(details={"reason": "job_has_assignment"})
 
         # 5. Worker eligibility for receiving an offer, then the remaining gates.
@@ -671,6 +675,12 @@ class RequestService:
             )
             await repo.add_reservation(session, reservation)
         await session.flush()
+        if mode == PaymentMode.RECORD_ONLY.value:
+            # Prompt 15: RECORD_ONLY bookings activate attendance timers at
+            # acceptance (ESCROW activates when funding completes the booking).
+            from app.modules.work.lifecycle import schedule_activation
+
+            await schedule_activation(session, assignment, now, settings=self.settings)
 
         # The request records the answered observation; the transition is the
         # single source of truth for both the status and the measurement.

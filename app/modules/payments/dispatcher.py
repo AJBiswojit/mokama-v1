@@ -580,7 +580,9 @@ async def uncertain(session: TransactionSession, action: dict[str, Any], now: dt
             )
 
 
-async def inbox(session: TransactionSession, event: Any, now: dt.datetime) -> bool:
+async def inbox(
+    session: TransactionSession, event: Any, now: dt.datetime, settings: Any = None
+) -> bool:
     row = await session.scalar(
         select(PaymentEvent).where(PaymentEvent.id == event.aggregate_id).with_for_update()
     )
@@ -598,7 +600,7 @@ async def inbox(session: TransactionSession, event: Any, now: dt.datetime) -> bo
     from app.modules.payments.settlement import confirm_operation
 
     if row.event_type == "payment.captured":
-        outcome = await capture(session, row, now=now)
+        outcome = await capture(session, row, now=now, settings=settings)
     elif row.event_type == "payment.failed":
         outcome = await failed(session, row, now=now)
     elif row.event_type in {
@@ -608,7 +610,10 @@ async def inbox(session: TransactionSession, event: Any, now: dt.datetime) -> bo
         "refund.processed",
         "refund.failed",
     }:
-        outcome = await confirm_operation(session, row, now=now)
+        # Prompt 15: confirmation may flip a work day to PAID and complete the
+        # job (Honour included); thread the caller's settings reader so
+        # configured values apply on this path too, not only HTTP/scheduler.
+        outcome = await confirm_operation(session, row, now=now, settings=settings)
     else:
         outcome = "ignored"
     if outcome in {"unresolved", "pending"}:

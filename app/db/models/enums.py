@@ -265,6 +265,19 @@ class WageProposalStatus(TextEnum):
     EXPIRED = "EXPIRED"
 
 
+class WorkFinishRequestStatus(TextEnum):
+    """Mutual early-finish request lifecycle for one daily unit (Prompt 15).
+
+    ``SUPERSEDED`` retires a still-pending request when the worker completes
+    the day normally at/after the scheduled end; silence never decides.
+    """
+
+    PENDING = "PENDING"
+    ACCEPTED = "ACCEPTED"
+    REJECTED = "REJECTED"
+    SUPERSEDED = "SUPERSEDED"
+
+
 class ArrivalConfirmationBy(TextEnum):
     EMPLOYER = "employer"
     SYSTEM = "system"

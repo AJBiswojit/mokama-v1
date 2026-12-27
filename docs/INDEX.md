@@ -13,6 +13,7 @@
 - `docs/JOBS.md` : Prompt 10 job creation, editing, cancellation, expiry and visibility
 - `docs/MATCHING.md` : Prompt 11 discovery, ranking, match blasts, feed and interest
 - `docs/PERFORMANCE.md` : Prompt 11 query-plan evidence and performance posture
+- `docs/WORK_EXECUTION.md` : Prompt 15 per-day work execution, timers, wage proposals and completion cascade
 
 ## Guide parts
 - `docs/guide/APPENDICES.md`

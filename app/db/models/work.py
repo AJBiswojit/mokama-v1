@@ -30,6 +30,7 @@ from app.db.models.enums import (
     WageProposalKind,
     WageProposalStatus,
     WorkActor,
+    WorkFinishRequestStatus,
     WorkPaymentState,
     WorkStatus,
     enum_check,
@@ -48,6 +49,11 @@ class WorkDay(UUIDPrimaryKey, Timestamped, Base):
         UniqueConstraint("assignment_id", "work_date"),
         UniqueConstraint("id", "assignment_id"),
         CheckConstraint("agreed_wage_paise > 0", name="agreed_wage_positive"),
+        CheckConstraint("agreed_wage_paise + wage_adjustment_paise >= 0", name="due_nonnegative"),
+        CheckConstraint(
+            "status <> 'NO_SHOW' OR no_show_declared_at IS NOT NULL",
+            name="no_show_declared_coherent",
+        ),
         CheckConstraint("scheduled_end_at > scheduled_start_at", name="schedule_positive"),
         enum_check(WorkStatus, column="status", name="status_valid"),
         enum_check(WorkPaymentState, column="payment_state", name="payment_state_valid"),
@@ -82,6 +88,9 @@ class WorkDay(UUIDPrimaryKey, Timestamped, Base):
     response_overdue: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false")
     )
+    #: Server instant a NO_SHOW was declared (Prompt 15). Required by CHECK
+    #: whenever status is NO_SHOW; anchors the employer decision window.
+    no_show_declared_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
 
 
 class HourlySession(UUIDPrimaryKey, Timestamped, Base):
@@ -105,6 +114,9 @@ class HourlySession(UUIDPrimaryKey, Timestamped, Base):
             "approved_minutes IS NULL OR approved_minutes >= 0", name="approved_minutes_nonnegative"
         ),
         CheckConstraint("computed_amount_paise >= 0", name="computed_amount_nonnegative"),
+        CheckConstraint(
+            "computed_amount_paise + wage_adjustment_paise >= 0", name="due_nonnegative"
+        ),
         CheckConstraint(
             "final_amount_paise IS NULL OR final_amount_paise >= 0", name="final_amount_nonnegative"
         ),
@@ -219,6 +231,18 @@ class WageProposal(UUIDPrimaryKey, Timestamped, Base):
         CheckConstraint("amount_paise > 0", name="amount_positive"),
         enum_check(WageProposalKind, column="kind", name="kind_valid"),
         enum_check(WageProposalStatus, column="status", name="status_valid"),
+        Index(
+            "uq_wage_proposals_one_pending_day",
+            "work_day_id",
+            unique=True,
+            postgresql_where=text("status = 'PENDING' AND work_day_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_wage_proposals_one_pending_session",
+            "session_id",
+            unique=True,
+            postgresql_where=text("status = 'PENDING' AND session_id IS NOT NULL"),
+        ),
         Index("ix_wage_proposals_status_expiry", "status", "expires_at"),
         Index("ix_wage_proposals_assignment", "assignment_id"),
     )
@@ -236,6 +260,55 @@ class WageProposal(UUIDPrimaryKey, Timestamped, Base):
     expires_at: Mapped[dt.datetime] = mapped_column(nullable=False)
     responded_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     responded_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+    )
+
+
+class WorkFinishRequest(UUIDPrimaryKey, Timestamped, Base):
+    """One mutual early-finish request for a daily unit (Prompt 15).
+
+    The worker requests inside the finish window ``[end - 60m, end)``; the
+    employer accepts (which alone finishes the day and starts the approval
+    clock) or rejects. Silence never decides, and a still-pending request is
+    superseded when the worker later completes the day normally. At most one
+    ``PENDING`` request exists per work day (partial unique index), mirroring
+    the wage-proposal invariant. Hourly sessions belong to Prompt 16 and are
+    deliberately not representable here yet.
+    """
+
+    __tablename__ = "work_finish_requests"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["work_day_id", "assignment_id"],
+            ["work_days.id", "work_days.assignment_id"],
+            name="work_day_assignment",
+            ondelete="RESTRICT",
+        ),
+        enum_check(WorkFinishRequestStatus, column="status", name="status_valid"),
+        CheckConstraint(
+            "(status = 'PENDING' AND decided_at IS NULL AND decided_by IS NULL) "
+            "OR (status <> 'PENDING' AND decided_at IS NOT NULL)",
+            name="decision_coherent",
+        ),
+        Index(
+            "uq_work_finish_requests_one_pending_day",
+            "work_day_id",
+            unique=True,
+            postgresql_where=text("status = 'PENDING'"),
+        ),
+        Index("ix_work_finish_requests_day", "work_day_id", "requested_at"),
+        Index("ix_work_finish_requests_assignment", "assignment_id"),
+    )
+
+    assignment_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    work_day_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    requested_by: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="PENDING")
+    requested_at: Mapped[dt.datetime] = mapped_column(nullable=False)
+    decided_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    decided_by: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
     )
 

@@ -77,6 +77,7 @@ from app.db.models.work import (
     WageProposal,
     WorkDay,
     WorkDayEvent,
+    WorkFinishRequest,
 )
 
 __all__ = [
@@ -146,6 +147,7 @@ __all__ = [
     "WageProposal",
     "WorkDay",
     "WorkDayEvent",
+    "WorkFinishRequest",
     "WorkerProfile",
     "WorkerTrade",
 ]

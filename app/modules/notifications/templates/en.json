@@ -56,6 +56,14 @@
       "body": "A dispute has reached its 48-hour review point.",
       "title": "Dispute review reminder"
     },
+    "early_finish_decided": {
+      "body": "The employer responded to your early-finish request.",
+      "title": "Early finish update"
+    },
+    "early_finish_requested": {
+      "body": "The worker asked to finish early. Accept or reject the request.",
+      "title": "Early finish requested"
+    },
     "funding_expired": {
       "body": "The funding window for this booking has expired.",
       "title": "Funding window expired"
