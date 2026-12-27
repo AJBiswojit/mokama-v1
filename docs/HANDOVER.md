@@ -28,6 +28,21 @@ PostgreSQL/Redis with the frozen clock, including the single-day
 unresolved-no-show regression found during development.
 Full suite (single pytest run with coverage): **1,270 passed, 0 failed, 0 skipped**, **85.48% coverage** (85% floor). `ruff check`/`ruff format --check` clean (272 files), strict `mypy` clean (272 source files), `scripts/check_docs.py` and docker-config validation pass, `pip-audit` clean (sandbox venv setuptools upgraded to 84.2.1; not a project dependency).
 
+Final-acceptance gate on PR #19 (no merge performed): baseline re-derived
+(1,240 collected at `924b67b` = 674 integration + 566 unit; Prompt 15 net
++30). Fixes: reopen relists remaining dates for a real replacement booking
+(D-15-04), worker-reported receipts + capture-path settings (D-15-05),
+rolling funding while `in_progress`, late external declarations for
+cancelled assignments with approved worked days. Acceptance head:
+integration 710 passed, unit 574 passed, full **1,284 passed / 0 failed /
+0 skipped**, coverage **85.56%** (floor 85%; work/ 84.08%, payments/
+78.17% combined). Two known partials: early finish has no
+mutual-agreement/support-review path yet (safe rejection only; needs an
+owner semantics decision), and `NO_SHOW_DECLARE_SECONDS` is registered
+while the binding cutoff remains the shared `min(start+4h, end)`
+calculation — changing the setting currently has no effect. See the
+acceptance report on PR #19 for the full matrix.
+
 Safety boundary unchanged: the mock provider is non-production only;
 RECORD_ONLY records evidence, never provider settlement. Do not enable
 live ESCROW or move real money. Next step after merge: Prompt 16 (hourly).

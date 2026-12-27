@@ -73,7 +73,15 @@ or booking acceptance (RECORD_ONLY). Hourly siblings remain Prompt 16.
   reservations/tranches released/refunded, and including the no-show day's
   reservation slot. Reopen returns the listing to `OPEN` only when a
   cancelled day was still in the future; otherwise the assignment completes
-  through the cascade. History is never rewritten.
+  through the cascade. History is never rewritten. A reopened listing is
+  relisted for the remaining dates only: `start_date`/`days_count` move to
+  the first still-future date, the reopen refreshes the job's activity
+  anchor, and the Prompt 10 `JOB_EXPIRE` obligation is re-armed for the new
+  span (supersede-or-new-generation, D-15-04). A replacement worker is then
+  solicited through the ordinary request service — the same worker can
+  never be re-offered the listing, a live assignment still blocks
+  solicitation, and the replacement booking derives fresh work-day,
+  reservation and tranche identities for the remaining dates only.
 
 ## Wage proposals, approval and bonus
 
@@ -100,10 +108,17 @@ or booking acceptance (RECORD_ONLY). Hourly siblings remain Prompt 16.
 ## RECORD_ONLY
 
 Approval establishes the external obligation (`DUE`), never payment
-evidence. Partial worker-confirmed declarations accumulate
-(`PARTIALLY_PAID`); full confirmation mirrors to `SETTLED` and flips the day
-to `PAID` via `on_external_settled`. Silence confirms nothing; contested or
-expired declarations freeze further declarations per Prompt 13 rules.
+evidence. Partial confirmed declarations accumulate (`PARTIALLY_PAID`); full
+confirmation mirrors to `SETTLED` and flips the day to `PAID` via
+`on_external_settled`. Either party may declare: the employer declares
+payment made and the worker confirms/contests it, or the worker reports
+receipt independently (Part M M4) and the employer acknowledges/contests
+that exact declaration — only the counterparty may respond, and an employer
+acknowledgment of a worker report settles the same way. Silence confirms
+nothing; contested or expired declarations freeze further declarations per
+Prompt 13 rules. A cancelled assignment's approved worked days keep their
+external obligation: late declaration/confirmation remains valid (the
+eligibility due checks still fail closed for unapproved units).
 
 ## Location check (optional, default off)
 

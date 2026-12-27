@@ -862,6 +862,542 @@ async def _record_only_booking(sessions: Any, clock: Any, *, wage: int = WAGE) -
     }
 
 
+async def _approved_bonus_day(
+    sessions: Any, clock: Any, ids: dict[str, Any], *, bonus_paise: int = 10000
+) -> tuple[uuid.UUID, uuid.UUID]:
+    """Work one funded day and approve it with a bonus; returns (day, topup)."""
+    day_id = ids["days"][0]
+    async with UnitOfWork(sessions) as uow:
+        await work_service.approve(
+            uow.session,
+            actor_id=ids["employer"],
+            work_day_id=day_id,
+            bonus_paise=bonus_paise,
+            now=clock.now(),
+            settings=SettingsStub(),
+        )
+    async with UnitOfWork(sessions) as uow:
+        topup = (
+            await uow.session.execute(
+                select(EscrowTranche).where(
+                    EscrowTranche.assignment_id == ids["assignment"],
+                    EscrowTranche.kind == "topup",
+                )
+            )
+        ).scalar_one()
+    return day_id, topup.id
+
+
+async def _settle_release_for(
+    sessions: Any, settings: Any, clock: Any, tranche_id: uuid.UUID
+) -> None:
+    """Publish, then confirm exactly one tranche's RELEASE operation."""
+    await publish(sessions, settings, clock)
+    async with UnitOfWork(sessions) as uow:
+        op = (
+            await uow.session.execute(
+                select(PaymentOperation).where(
+                    PaymentOperation.tranche_id == tranche_id,
+                    PaymentOperation.kind == "RELEASE",
+                )
+            )
+        ).scalar_one()
+        snapshot = (op.operation_key, op.provider_reference, op.requested_amount_paise)
+    assert snapshot[1] is not None
+    await event(
+        sessions,
+        settings,
+        clock,
+        kind="release.settled",
+        operation_key=str(snapshot[0]),
+        provider_reference=str(snapshot[1]),
+        amount_paise=int(snapshot[2]),
+    )
+    await publish(sessions, settings, clock)
+
+
+async def _capture_tranche(
+    sessions: Any,
+    settings: Any,
+    clock: Any,
+    ids: dict[str, Any],
+    tranche_id: uuid.UUID,
+    amount: int,
+    *,
+    event_id: str | None = None,
+) -> None:
+    """Publish until the mock provider has created the order, then capture."""
+    await publish(sessions, settings, clock)
+    await publish(sessions, settings, clock)
+    await capture(sessions, settings, clock, ids, tranche_id, amount, event_id=event_id)
+
+
+async def _base_tranche_id(sessions: Any, ids: dict[str, Any], day_id: uuid.UUID) -> uuid.UUID:
+    async with UnitOfWork(sessions) as uow:
+        tranche = (
+            await uow.session.execute(
+                select(EscrowTranche).where(
+                    EscrowTranche.assignment_id == ids["assignment"],
+                    EscrowTranche.work_day_id == day_id,
+                    EscrowTranche.kind == "day",
+                )
+            )
+        ).scalar_one()
+    return cast(uuid.UUID, tranche.id)
+
+
+async def test_bonus_intent_unfunded_base_settles_bonus_never_released(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    """§7 scenario B (intent-unfunded): a direct bonus approval whose top-up
+    is never funded must not block or fabricate payment — the base wage
+    settles PAID and the bonus amount is never released."""
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock)
+    await _arrive_and_finish(sessionmaker, frozen_clock, ids, ids["days"][0])
+    day_id, topup_id = await _approved_bonus_day(sessionmaker, frozen_clock, ids)
+    await _settle_release_for(
+        sessionmaker, settings, frozen_clock, await _base_tranche_id(sessionmaker, ids, day_id)
+    )
+    day = await _day(sessionmaker, day_id)
+    assert day.status == "PAID" and day.payment_state == "SETTLED"
+    async with UnitOfWork(sessionmaker) as uow:
+        topup = await uow.session.raw.get_one(EscrowTranche, topup_id)
+        assert topup.released_to_worker_paise == 0
+        ops = (
+            (
+                await uow.session.execute(
+                    select(PaymentOperation).where(PaymentOperation.tranche_id == topup_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert ops == []
+
+
+async def test_bonus_binding_unfunded_accepted_proposal_does_not_fabricate(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    """§7 scenario C (binding-unfunded): a worker-accepted bonus proposal is
+    a binding adjustment, but until the top-up is actually funded no bonus
+    money moves; the base wage still settles on its own."""
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock)
+    await _arrive_and_finish(sessionmaker, frozen_clock, ids, ids["days"][0])
+    day_id = ids["days"][0]
+    async with UnitOfWork(sessionmaker) as uow:
+        view = await work_service.create_proposal(
+            uow.session,
+            actor_id=ids["employer"],
+            work_day_id=day_id,
+            kind="bonus",
+            amount_paise=10000,
+            reason="extra effort",
+            now=frozen_clock.now(),
+            settings=SettingsStub(),
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        await work_service.respond_proposal(
+            uow.session,
+            actor_id=ids["worker"],
+            proposal_id=uuid.UUID(view["id"]),
+            decision="accept",
+            now=frozen_clock.now(),
+            settings=SettingsStub(),
+        )
+    day = await _day(sessionmaker, day_id)
+    assert day.wage_adjustment_paise == 10000 and day.status == "WORK_FINISHED"
+    async with UnitOfWork(sessionmaker) as uow:
+        await work_service.approve(
+            uow.session,
+            actor_id=ids["employer"],
+            work_day_id=day_id,
+            bonus_paise=0,
+            now=frozen_clock.now(),
+            settings=SettingsStub(),
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        topup = (
+            await uow.session.execute(
+                select(EscrowTranche).where(
+                    EscrowTranche.assignment_id == ids["assignment"],
+                    EscrowTranche.kind == "topup",
+                )
+            )
+        ).scalar_one()
+        assert topup.amount_paise == 10000 and topup.status == "PENDING_FUNDING"
+    await _settle_release_for(
+        sessionmaker, settings, frozen_clock, await _base_tranche_id(sessionmaker, ids, day_id)
+    )
+    day = await _day(sessionmaker, day_id)
+    assert day.status == "PAID"
+    async with UnitOfWork(sessionmaker) as uow:
+        topup = await uow.session.raw.get_one(EscrowTranche, topup.id)
+        assert topup.released_to_worker_paise == 0
+
+
+async def test_bonus_funded_before_base_confirmation_waits_for_both(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    """§7 scenario D (funded-before): the top-up is captured before the base
+    release confirms; the day may become PAID only once both money legs are
+    provider-confirmed."""
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock)
+    await _arrive_and_finish(sessionmaker, frozen_clock, ids, ids["days"][0])
+    day_id, topup_id = await _approved_bonus_day(sessionmaker, frozen_clock, ids)
+    await _capture_tranche(sessionmaker, settings, frozen_clock, ids, topup_id, 10000)
+    # Confirm the base release only (no trailing publish, which would also
+    # drive the top-up release to confirmation via provider lookup).
+    await publish(sessionmaker, settings, frozen_clock)
+    base_tranche_id = await _base_tranche_id(sessionmaker, ids, day_id)
+    async with UnitOfWork(sessionmaker) as uow:
+        base_op = (
+            await uow.session.execute(
+                select(PaymentOperation).where(
+                    PaymentOperation.tranche_id == base_tranche_id,
+                    PaymentOperation.kind == "RELEASE",
+                )
+            )
+        ).scalar_one()
+        base_snapshot = (
+            base_op.operation_key,
+            base_op.provider_reference,
+            base_op.requested_amount_paise,
+        )
+    await event(
+        sessionmaker,
+        settings,
+        frozen_clock,
+        kind="release.settled",
+        operation_key=str(base_snapshot[0]),
+        provider_reference=str(base_snapshot[1]),
+        amount_paise=int(base_snapshot[2]),
+    )
+    day = await _day(sessionmaker, day_id)
+    assert day.status == "APPROVED" and day.payment_state == "PENDING"
+    await _settle_release_for(sessionmaker, settings, frozen_clock, topup_id)
+    day = await _day(sessionmaker, day_id)
+    assert day.status == "PAID" and day.payment_state == "SETTLED"
+
+
+async def test_bonus_duplicate_capture_webhook_releases_once(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    """§7 scenario F (duplicate webhook): replaying the identical capture
+    event applies one capture and releases the bonus exactly once."""
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock)
+    await _arrive_and_finish(sessionmaker, frozen_clock, ids, ids["days"][0])
+    day_id, topup_id = await _approved_bonus_day(sessionmaker, frozen_clock, ids)
+    await _capture_tranche(
+        sessionmaker, settings, frozen_clock, ids, topup_id, 10000, event_id="bonus-dup"
+    )
+    await _capture_tranche(
+        sessionmaker, settings, frozen_clock, ids, topup_id, 10000, event_id="bonus-dup"
+    )
+    await _settle_all(sessionmaker, settings, frozen_clock)
+    from app.db.models.payments import PaymentCapture
+
+    async with UnitOfWork(sessionmaker) as uow:
+        captures = (
+            (
+                await uow.session.execute(
+                    select(PaymentCapture).where(PaymentCapture.tranche_id == topup_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        applied = [row for row in captures if row.disposition == "APPLIED"]
+        assert len(applied) == 1 and int(applied[0].actual_paise) == 10000
+        topup = await uow.session.raw.get_one(EscrowTranche, topup_id)
+        assert topup.released_to_worker_paise == 10000
+    assert (await _day(sessionmaker, day_id)).status == "PAID"
+
+
+async def test_bonus_expired_topup_capture_is_invalid(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    """§7 scenario G (expired-invalid): a capture arriving after the top-up's
+    own funding deadline must never fund or release the bonus."""
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock)
+    await _arrive_and_finish(sessionmaker, frozen_clock, ids, ids["days"][0])
+    day_id, topup_id = await _approved_bonus_day(sessionmaker, frozen_clock, ids)
+    async with UnitOfWork(sessionmaker) as uow:
+        topup = await uow.session.raw.get_one(EscrowTranche, topup_id)
+        deadline = topup.funding_deadline
+    assert deadline is not None
+    frozen_clock.set(deadline + dt.timedelta(seconds=1))
+    # Publishing the checkout request after its expiry marks the order
+    # EXPIRED instead of creating a fundable provider order.
+    from app.db.models.payments import FundingOrder
+
+    await publish(sessionmaker, settings, frozen_clock)
+    await publish(sessionmaker, settings, frozen_clock)
+    await _settle_all(sessionmaker, settings, frozen_clock)
+    async with UnitOfWork(sessionmaker) as uow:
+        topup = await uow.session.raw.get_one(EscrowTranche, topup_id)
+        assert topup.status != "FUNDED"
+        assert topup.released_to_worker_paise == 0
+        assert topup.funded_at is None
+        orders = (
+            (
+                await uow.session.execute(
+                    select(FundingOrder).where(FundingOrder.tranche_id == topup_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert orders and all(row.status == "EXPIRED" for row in orders)
+    # The base wage is unaffected and settles normally.
+    assert (await _day(sessionmaker, day_id)).status == "PAID"
+
+
+async def test_bonus_confirm_after_job_completion_releases_once(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    """§7 scenario H (confirm-after-completion): the base settlement
+    completes the job; a later-funded top-up still releases its bonus
+    exactly once without re-deriving completion or Honour."""
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock)
+    await _arrive_and_finish(sessionmaker, frozen_clock, ids, ids["days"][0])
+    day_id, topup_id = await _approved_bonus_day(sessionmaker, frozen_clock, ids)
+    await _settle_release_for(
+        sessionmaker, settings, frozen_clock, await _base_tranche_id(sessionmaker, ids, day_id)
+    )
+    assert (await _job(sessionmaker, ids["job"])).status == "COMPLETED"
+    assert (await _assignment(sessionmaker, ids["assignment"])).status == "completed"
+    await capture(sessionmaker, settings, frozen_clock, ids, topup_id, 10000)
+    await _settle_all(sessionmaker, settings, frozen_clock)
+    async with UnitOfWork(sessionmaker) as uow:
+        topup = await uow.session.raw.get_one(EscrowTranche, topup_id)
+        assert topup.released_to_worker_paise == 10000
+    assert (await _job(sessionmaker, ids["job"])).status == "COMPLETED"
+    assert len(await _honour_rows(sessionmaker, ids["worker"], "completed_work")) == 1
+    await _assert_no_duplicate_honour(sessionmaker)
+
+
+async def test_concurrent_manual_approve_vs_auto_approve_single_release(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    """§11: manual approval races the AUTO_APPROVE timer on separate real
+    connections. Exactly one approves; the base tranche releases once."""
+    import asyncio
+
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock)
+    day_id = ids["days"][0]
+    await _arrive_and_finish(sessionmaker, frozen_clock, ids, day_id)
+    day = await _day(sessionmaker, day_id)
+    assert day.work_finished_at is not None
+    frozen_clock.set(day.work_finished_at + dt.timedelta(seconds=86400))
+
+    async def manual() -> str:
+        try:
+            async with UnitOfWork(sessionmaker) as uow:
+                await work_service.approve(
+                    uow.session,
+                    actor_id=ids["employer"],
+                    work_day_id=day_id,
+                    bonus_paise=0,
+                    now=frozen_clock.now(),
+                    settings=SettingsStub(),
+                )
+            return "manual"
+        except Conflict:
+            return "conflict"
+
+    async def auto() -> str:
+        result = await _run_handler(
+            sessionmaker, frozen_clock, work_handlers.auto_approve, "AUTO_APPROVE", day_id
+        )
+        return "auto" if (result.result or {}).get("status") == "AUTO_APPROVED" else "noop"
+
+    outcomes = await asyncio.gather(manual(), auto())
+    assert outcomes.count("manual") + outcomes.count("auto") == 1, outcomes
+    day = await _day(sessionmaker, day_id)
+    assert day.status in {"APPROVED", "AUTO_APPROVED"}
+    base_tranche_id = await _base_tranche_id(sessionmaker, ids, day_id)
+    async with UnitOfWork(sessionmaker) as uow:
+        ops = (
+            (
+                await uow.session.execute(
+                    select(PaymentOperation).where(PaymentOperation.tranche_id == base_tranche_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert sum(int(op.requested_amount_paise) for op in ops) == WAGE
+    await _settle_all(sessionmaker, settings, frozen_clock)
+    assert (await _day(sessionmaker, day_id)).status == "PAID"
+    await _assert_no_duplicate_honour(sessionmaker)
+
+
+async def test_concurrent_arrival_vs_no_show_declare_exactly_one_wins(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    """§11: a worker arrival at the cutoff instant races NO_SHOW_DECLARE.
+    The day must end in exactly one coherent outcome — never both an
+    arrival record and a verified-no-show penalty."""
+    import asyncio
+
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock)
+    day_id = ids["days"][0]
+    day = await _day(sessionmaker, day_id)
+    frozen_clock.set(day.scheduled_start_at + dt.timedelta(hours=4))
+
+    async def arrive() -> str:
+        try:
+            async with UnitOfWork(sessionmaker) as uow:
+                await work_service.arrive(
+                    uow.session,
+                    actor_id=ids["worker"],
+                    work_day_id=day_id,
+                    latitude=None,
+                    longitude=None,
+                    now=frozen_clock.now(),
+                    settings=SettingsStub(),
+                )
+            return "arrived"
+        except Conflict:
+            return "conflict"
+
+    async def declare() -> str:
+        result = await _run_handler(
+            sessionmaker, frozen_clock, work_handlers.no_show_declare, "NO_SHOW_DECLARE", day_id
+        )
+        payload = result.result or {}
+        return str(payload.get("status") or payload.get("noop"))
+
+    await asyncio.gather(arrive(), declare())
+    day = await _day(sessionmaker, day_id)
+    arrived = day.worker_arrived_at is not None
+    no_show = day.status == "NO_SHOW"
+    assert arrived != no_show, (day.status, day.worker_arrived_at)
+    penalties = await _honour_rows(sessionmaker, ids["worker"], "worker_no_show")
+    assert len(penalties) == (1 if no_show else 0)
+
+
+async def test_concurrent_final_settlements_complete_job_once(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    """§11: provider confirmations for the final two days land concurrently
+    and both race the completion cascade. Job COMPLETED and the Honour
+    derivations must each happen exactly once (unique keys are the backstop;
+    a losing transaction rolls back and a redrive settles cleanly)."""
+    import asyncio
+
+    from app.db.models.jobs import JobStatusEvent
+
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock, days=2)
+    for day_id in ids["days"]:
+        await _arrive_and_finish(sessionmaker, frozen_clock, ids, day_id)
+        await _approve_day(sessionmaker, frozen_clock, ids, day_id)
+    await publish(sessionmaker, settings, frozen_clock)
+    snapshots: list[tuple[str, str, int]] = []
+    for day_id in ids["days"]:
+        base_tranche_id = await _base_tranche_id(sessionmaker, ids, day_id)
+        async with UnitOfWork(sessionmaker) as uow:
+            op = (
+                await uow.session.execute(
+                    select(PaymentOperation).where(
+                        PaymentOperation.tranche_id == base_tranche_id,
+                        PaymentOperation.kind == "RELEASE",
+                    )
+                )
+            ).scalar_one()
+            assert op.provider_reference is not None
+            snapshots.append(
+                (str(op.operation_key), str(op.provider_reference), int(op.requested_amount_paise))
+            )
+
+    async def confirm(snapshot: tuple[str, str, int]) -> None:
+        await event(
+            sessionmaker,
+            settings,
+            frozen_clock,
+            kind="release.settled",
+            operation_key=snapshot[0],
+            provider_reference=snapshot[1],
+            amount_paise=snapshot[2],
+        )
+        await publish(sessionmaker, settings, frozen_clock)
+
+    await asyncio.gather(*(confirm(s) for s in snapshots), return_exceptions=True)
+    await _settle_all(sessionmaker, settings, frozen_clock)
+    assert (await _job(sessionmaker, ids["job"])).status == "COMPLETED"
+    async with UnitOfWork(sessionmaker) as uow:
+        completions = (
+            (
+                await uow.session.execute(
+                    select(JobStatusEvent).where(
+                        JobStatusEvent.job_id == ids["job"],
+                        JobStatusEvent.reason == "work.completed",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert len(completions) == 1
+    assert len(await _honour_rows(sessionmaker, ids["worker"], "completed_work")) == 1
+    assert len(await _honour_rows(sessionmaker, ids["employer"], "completed_work")) == 1
+    await _assert_no_duplicate_honour(sessionmaker)
+
+
+async def test_work_lifecycle_executes_as_restricted_mokama_app(
+    sessionmaker: Any,
+    truncate_tables: None,
+    frozen_clock: Any,
+    test_settings: Any,
+    tmp_path: Any,
+    test_database_url: str,
+) -> None:
+    """§12: per-day execution (arrive -> finish -> approve -> provider
+    settlement) runs end to end on a real restricted mokama_app connection,
+    and the append-only work_day_events history cannot be mutated by it."""
+    from sqlalchemy import text
+    from sqlalchemy.exc import DBAPIError
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from tests.integration.test_honour_merge_gate import _runtime_engine
+
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock, days=1)
+    owner, runtime, _password = await _runtime_engine(test_database_url)
+    sessions = async_sessionmaker(runtime, expire_on_commit=False, autoflush=False)
+    try:
+        async with UnitOfWork(sessions) as uow:
+            assert tuple(
+                (await uow.session.execute(text("SELECT current_user, session_user"))).one()
+            ) == ("mokama_app", "mokama_app")
+        day_id = ids["days"][0]
+        await _arrive_and_finish(sessions, frozen_clock, ids, day_id)
+        await _approve_day(sessions, frozen_clock, ids, day_id)
+        await _settle_all(sessions, settings, frozen_clock)
+        day = await _day(sessions, day_id)
+        assert day.status == "PAID" and day.payment_state == "SETTLED"
+        assert (await _job(sessions, ids["job"])).status == "COMPLETED"
+        for statement in (
+            "UPDATE work_day_events SET reason = 'tampered'",
+            "DELETE FROM work_day_events",
+        ):
+            with pytest.raises(DBAPIError):
+                async with UnitOfWork(sessions) as uow:
+                    await uow.session.execute(text(statement))
+    finally:
+        await runtime.dispose()
+        await owner.dispose()
+
+
 async def test_record_only_partial_then_full_external_confirmation_pays(
     sessionmaker: Any, truncate_tables: None, frozen_clock: Any
 ) -> None:
@@ -924,6 +1460,102 @@ async def test_record_only_partial_then_full_external_confirmation_pays(
     assert day.status == "PAID" and day.payment_state == "SETTLED"
     assert (await _job(sessionmaker, ids["job"])).status == "COMPLETED"
     assert await _score(sessionmaker, ids["worker"], "worker") == 57
+
+
+async def test_record_only_worker_reported_receipt_settles_on_employer_ack(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """Part M M4: the worker may report receipt independently; only the
+    employer's acknowledgment of that exact declaration settles the record.
+    Silence (no response) settles nothing, and self-response is forbidden."""
+    from app.core.errors import Forbidden
+
+    ids = await _record_only_booking(sessionmaker, frozen_clock)
+    day_id = ids["days"][0]
+    await _arrive_and_finish(sessionmaker, frozen_clock, ids, day_id)
+    await _approve_day(sessionmaker, frozen_clock, ids, day_id)
+
+    async with UnitOfWork(sessionmaker) as uow:
+        view = await pay_service.declare_external_payment(
+            uow.session,
+            actor_id=ids["worker"],
+            unit_id=day_id,
+            unit_type="work_day",
+            body=ExternalDeclarationCreate(
+                amount_paise=WAGE, method="EXTERNAL_UPI", masked_reference="****23"
+            ),
+            now=frozen_clock.now(),
+        )
+    declaration_id = uuid.UUID(str(view["id"]))
+    # Nothing is settled by the worker's report alone.
+    day = await _day(sessionmaker, day_id)
+    assert day.status == "APPROVED" and day.payment_state == "DUE"
+    # The declarer can never respond to their own declaration.
+    with pytest.raises(Forbidden):
+        async with UnitOfWork(sessionmaker) as uow:
+            await pay_service.respond_external_payment(
+                uow.session,
+                actor_id=ids["worker"],
+                declaration_id=declaration_id,
+                decision="confirm",
+                now=frozen_clock.now(),
+                settings=SettingsStub(),
+            )
+    # Employer acknowledgment resolves the report: full receipt -> PAID.
+    async with UnitOfWork(sessionmaker) as uow:
+        await pay_service.respond_external_payment(
+            uow.session,
+            actor_id=ids["employer"],
+            declaration_id=declaration_id,
+            decision="confirm",
+            now=frozen_clock.now(),
+            settings=SettingsStub(),
+        )
+    day = await _day(sessionmaker, day_id)
+    assert day.status == "PAID" and day.payment_state == "SETTLED"
+    assert (await _job(sessionmaker, ids["job"])).status == "COMPLETED"
+
+
+async def test_record_only_worker_receipt_contested_by_employer(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """An employer contest of a worker-reported receipt mirrors CONTESTED
+    onto the unit and must never fabricate a settlement."""
+    ids = await _record_only_booking(sessionmaker, frozen_clock)
+    day_id = ids["days"][0]
+    await _arrive_and_finish(sessionmaker, frozen_clock, ids, day_id)
+    await _approve_day(sessionmaker, frozen_clock, ids, day_id)
+
+    async with UnitOfWork(sessionmaker) as uow:
+        view = await pay_service.declare_external_payment(
+            uow.session,
+            actor_id=ids["worker"],
+            unit_id=day_id,
+            unit_type="work_day",
+            body=ExternalDeclarationCreate(
+                amount_paise=10000, method="CASH", masked_reference="**cash"
+            ),
+            now=frozen_clock.now(),
+        )
+    declaration_id = uuid.UUID(str(view["id"]))
+    async with UnitOfWork(sessionmaker) as uow:
+        await pay_service.respond_external_payment(
+            uow.session,
+            actor_id=ids["employer"],
+            declaration_id=declaration_id,
+            decision="contest",
+            now=frozen_clock.now(),
+            settings=SettingsStub(),
+        )
+    day = await _day(sessionmaker, day_id)
+    assert day.status == "APPROVED" and day.payment_state == "CONTESTED"
+    async with UnitOfWork(sessionmaker) as uow:
+        record = (
+            await uow.session.execute(
+                select(ExternalPaymentRecord).where(ExternalPaymentRecord.work_day_id == day_id)
+            )
+        ).scalar_one()
+        assert record.state == "CONTESTED" and record.confirmed_total_paise == 0
 
 
 async def test_rolling_unfunded_day_blocks_arrival_without_worker_penalty(
@@ -1467,3 +2099,514 @@ async def test_single_day_no_show_waits_for_employer_decision(
         )
     assert outcome["job_status"] == "CANCELLED"
     assert (await _assignment(sessionmaker, ids["assignment"])).status == "cancelled"
+
+
+# ---------------------------------------------------------------------------
+# Prompt 15 acceptance §4: five-day no-show replacement end to end, through
+# the real request/booking services (never DB fixtures for the substitute).
+# ---------------------------------------------------------------------------
+
+
+async def _approve_day(sessions: Any, clock: Any, ids: dict[str, Any], day_id: uuid.UUID) -> None:
+    async with UnitOfWork(sessions) as uow:
+        await work_service.approve(
+            uow.session,
+            actor_id=ids["employer"],
+            work_day_id=day_id,
+            bonus_paise=0,
+            now=clock.now(),
+            settings=SettingsStub(),
+        )
+
+
+async def _settle_kinds(sessions: Any, settings: Any, clock: Any, selected: set[str]) -> None:
+    """Confirm provider operations of the given kinds only; others stay pending."""
+    for _round in range(4):
+        await publish(sessions, settings, clock)
+        async with UnitOfWork(sessions) as uow:
+            operations = (
+                (
+                    await uow.session.execute(
+                        select(PaymentOperation)
+                        .where(
+                            PaymentOperation.status.in_(("SUBMITTED", "UNKNOWN")),
+                            PaymentOperation.kind.in_(sorted(selected)),
+                        )
+                        .order_by(PaymentOperation.created_at, PaymentOperation.id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            snapshot = [
+                (
+                    "release.settled" if op.kind == "RELEASE" else "refund.processed",
+                    op.operation_key,
+                    op.provider_reference,
+                    op.requested_amount_paise,
+                )
+                for op in operations
+                if op.provider_reference
+            ]
+        if not snapshot:
+            return
+        for kind, key, reference, amount in snapshot:
+            await event(
+                sessions,
+                settings,
+                clock,
+                kind=kind,
+                operation_key=key,
+                provider_reference=reference,
+                amount_paise=amount,
+            )
+            await publish(sessions, settings, clock)
+
+
+async def _rebook_replacement(
+    sessions: Any, settings: Any, clock: Any, ids: dict[str, Any], mode: str
+) -> dict[str, Any]:
+    """Solicit and book a fresh worker for the relisted (remaining) job dates."""
+    refs = await reference_data(sessions)
+    job = await _job(sessions, ids["job"])
+    worker2, worker2_session = await make_worker(
+        sessions, now=clock.now(), refs=refs, trade_id=job.trade_id
+    )
+    requests = RequestService(
+        sessions,
+        clock,
+        SettingsStub(),
+        deployment_payment_mode=mode,
+        mock_allowed=(mode == "ESCROW"),
+    )
+    async with UnitOfWork(sessions) as uow:
+        offered = await requests.create_request(
+            uow.session,
+            principal=Principal(ids["employer"], ids["employer_session"]),
+            job_id=ids["job"],
+            worker_user_id=worker2,
+        )
+        request2 = uuid.UUID(offered["request"]["id"])
+    async with UnitOfWork(sessions) as uow:
+        await requests.accept(
+            uow.session, principal=Principal(worker2, worker2_session), request_id=request2
+        )
+        if mode == "ESCROW":
+            from app.db.models.payments import PaymentAccount
+
+            uow.session.raw.add(
+                PaymentAccount(
+                    user_id=worker2,
+                    provider="mock",
+                    provider_account_id=f"account:{worker2}",
+                    payout_type="upi",
+                    masked_identifier="****24",
+                    kyc_status="verified",
+                    verified_at=clock.now(),
+                )
+            )
+    async with UnitOfWork(sessions) as uow:
+        assignment2 = (
+            await uow.session.execute(
+                select(BookingAssignment).where(BookingAssignment.worker_id == worker2)
+            )
+        ).scalar_one()
+        rows = (
+            (
+                await uow.session.execute(
+                    select(WorkDay)
+                    .where(WorkDay.assignment_id == assignment2.id)
+                    .order_by(WorkDay.work_date)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    ids2: dict[str, Any] = {
+        "job": ids["job"],
+        "assignment": assignment2.id,
+        "request": request2,
+        "employer": ids["employer"],
+        "worker": worker2,
+        "employer_session": ids["employer_session"],
+        "worker_session": worker2_session,
+        "days": [row.id for row in rows],
+    }
+    if mode == "ESCROW":
+        result = await ready(sessions, settings, clock, ids2)
+        for order in result["orders"]:
+            await capture(sessions, settings, clock, ids2, uuid.UUID(order["tranche_id"]), WAGE)
+    return ids2
+
+
+async def _fund_day(
+    sessions: Any, settings: Any, clock: Any, ids: dict[str, Any], day_id: uuid.UUID
+) -> None:
+    """Fund one rolling tranche through checkout + signed capture.
+
+    Idempotent: a short replacement job may fund full-upfront, in which case
+    the tranche is already captured and there is nothing left to do.
+    """
+    async with UnitOfWork(sessions) as uow:
+        existing = await uow.session.scalar(
+            select(EscrowTranche).where(
+                EscrowTranche.assignment_id == ids["assignment"],
+                EscrowTranche.work_day_id == day_id,
+            )
+        )
+    if existing is not None and existing.funded_at is not None:
+        return
+    for _attempt in range(4):
+        result = await ready(sessions, settings, clock, ids)
+        for order in result["orders"]:
+            tranche_id = uuid.UUID(order["tranche_id"])
+            async with UnitOfWork(sessions) as uow:
+                tranche = await uow.session.raw.get_one(EscrowTranche, tranche_id)
+            if tranche.work_day_id == day_id and order.get("provider_order_id"):
+                await capture(sessions, settings, clock, ids, tranche_id, WAGE)
+                return
+        await publish(sessions, settings, clock)
+    raise AssertionError(f"no fundable order exposed for day {day_id}")
+
+
+async def _assert_no_duplicate_honour(sessions: Any) -> None:
+    async with UnitOfWork(sessions) as uow:
+        rows = (await uow.session.execute(select(HonourEvent))).scalars().all()
+    keys = [
+        (row.user_id, row.event_type, row.assignment_id, row.job_id, row.dispute_id) for row in rows
+    ]
+    assert len(keys) == len(set(keys)), "duplicate Honour derivation detected"
+
+
+async def _record_only_booking_days(
+    sessions: Any, clock: Any, *, days: int = 5, wage: int = WAGE
+) -> dict[str, Any]:
+    from app.modules.reference.seed import run_seed
+
+    clock.set(dt.datetime(2026, 12, 19, 6, tzinfo=dt.UTC))
+    await run_seed(sessions)
+    refs = await reference_data(sessions)
+    now = clock.now()
+    employer, employer_session = await make_employer(sessions, now=now, refs=refs)
+    worker, worker_session = await make_worker(sessions, now=now, refs=refs)
+    jobs = JobService(sessions, clock, SettingsStub())
+    start = dt.date(2026, 12, 20)
+    values = job_body(refs, start_date=start, end_date=start + dt.timedelta(days=days - 1))
+    values["wage_per_day_paise"] = wage
+    async with UnitOfWork(sessions) as uow:
+        created = await jobs.create(
+            uow.session,
+            principal=JobPrincipal(employer, employer_session),
+            body=JobCreate.model_validate(values),
+        )
+        job_id = uuid.UUID(created["job"]["id"])
+    requests = RequestService(
+        sessions, clock, SettingsStub(), deployment_payment_mode="RECORD_ONLY", mock_allowed=False
+    )
+    async with UnitOfWork(sessions) as uow:
+        offered = await requests.create_request(
+            uow.session,
+            principal=Principal(employer, employer_session),
+            job_id=job_id,
+            worker_user_id=worker,
+        )
+        request_id = uuid.UUID(offered["request"]["id"])
+    async with UnitOfWork(sessions) as uow:
+        await requests.accept(
+            uow.session, principal=Principal(worker, worker_session), request_id=request_id
+        )
+        assignment = (
+            await uow.session.execute(
+                select(BookingAssignment).where(BookingAssignment.job_id == job_id)
+            )
+        ).scalar_one()
+        rows = (
+            (
+                await uow.session.execute(
+                    select(WorkDay)
+                    .where(WorkDay.assignment_id == assignment.id)
+                    .order_by(WorkDay.work_date)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    return {
+        "job": job_id,
+        "assignment": assignment.id,
+        "request": request_id,
+        "employer": employer,
+        "worker": worker,
+        "employer_session": employer_session,
+        "worker_session": worker_session,
+        "days": [row.id for row in rows],
+    }
+
+
+async def test_five_day_no_show_replacement_escrow_end_to_end(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    """§4 ESCROW: D1 settled, D2 completed-outstanding, D3 verified NO_SHOW,
+    D4/D5 future. The replacement (booked through the real services) receives
+    only D4/D5 with fresh identities; prior wages and the late D2 provider
+    confirmation survive; no Honour is duplicated."""
+    settings = settings_for(test_settings, tmp_path)
+    # Five days exceeds FULL_UPFRONT_MAX_DAYS=3, so the effective plan is
+    # rolling: each day's tranche is funded just ahead of its shift.
+    ids = await _funded(sessionmaker, settings, frozen_clock, days=5)
+    days = ids["days"]
+    assert len(days) == 5
+
+    # D1: worked, approved, provider-settled.
+    await _arrive_and_finish(sessionmaker, frozen_clock, ids, days[0])
+    await _approve_day(sessionmaker, frozen_clock, ids, days[0])
+    await _settle_all(sessionmaker, settings, frozen_clock)
+    assert (await _day(sessionmaker, days[0])).status == "PAID"
+
+    # Fund D2 ahead of its shift (rolling exposes one tranche at a time).
+    await _fund_day(sessionmaker, settings, frozen_clock, ids, days[1])
+
+    # D2: worked and approved, but the release is never confirmed yet.
+    await _arrive_and_finish(sessionmaker, frozen_clock, ids, days[1])
+    await _approve_day(sessionmaker, frozen_clock, ids, days[1])
+    # Fund D3 on D2 evening, once its rolling window has opened.
+    await _fund_day(sessionmaker, settings, frozen_clock, ids, days[2])
+    assert (await _day(sessionmaker, days[1])).status == "APPROVED"
+
+    # D3: no arrival; verified no-show at the shared cutoff, Honour -8 once.
+    d3 = await _day(sessionmaker, days[2])
+    frozen_clock.set(d3.scheduled_start_at + dt.timedelta(hours=4))
+    result = await _run_handler(
+        sessionmaker, frozen_clock, work_handlers.no_show_declare, "NO_SHOW_DECLARE", days[2]
+    )
+    assert result.result == {"status": "NO_SHOW"}
+    assert await _score(sessionmaker, ids["worker"], "worker") == 44
+    assert len(await _honour_rows(sessionmaker, ids["worker"], "worker_no_show")) == 1
+    await _settle_kinds(sessionmaker, settings, frozen_clock, {"REFUND"})
+
+    # Employer reopens: remaining dates relist, original assignment cancels.
+    async with UnitOfWork(sessionmaker) as uow:
+        outcome = await work_service.no_show_decision(
+            uow.session,
+            actor_id=ids["employer"],
+            job_id=ids["job"],
+            decision="reopen",
+            now=frozen_clock.now(),
+        )
+    assert outcome["decision"] == "reopen" and outcome["job_status"] == "OPEN"
+    d4 = await _day(sessionmaker, days[3])
+    d5 = await _day(sessionmaker, days[4])
+    job = await _job(sessionmaker, ids["job"])
+    assert job.start_date == d4.work_date and job.days_count == 2
+    assert (await _assignment(sessionmaker, ids["assignment"])).status == "cancelled"
+    assert d4.status == "CANCELLED" and d5.status == "CANCELLED"
+    await _settle_kinds(sessionmaker, settings, frozen_clock, {"REFUND"})
+    # D2 survives the reopen untouched and still outstanding.
+    assert (await _day(sessionmaker, days[1])).status == "APPROVED"
+
+    # The no-show worker can never be re-offered the same listing.
+    requests = RequestService(
+        sessionmaker,
+        frozen_clock,
+        SettingsStub(),
+        deployment_payment_mode="ESCROW",
+        mock_allowed=True,
+    )
+    with pytest.raises(Conflict) as raised:
+        async with UnitOfWork(sessionmaker) as uow:
+            await requests.create_request(
+                uow.session,
+                principal=Principal(ids["employer"], ids["employer_session"]),
+                job_id=ids["job"],
+                worker_user_id=ids["worker"],
+            )
+    assert raised.value.details["reason"] == "worker_already_requested"
+
+    # Replacement booked through the real service chain.
+    ids2 = await _rebook_replacement(sessionmaker, settings, frozen_clock, ids, "ESCROW")
+    new_days = [await _day(sessionmaker, day_id) for day_id in ids2["days"]]
+    assert [row.work_date for row in new_days] == [d4.work_date, d5.work_date]
+    assert set(ids2["days"]).isdisjoint(days)
+    assert all(row.agreed_wage_paise == WAGE for row in new_days)
+    async with UnitOfWork(sessionmaker) as uow:
+        w1_active = (
+            (
+                await uow.session.execute(
+                    select(BookingReservation).where(
+                        BookingReservation.assignment_id == ids["assignment"],
+                        BookingReservation.active.is_(True),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        w2_active = (
+            (
+                await uow.session.execute(
+                    select(BookingReservation).where(
+                        BookingReservation.assignment_id == ids2["assignment"],
+                        BookingReservation.active.is_(True),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert {row.slot.lower for row in w2_active} == {row.scheduled_start_at for row in new_days}
+    assert {row.slot.lower for row in w1_active} == {
+        (await _day(sessionmaker, days[0])).scheduled_start_at,
+        (await _day(sessionmaker, days[1])).scheduled_start_at,
+    }
+
+    # Late provider confirmation of the original worker's D2 release is valid
+    # after the replacement booking, and does not complete the reopened job.
+    await _settle_kinds(sessionmaker, settings, frozen_clock, {"RELEASE"})
+    d2 = await _day(sessionmaker, days[1])
+    assert d2.status == "PAID" and d2.payment_state == "SETTLED"
+    assert (await _job(sessionmaker, ids["job"])).status == "BOOKED"
+    assert await _honour_rows(sessionmaker, ids["worker"], "completed_work") == []
+
+    # The replacement works the remaining dates; the job completes once.
+    for index, day_id in enumerate(ids2["days"]):
+        if index == 1:
+            await _fund_day(sessionmaker, settings, frozen_clock, ids2, day_id)
+        await _arrive_and_finish(sessionmaker, frozen_clock, ids2, day_id)
+        await _approve_day(sessionmaker, frozen_clock, ids2, day_id)
+        await _settle_all(sessionmaker, settings, frozen_clock)
+        assert (await _day(sessionmaker, day_id)).status == "PAID"
+    assert (await _job(sessionmaker, ids["job"])).status == "COMPLETED"
+    assert (await _assignment(sessionmaker, ids2["assignment"])).status == "completed"
+    assert await _score(sessionmaker, ids2["worker"], "worker") == 57
+    assert len(await _honour_rows(sessionmaker, ids2["worker"], "completed_work")) == 1
+    await _assert_no_duplicate_honour(sessionmaker)
+
+    # Money conservation (rolling): 5 captured day-wages = 4 confirmed
+    # releases + 1 confirmed refund (the funded no-show day). The original
+    # D4/D5 tranches were cancelled unfunded at the reopen decision.
+    from app.db.models.payments import PaymentCapture
+
+    async with UnitOfWork(sessionmaker) as uow:
+        ops = (await uow.session.execute(select(PaymentOperation))).scalars().all()
+        captures = (
+            (
+                await uow.session.execute(
+                    select(PaymentCapture).where(PaymentCapture.disposition == "APPLIED")
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert sum(int(row.actual_paise) for row in captures) == 5 * WAGE
+    confirmed: dict[str, int] = {}
+    for op in ops:
+        if op.status == "CONFIRMED":
+            confirmed[str(op.kind)] = confirmed.get(str(op.kind), 0) + int(
+                op.confirmed_amount_paise or 0
+            )
+    assert confirmed.get("RELEASE") == 4 * WAGE
+    assert confirmed.get("REFUND") == 1 * WAGE
+
+
+async def test_five_day_no_show_replacement_record_only_end_to_end(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """§4 RECORD_ONLY twin: same five-day shape, external obligations only."""
+    ids = await _record_only_booking_days(sessionmaker, frozen_clock, days=5)
+    days = ids["days"]
+    assert len(days) == 5
+
+    async def declare(day_id: uuid.UUID, amount: int, employer: uuid.UUID) -> uuid.UUID:
+        async with UnitOfWork(sessionmaker) as uow:
+            view = await pay_service.declare_external_payment(
+                uow.session,
+                actor_id=employer,
+                unit_id=day_id,
+                unit_type="work_day",
+                body=ExternalDeclarationCreate(
+                    amount_paise=amount, method="CASH", masked_reference="**cash"
+                ),
+                now=frozen_clock.now(),
+            )
+        return uuid.UUID(str(view["id"]))
+
+    async def confirm(declaration_id: uuid.UUID, worker: uuid.UUID) -> None:
+        async with UnitOfWork(sessionmaker) as uow:
+            await pay_service.respond_external_payment(
+                uow.session,
+                actor_id=worker,
+                declaration_id=declaration_id,
+                decision="confirm",
+                now=frozen_clock.now(),
+                settings=SettingsStub(),
+            )
+
+    async def pay_in_full(day_id: uuid.UUID, employer: uuid.UUID, worker: uuid.UUID) -> None:
+        declaration_id = await declare(day_id, WAGE, employer)
+        await confirm(declaration_id, worker)
+        assert (await _day(sessionmaker, day_id)).status == "PAID"
+
+    # D1: worked, approved, externally paid in full.
+    await _arrive_and_finish(sessionmaker, frozen_clock, ids, days[0])
+    await _approve_day(sessionmaker, frozen_clock, ids, days[0])
+    await pay_in_full(days[0], ids["employer"], ids["worker"])
+
+    # D2: worked and approved; the external obligation stays outstanding.
+    await _arrive_and_finish(sessionmaker, frozen_clock, ids, days[1])
+    await _approve_day(sessionmaker, frozen_clock, ids, days[1])
+    d2 = await _day(sessionmaker, days[1])
+    assert d2.status == "APPROVED" and d2.payment_state == "DUE"
+
+    # D3: verified no-show at the cutoff, Honour -8 exactly once.
+    d3 = await _day(sessionmaker, days[2])
+    frozen_clock.set(d3.scheduled_start_at + dt.timedelta(hours=4))
+    result = await _run_handler(
+        sessionmaker, frozen_clock, work_handlers.no_show_declare, "NO_SHOW_DECLARE", days[2]
+    )
+    assert result.result == {"status": "NO_SHOW"}
+    assert await _score(sessionmaker, ids["worker"], "worker") == 44
+    assert len(await _honour_rows(sessionmaker, ids["worker"], "worker_no_show")) == 1
+
+    # Reopen relists only D4/D5; the original assignment is cancelled.
+    async with UnitOfWork(sessionmaker) as uow:
+        outcome = await work_service.no_show_decision(
+            uow.session,
+            actor_id=ids["employer"],
+            job_id=ids["job"],
+            decision="reopen",
+            now=frozen_clock.now(),
+        )
+    assert outcome["decision"] == "reopen" and outcome["job_status"] == "OPEN"
+    d4 = await _day(sessionmaker, days[3])
+    d5 = await _day(sessionmaker, days[4])
+    job = await _job(sessionmaker, ids["job"])
+    assert job.start_date == d4.work_date and job.days_count == 2
+    assert (await _assignment(sessionmaker, ids["assignment"])).status == "cancelled"
+    assert d4.status == "CANCELLED" and d5.status == "CANCELLED"
+    assert (await _day(sessionmaker, days[1])).status == "APPROVED"
+
+    # Replacement booked through the real services (RECORD_ONLY).
+    ids2 = await _rebook_replacement(
+        sessionmaker, cast(Any, None), frozen_clock, ids, "RECORD_ONLY"
+    )
+    new_days = [await _day(sessionmaker, day_id) for day_id in ids2["days"]]
+    assert [row.work_date for row in new_days] == [d4.work_date, d5.work_date]
+    assert set(ids2["days"]).isdisjoint(days)
+    assert (await _assignment(sessionmaker, ids2["assignment"])).status == "booked"
+
+    # Late external confirmation of D2 remains valid on the cancelled
+    # assignment and does not complete the reopened job.
+    await pay_in_full(days[1], ids["employer"], ids["worker"])
+    assert (await _job(sessionmaker, ids["job"])).status == "BOOKED"
+    assert await _honour_rows(sessionmaker, ids["worker"], "completed_work") == []
+
+    # The replacement works D4/D5; completion derives exactly once.
+    for day_id in ids2["days"]:
+        await _arrive_and_finish(sessionmaker, frozen_clock, ids2, day_id)
+        await _approve_day(sessionmaker, frozen_clock, ids2, day_id)
+        await pay_in_full(day_id, ids2["employer"], ids2["worker"])
+    assert (await _job(sessionmaker, ids["job"])).status == "COMPLETED"
+    assert (await _assignment(sessionmaker, ids2["assignment"])).status == "completed"
+    assert await _score(sessionmaker, ids2["worker"], "worker") == 57
+    assert len(await _honour_rows(sessionmaker, ids2["worker"], "completed_work")) == 1
+    await _assert_no_duplicate_honour(sessionmaker)

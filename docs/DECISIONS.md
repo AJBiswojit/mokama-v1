@@ -1972,3 +1972,70 @@ precedent in `funding.py`.
 **Verified by.** `mypy` strict on the touched files and the full
 Prompt 14/15 PostgreSQL suites settling through the publisher path
 (`test_escrow_lifecycle`, `test_work_daily`, `test_payments_*`).
+
+## D-15-04 — A no-show reopen relists only the remaining dates (2026-12-27)
+
+**Context.** Final-acceptance review proved a reopened listing could not
+actually be rebooked through the supported services: past shifts are never
+reopened (Part M1), so the historical `start_date` made every request-path
+gate fail (`job_already_started`, expired listing, infeasible response
+window), the any-assignment-ever probe refused a second solicitation, and
+the bootstrap would have derived all five original dates for a replacement.
+Rolling funding had a parallel seam defect: `create_orders` accepted only
+`accepted_awaiting_funding`/`booked`, so once the first arrival moved an
+assignment to `in_progress` no later day tranche could ever be funded —
+while the capture path already accepted `in_progress`.
+
+**Decision.** The reopen branch relists the job for its remaining dates:
+`start_date` moves to the first still-future cancelled day, `days_count`
+shrinks to the remaining span, the reopen refreshes `last_activity_at`
+(it is the employer's relisting act), and the Prompt 10 `JOB_EXPIRE`
+obligation is re-armed with the new provenance (supersede, else next
+generation). The original assignment's snapshots, work days, tranches and
+Honour history are untouched. `create_request` now refuses only on a
+*live* assignment (`accepted_awaiting_funding`/`booked`/`in_progress`,
+mirroring the partial unique index); the one-solicitation-per-worker-per-
+listing identity still bars re-offering the no-show worker. Separately,
+`create_orders` accepts `in_progress` assignments so rolling tranches stay
+fundable during execution, exactly like the capture gate.
+
+**Consequence.** A replacement booked through the real request/booking
+services receives fresh identities for the remaining dates only; prior
+settled/outstanding wages are preserved, a late confirmation on the
+cancelled original assignment remains valid and cannot complete the
+relisted job (its status is terminal), and expiry provenance stays honest
+for the new span.
+
+**Verified by.** `test_five_day_no_show_replacement_escrow_end_to_end` and
+`test_five_day_no_show_replacement_record_only_end_to_end` (D1 settled, D2
+completed-outstanding, D3 verified NO_SHOW, D4/D5 replacement-only, late
+old-assignment confirmation, money conservation, single derivations), plus
+the rolling/`in_progress` funding path exercised inside the ESCROW case.
+
+## D-15-05 — Worker-reported receipts and capture-path settings (2026-12-27)
+
+**Context.** Two settlement seams still diverged from their contracts.
+Part M M4 lets the worker report receipt independently, but
+`declare_external_payment` was employer-only, so a worker who was actually
+paid without an employer declaration had no supported path. And while
+D-15-03 threaded settings into settlement confirmation, the capture path
+(`dispatcher.inbox → funding.capture`) still activated work timers and the
+fast-accept Honour event with registry defaults.
+
+**Decision.** Either party may declare an external payment (employer:
+payment made; worker: receipt reported); only the declarer's counterparty
+may confirm or contest that exact declaration, self-response stays
+forbidden, and notifications route to the party who must act/respond.
+`funding.capture` accepts the settings reader and threads it into
+`schedule_activation` and the fast-accept derivation, with the previous
+registry-default reader retained for callers that pass none.
+
+**Consequence.** Worker-reported receipts settle only on employer
+acknowledgment (silence still confirms nothing), contested reports mirror
+`CONTESTED` without fabricating payment, and configured settings govern
+activation timers on the webhook path as they already did on HTTP and
+scheduler paths.
+
+**Verified by.** `test_record_only_worker_reported_receipt_settles_on_employer_ack`
+and `test_record_only_worker_receipt_contested_by_employer`; capture-path
+threading exercised by the full escrow/work suites through the publisher.

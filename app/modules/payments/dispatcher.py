@@ -600,7 +600,7 @@ async def inbox(
     from app.modules.payments.settlement import confirm_operation
 
     if row.event_type == "payment.captured":
-        outcome = await capture(session, row, now=now)
+        outcome = await capture(session, row, now=now, settings=settings)
     elif row.event_type == "payment.failed":
         outcome = await failed(session, row, now=now)
     elif row.event_type in {

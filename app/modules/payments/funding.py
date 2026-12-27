@@ -328,7 +328,10 @@ async def create_orders(
         select(BookingAssignment)
         .where(
             BookingAssignment.job_id == job.id,
-            BookingAssignment.status.in_(("accepted_awaiting_funding", "booked")),
+            # Prompt 15: once the first arrival moves the assignment to
+            # in_progress, later rolling tranches must still be fundable —
+            # the capture path already accepts in_progress below.
+            BookingAssignment.status.in_(("accepted_awaiting_funding", "booked", "in_progress")),
         )
         .with_for_update()
     )
@@ -614,7 +617,9 @@ async def _reported_gateway_fee(
     )
 
 
-async def capture(session: TransactionSession, event: PaymentEvent, *, now: dt.datetime) -> str:
+async def capture(
+    session: TransactionSession, event: PaymentEvent, *, now: dt.datetime, settings: Any = None
+) -> str:
     payload = event.payload
     reference = payload.get("order_id") or payload.get("provider_reference")
     if not reference:
@@ -869,7 +874,7 @@ async def capture(session: TransactionSession, event: PaymentEvent, *, now: dt.d
         # Prompt 15: the booking is now active; attendance timers start here.
         from app.modules.work.lifecycle import schedule_activation
 
-        await schedule_activation(session, assignment, now)
+        await schedule_activation(session, assignment, now, settings=settings)
         request = await session.scalar(
             select(JobRequest).where(
                 JobRequest.job_id == job.id,
@@ -898,7 +903,7 @@ async def capture(session: TransactionSession, event: PaymentEvent, *, now: dt.d
                 actor_type="system",
                 actor_id=None,
                 now=now,
-                settings=Defaults(),
+                settings=settings if settings is not None else Defaults(),
                 evidence={
                     "assignment_id": str(assignment.id),
                     "request_id": str(request.id),

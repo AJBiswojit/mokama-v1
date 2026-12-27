@@ -1454,6 +1454,67 @@ async def _pending_no_show_days(
     return result
 
 
+async def _rearm_job_expiry(
+    session: TransactionSession,
+    *,
+    job: Job,
+    now: dt.datetime,
+    settings: Any,
+) -> None:
+    """Re-arm the Prompt 10 ``JOB_EXPIRE`` obligation for a relisted job.
+
+    Mirrors ``RequestService._rearm_job_expiry`` (D-12-08): a pending
+    generation is superseded so history stays bounded to one live row,
+    otherwise a strictly newer generation is scheduled. When the
+    authoritative deadline is already past the listing is left without a
+    timer rather than arming one in the past; the request-path expiry gate
+    still refuses new offers against it (fail closed).
+    """
+    from app.modules.jobs.service import JOB_ENTITY, JOB_EXPIRE, expiry_deadline
+    from app.modules.scheduler import repository as scheduler_repository
+
+    idle_days = int(await _setting(settings, "JOB_IDLE_EXPIRY_DAYS"))
+    due = expiry_deadline(
+        start_date=job.start_date,
+        created_at=job.created_at,
+        last_activity_at=job.last_activity_at,
+        idle_days=idle_days,
+    )
+    if due <= now:
+        return
+    payload = {
+        "job_id": str(job.id),
+        "start_date": job.start_date.isoformat(),
+        "deadline": due.isoformat(),
+        "activity_anchor": (job.last_activity_at or job.created_at).isoformat(),
+    }
+    superseded = True
+    try:
+        await scheduler.supersede(
+            session,
+            action_type=JOB_EXPIRE,
+            entity_id=job.id,
+            run_at=due,
+            payload=payload,
+            reason="job_reopened",
+            now=now,
+        )
+    except scheduler.InvalidActionStateError:
+        superseded = False
+    if not superseded:
+        generation = await scheduler_repository.latest_generation(session, JOB_EXPIRE, job.id)
+        await session.flush()
+        await scheduler.schedule(
+            session,
+            action_type=JOB_EXPIRE,
+            entity_type=JOB_ENTITY,
+            entity_id=job.id,
+            run_at=due,
+            payload=payload,
+            generation=generation + 1,
+        )
+
+
 async def decide_no_show(
     session: TransactionSession,
     job: Job,
@@ -1593,6 +1654,19 @@ async def decide_no_show(
         assignment.status = "cancelled"
         assignment.ended_at = now
         assignment.updated_at = now
+        # The relisted job advertises only the still-future dates: past shifts
+        # are never reopened (Part M1), so the listing's start moves to the
+        # first remaining date and the span shrinks accordingly. The old
+        # assignment's rows (work days, tranches, snapshot) are immutable
+        # history; a replacement booking derives fresh rows for the remaining
+        # dates only. Refreshing the activity anchor makes the reopen itself
+        # the qualifying activity that re-arms the Prompt 10 idle deadline.
+        remaining_start = future_remaining[0].work_date
+        job.start_date = remaining_start
+        if job.days_count is not None:
+            job.days_count = (job.end_date - remaining_start).days + 1
+        job.last_activity_at = now
+        await _rearm_job_expiry(session, job=job, now=now, settings=settings)
         edge = edge_for(Transition.REOPEN, job.status)
         previous_job = job.status
         job.status = edge.to_status

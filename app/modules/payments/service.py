@@ -426,10 +426,19 @@ async def declare_external_payment(
         AssignmentStatus.BOOKED.value,
         AssignmentStatus.IN_PROGRESS.value,
         AssignmentStatus.COMPLETED.value,
+        # Prompt 15: a cancelled assignment (e.g. after a verified no-show
+        # reopen) may still carry approved, worked days whose external
+        # obligation survives; late confirmation of that earned wage must
+        # remain possible. The due checks below fail closed for units that
+        # were never approved/finished.
+        AssignmentStatus.CANCELLED.value,
     }:
         raise Conflict(details={"reason": "active_booking_required"})
-    if actor_id != assignment.employer_id:
-        raise Forbidden(details={"reason": "employer_declaration_only"})
+    # Part M M4: the employer declares payment made; the worker may also
+    # report receipt independently. The counterparty then confirms or
+    # contests that exact declaration — silence never settles anything.
+    if actor_id not in {assignment.employer_id, assignment.worker_id}:
+        raise Forbidden(details={"reason": "party_declaration_only"})
     unit = await session.scalar(select(model).where(model.id == unit_id).with_for_update())
     if unit is None or unit.assignment_id != assignment.id:
         raise NotFound()
@@ -508,12 +517,15 @@ async def declare_external_payment(
         before=None,
         after={"status": "PENDING", "method": body.method},
     )
+    counterparty_id = (
+        assignment.employer_id if actor_id == assignment.worker_id else assignment.worker_id
+    )
     _outbox(
         session,
-        event_key=f"external-declaration:{declaration.id}:declared:{assignment.worker_id}",
+        event_key=f"external-declaration:{declaration.id}:declared:{counterparty_id}",
         event_type="external_payment.declared",
         aggregate_id=declaration.id,
-        user_id=assignment.worker_id,
+        user_id=counterparty_id,
         update_kind="declared",
     )
     return declaration_view(declaration)
@@ -555,7 +567,17 @@ async def respond_external_payment(
         .where(BookingAssignment.id == record_ref.assignment_id)
         .with_for_update()
     )
-    if assignment is None or actor_id != assignment.worker_id:
+    if assignment is None:
+        raise Forbidden(details={"reason": "counterparty_response_only"})
+    # Only the declarer's counterparty may respond: the worker answers an
+    # employer declaration; the employer acknowledges or contests a worker's
+    # independent receipt report (Part M M4).
+    expected_responder = (
+        assignment.worker_id
+        if declaration.declared_by == assignment.employer_id
+        else assignment.employer_id
+    )
+    if actor_id != expected_responder:
         raise Forbidden(details={"reason": "counterparty_response_only"})
     record = await session.scalar(
         select(ExternalPaymentRecord)
@@ -629,12 +651,14 @@ async def respond_external_payment(
     )
     _outbox(
         session,
-        event_key=f"external-declaration:{declaration.id}:{declaration.status}:{assignment.employer_id}",
+        event_key=(
+            f"external-declaration:{declaration.id}:{declaration.status}:{declaration.declared_by}"
+        ),
         event_type="external_payment.confirmed"
         if decision == "confirm"
         else "external_payment.contested",
         aggregate_id=declaration.id,
-        user_id=assignment.employer_id,
+        user_id=declaration.declared_by,
         update_kind=(
             "partially_confirmed"
             if decision == "confirm" and record.balance_paise > 0
