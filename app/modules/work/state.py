@@ -12,10 +12,13 @@ Binding rules implemented here (Part M M5, Part E4):
 * arrival window opens 60 minutes before the scheduled start;
 * finish window opens 60 minutes before the scheduled end (early finish is a
   mutual-agreement/support path, not a self-service tap);
-* the no-show cutoff is the frozen ``min(start + 4h, end)`` shared with the
-  Honour engine (:func:`app.modules.honour.events.no_show_cutoff`) — one
-  calculation, never a live setting, so HTTP, scheduler and Honour can never
-  disagree about when a no-show may be declared;
+* the no-show cutoff is ``min(start + declare_after, end)`` and the reminder
+  ``min(start + reminder_after, cutoff - 15m)``, shared with the Honour
+  engine (:func:`app.modules.honour.events.no_show_cutoff`,
+  :func:`app.modules.honour.events.no_show_reminder_at`) — one calculation
+  fed by the immutable booking-policy snapshot (defaults 4h/2h for
+  historical snapshots), never a live setting, so HTTP, scheduler and
+  Honour can never disagree about when a no-show may be declared;
 * a day is terminal for completion derivation only in
   ``PAID / ABSENT / NO_SHOW / CANCELLED`` — ``DISPUTED`` blocks completion
   until Prompt 17 resolves it.
@@ -29,7 +32,11 @@ import uuid
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Final
 
-from app.modules.honour.events import no_show_cutoff
+from app.modules.honour.events import (
+    no_show_cutoff,
+    no_show_policy_seconds,
+    no_show_reminder_at,
+)
 
 #: Re-exported so work-module callers have one import surface for the cutoff.
 __all__ = [
@@ -45,6 +52,8 @@ __all__ = [
     "haversine_distance_m",
     "is_terminal",
     "no_show_cutoff",
+    "no_show_policy_seconds",
+    "no_show_reminder_at",
 ]
 
 #: Arrival may be recorded from this many minutes before the scheduled start.
@@ -72,7 +81,12 @@ def arrival_window_opens_at(scheduled_start_at: dt.datetime) -> dt.datetime:
 
 
 def finish_window_opens_at(scheduled_end_at: dt.datetime) -> dt.datetime:
-    """Earliest instant a finish may be recorded (early finish needs support)."""
+    """Earliest instant the mutual early-finish window opens (``end - 60m``).
+
+    Inside ``[end - 60m, end)`` the worker may request an early finish and
+    only the employer's acceptance completes the day; the ordinary
+    unilateral tap is available at/after the scheduled end.
+    """
     return scheduled_end_at - dt.timedelta(minutes=FINISH_EARLY_MINUTES)
 
 

@@ -2039,3 +2039,102 @@ scheduler paths.
 **Verified by.** `test_record_only_worker_reported_receipt_settles_on_employer_ack`
 and `test_record_only_worker_receipt_contested_by_employer`; capture-path
 threading exercised by the full escrow/work suites through the publisher.
+
+## D-15-06 — Mutual early finish belongs to Prompt 15 (2026-12-27)
+
+**Context.** Part M M5 allows early finish only by mutual agreement or
+support review, and the finish window opens at `end − 60m`. The initial
+Prompt 15 build let the worker finish unilaterally anywhere in that window,
+starting the 24h approval clock before the scheduled end without the
+employer — the acceptance review flagged this as a completeness gap, not a
+deferral: mutual worker–employer early completion is Prompt 15 scope, while
+human support adjudication stays Prompt 17.
+
+**Decision.** Inside `[end − 60m, end)` the worker requests
+(`work_finish_requests`, one pending per day) and the employer explicitly
+accepts or rejects. A request alone never finishes the day and schedules no
+timer; silence never completes it. Only acceptance runs the shared finish
+transition (single `work.finished` event, approval timers from the
+acceptance instant). The ordinary unilateral tap is available at/after the
+scheduled end regardless of any pending request, which is superseded in the
+same transition; acceptance after the scheduled end lapses
+(`early_finish_request_lapsed`). No wage reduction, unused-time refund,
+invented presence evidence, or duplicate timers/Honour/financial operations
+are introduced. Support-review early finish (employer unreachable, contested
+finish) remains Prompt 17.
+
+**Consequence.** `record_finish` refuses before the scheduled end with
+`finish_window_not_open` (before the window) or
+`early_finish_requires_mutual_agreement` (inside it); tests that finished
+unilaterally in the last hour now finish at the scheduled end or through the
+mutual path. The day GET exposes the latest `early_finish_request`.
+
+**Verified by.** `test_early_finish_request_window_and_single_pending`,
+`test_early_finish_reject_keeps_day_and_allows_new_request`,
+`test_early_finish_accept_starts_approval_clock`,
+`test_early_finish_silence_never_completes_and_normal_finish_supersedes`,
+`test_early_finish_accept_after_scheduled_end_is_refused`,
+`test_early_finish_party_authorization`, and
+`test_work_endpoint_mutual_early_finish` over HTTP.
+
+## D-15-07 — No-show timing uses one shared immutable booking policy (2026-12-27)
+
+**Context.** The cutoff was a frozen constant in `honour/events.py` while
+`NO_SHOW_DECLARE_SECONDS`/`NO_SHOW_REMINDER_SECONDS` existed as registered
+settings that the reminder/materialization paths read live. Changing a live
+setting would have moved deadlines for already-accepted bookings on some
+paths and not others — HTTP, scheduler and Honour could disagree.
+
+**Decision.** One authoritative calculation, fed by the immutable
+booking-policy snapshot: cutoff `min(scheduled_start + declare_after,
+scheduled_end)`, reminder `min(scheduled_start + reminder_after,
+cutoff − 15m)`, scheduled only if in the future. The offsets are captured at
+offer time into the financial-terms snapshot
+(`no_show_declare_seconds`/`no_show_reminder_seconds`, defaults 14400/7200,
+registry bounds 60..86400) via `payments.policy.financial_terms`; snapshot
+validation tolerates their absence in historical snapshots and refuses
+corrupt present values. Resolution (`honour.events.no_show_policy_seconds`)
+falls back per-field to the previously binding 4h/2h defaults for historical
+snapshots — deterministic compatibility with no fabricated provenance. No
+new public or admin setting-mutation endpoints are exposed.
+
+**Consequence.** Later live-setting changes never reinterpret accepted
+bookings; the reminder handler, activation materialization, manual declare
+eligibility and Honour validation all resolve the same snapshot policy. The
+exact cutoff still applies when the scheduler runs late, `UNFUNDED`
+ESCROW shifts keep the no-penalty path, and no penalty can fire after a
+recorded arrival.
+
+**Verified by.** `test_no_show_timing_uses_immutable_snapshot_policy`
+(offer-time settings → snapshot → timer instants → manual eligibility under
+a conflicting live setting); unit coverage in `test_work_state.py`
+(snapshot resolution, historical defaults, corrupt fallback, reminder cap)
+and `test_payments_policy.py` (historical snapshot acceptance, corrupt
+refusal).
+
+## D-15-08 — Historical timer reconciliation never fabricates facts (2026-12-27)
+
+**Context.** Bookings accepted before an incident (or under pre-correction
+materialization) may be missing activation timers or carry deadlines computed
+from then-live settings. Operators need a safe sweep that restores missing
+timers without rewriting history or inventing outcomes.
+
+**Decision.** `work/reconcile.reconcile_work_timers` is a small internal,
+batched (keyset-cursor, restart-safe), idempotent operator command. Under
+the canonical chain lock it revalidates each pre-finish daily unit on a live
+booking and schedules only missing applicable timers at their original
+snapshot-derived deadlines; correct timers are untouched. `UNFUNDED` and
+waiting-funding ESCROW days are skipped, terminal scheduler history is
+preserved, and wrong-deadline/terminal/past-due cases become review-required
+with day ids — never silently moved, resurrected, or auto-executed. Dry-run
+reports the plan and writes nothing. Reconciliation never invents
+attendance, declares fault, penalizes retroactively, manufactures
+confirmation, alters wages, reopens assignments, or initiates
+approval/release/refund. Support adjudication of review-required days
+remains Prompt 17 work.
+
+**Verified by.** `test_timer_reconciliation_schedules_missing_and_is_idempotent`
+(including dry-run), `test_timer_reconciliation_past_deadline_is_review_required`,
+`test_timer_reconciliation_skips_unfunded_escrow_days`,
+`test_timer_reconciliation_wrong_run_at_is_review_required`, and
+`test_timer_reconciliation_batches_with_cursor`.

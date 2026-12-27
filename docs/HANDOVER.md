@@ -8,12 +8,14 @@ Implemented locally: the complete per-day work flow in new
 `app/modules/work/` (state/repository/schemas/lifecycle/service/handlers/
 router) reusing Prompt 12 work rows and Prompt 14 settlement seams.
 Migration `0007_work_execution` is the sole head (no-show provenance,
-due CHECKs, one-pending-proposal indexes, job site coordinates; guarded
-downgrade; 68 ORM-registered tables).
+due CHECKs, one-pending-proposal indexes, job site coordinates, and the
+`work_finish_requests` mutual early-finish ledger; guarded downgrade;
+69 ORM-registered tables).
 
-Key semantics (see `docs/WORK_EXECUTION.md`, D-15-01..03): PAID only on
-provider or both-side external confirmation; the no-show cutoff is shared
-with the Honour authority and an unresolved NO_SHOW blocks job completion;
+Key semantics (see `docs/WORK_EXECUTION.md`, D-15-01..08): PAID only on
+provider or both-side external confirmation; the no-show cutoff/reminder
+resolve from the immutable booking snapshot through one shared calculation
+also used by Honour, and an unresolved NO_SHOW blocks job completion;
 wage reductions fail closed without an authoritative floor; bonuses are
 capped distinct top-ups that never block base wage (funded-after-PAID
 capture allowed for approved-day top-ups only); webhook settlement threads
@@ -36,12 +38,22 @@ rolling funding while `in_progress`, late external declarations for
 cancelled assignments with approved worked days. Acceptance head:
 integration 710 passed, unit 574 passed, full **1,284 passed / 0 failed /
 0 skipped**, coverage **85.56%** (floor 85%; work/ 84.08%, payments/
-78.17% combined). Two known partials: early finish has no
-mutual-agreement/support-review path yet (safe rejection only; needs an
-owner semantics decision), and `NO_SHOW_DECLARE_SECONDS` is registered
-while the binding cutoff remains the shared `min(start+4h, end)`
-calculation — changing the setting currently has no effect. See the
-acceptance report on PR #19 for the full matrix.
+78.17% combined). Owner-directed targeted corrections then closed the
+three completeness gaps on the same branch (D-15-06..08): mutual early
+finish inside `[end − 60m, end)` (worker request, employer accept/reject,
+silence never completes, ordinary finish at/after the end supersedes;
+support adjudication stays Prompt 17); no-show timing from the immutable
+booking-policy snapshot (historical snapshots default to 4h/2h; live
+settings never reinterpret accepted bookings); and a conservative internal
+timer-reconciliation command for existing bookings (missing applicable
+timers only, original snapshot deadlines, past-due/wrong/terminal →
+review-required, `UNFUNDED` restrictions preserved, nothing fabricated).
+Corrections evidence: +25 tests (1,309 total = 1,240 baseline −2 superseded
++71 cumulative; integration 723, unit 586, 0 failed/skipped), coverage
+**85.67%** (work/ 85.12%, payments/ 78.30%). Remaining Prompt 16–17
+dependencies: hourly execution/timers/proposals (16); DISPUTED adjudication
+and support-review early finish (17). See the consolidated report on PR #19
+for the full matrix.
 
 Safety boundary unchanged: the mock provider is non-production only;
 RECORD_ONLY records evidence, never provider settlement. Do not enable

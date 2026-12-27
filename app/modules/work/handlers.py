@@ -22,7 +22,11 @@ from app.db.models.jobs import BookingAssignment, Job
 from app.db.models.payments import ExternalPaymentRecord
 from app.db.models.trust_ops import AuditLog, OutboxEvent
 from app.db.models.work import HourlySession, WorkDay, WorkDayEvent
-from app.modules.honour.events import no_show_cutoff
+from app.modules.honour.events import (
+    no_show_cutoff,
+    no_show_policy_seconds,
+    no_show_reminder_at,
+)
 from app.modules.payments.funding import admin_alert
 from app.modules.reference.settings_registry import BY_KEY
 from app.modules.scheduler.contracts import HandlerContext, HandlerResult
@@ -131,12 +135,11 @@ async def no_show_reminder(ctx: HandlerContext) -> HandlerResult:
     now = ctx.clock.now()
     if day.status != "SCHEDULED" or day.worker_arrived_at is not None:
         return ctx.noop("state_moved_on")
-    cutoff = no_show_cutoff(day.scheduled_start_at, day.scheduled_end_at)
-    seconds = int(await _setting(ctx, "NO_SHOW_REMINDER_SECONDS"))
-    reminder_at = min(
-        day.scheduled_start_at + dt.timedelta(seconds=seconds),
-        cutoff - dt.timedelta(minutes=15),
-    )
+    # Immutable booking policy, never the live setting: a later operator
+    # change must not move an accepted booking's reminder.
+    declare_seconds, reminder_seconds = no_show_policy_seconds(assignment.terms_snapshot)
+    cutoff = no_show_cutoff(day.scheduled_start_at, day.scheduled_end_at, declare_seconds)
+    reminder_at = no_show_reminder_at(day.scheduled_start_at, cutoff, reminder_seconds)
     if now < reminder_at:
         return ctx.noop("deadline_not_reached")
     for user_id in (assignment.employer_id, assignment.worker_id):
@@ -167,7 +170,8 @@ async def no_show_declare(ctx: HandlerContext) -> HandlerResult:
         return ctx.noop("arrival_recorded")
     if day.status != "SCHEDULED":
         return ctx.noop("state_moved_on")
-    if now < no_show_cutoff(day.scheduled_start_at, day.scheduled_end_at):
+    declare_seconds, _reminder_seconds = no_show_policy_seconds(assignment.terms_snapshot)
+    if now < no_show_cutoff(day.scheduled_start_at, day.scheduled_end_at, declare_seconds):
         return ctx.noop("deadline_not_reached")
     await lifecycle.declare_no_show(
         ctx.session,

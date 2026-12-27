@@ -50,17 +50,80 @@ FAST_ACCEPT_WINDOW: Final[dt.timedelta] = dt.timedelta(minutes=5)
 #: Fast-acceptance rewards land on the worker's local day (Asia/Kolkata).
 IST: Final[dt.timezone] = dt.timezone(dt.timedelta(hours=5, minutes=30), "Asia/Kolkata")
 
-#: Frozen no-show cutoff policy (owner decision C4, Prompt 15): one shared
-#: calculation across the work service, the scheduler handlers and Honour
-#: validation — ``min(scheduled_start + 4h, scheduled_end)``. The offset is a
-#: frozen constant, never a live setting, so an operator change can never
-#: create inconsistent cutoffs between the HTTP, scheduler and Honour paths.
+#: Default no-show timing policy (owner decision C4, Prompt 15; refined by
+#: the Prompt 15 targeted corrections): one shared calculation across the
+#: work service, the scheduler handlers/materialization, manual eligibility
+#: checks and Honour validation — ``min(scheduled_start + declare_after,
+#: scheduled_end)`` for the cutoff and ``min(scheduled_start + reminder_after,
+#: cutoff - 15m)`` for the reminder. The applicable offsets are the immutable
+#: booking-policy snapshot values captured at offer time
+#: (``no_show_declare_seconds`` / ``no_show_reminder_seconds`` in the accepted
+#: terms snapshot), never live settings, so a later operator change can never
+#: reinterpret an accepted booking. Bookings whose snapshot predates those
+#: fields resolve deterministically to these defaults — the previously
+#: binding 4h/2h constants — without fabricating historical provenance.
 NO_SHOW_CUTOFF: Final[dt.timedelta] = dt.timedelta(hours=4)
+NO_SHOW_DECLARE_DEFAULT_SECONDS: Final[int] = 14400
+NO_SHOW_REMINDER_DEFAULT_SECONDS: Final[int] = 7200
+
+#: Registry bounds for both offsets (settings_registry NO_SHOW_*_SECONDS).
+_NO_SHOW_POLICY_MIN_SECONDS: Final[int] = 60
+_NO_SHOW_POLICY_MAX_SECONDS: Final[int] = 24 * 3600
 
 
-def no_show_cutoff(scheduled_start_at: dt.datetime, scheduled_end_at: dt.datetime) -> dt.datetime:
+def no_show_policy_seconds(terms_snapshot: Any) -> tuple[int, int]:
+    """Resolve ``(declare_after_seconds, reminder_after_seconds)`` for a booking.
+
+    Reads the immutable snapshot fields captured at offer time. Missing or
+    out-of-policy values (historical bookings predating the fields) resolve
+    to the deterministic defaults above; no provenance is invented.
+    """
+    if not isinstance(terms_snapshot, dict):
+        return (
+            NO_SHOW_DECLARE_DEFAULT_SECONDS,
+            NO_SHOW_REMINDER_DEFAULT_SECONDS,
+        )
+
+    def _value(key: str, default: int) -> int:
+        raw = terms_snapshot.get(key)
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            return default
+        if raw < _NO_SHOW_POLICY_MIN_SECONDS or raw > _NO_SHOW_POLICY_MAX_SECONDS:
+            return default
+        return raw
+
+    return (
+        _value("no_show_declare_seconds", NO_SHOW_DECLARE_DEFAULT_SECONDS),
+        _value("no_show_reminder_seconds", NO_SHOW_REMINDER_DEFAULT_SECONDS),
+    )
+
+
+def no_show_cutoff(
+    scheduled_start_at: dt.datetime,
+    scheduled_end_at: dt.datetime,
+    declare_after_seconds: int | None = None,
+) -> dt.datetime:
     """The single authoritative no-show cutoff for one scheduled shift."""
-    return min(scheduled_start_at + NO_SHOW_CUTOFF, scheduled_end_at)
+    offset = (
+        NO_SHOW_CUTOFF
+        if declare_after_seconds is None
+        else dt.timedelta(seconds=int(declare_after_seconds))
+    )
+    return min(scheduled_start_at + offset, scheduled_end_at)
+
+
+def no_show_reminder_at(
+    scheduled_start_at: dt.datetime,
+    cutoff: dt.datetime,
+    reminder_after_seconds: int | None = None,
+) -> dt.datetime:
+    """The single authoritative no-show reminder instant for one shift."""
+    offset = dt.timedelta(
+        seconds=NO_SHOW_REMINDER_DEFAULT_SECONDS
+        if reminder_after_seconds is None
+        else int(reminder_after_seconds)
+    )
+    return min(scheduled_start_at + offset, cutoff - dt.timedelta(minutes=15))
 
 
 #: Mandatory zero-weight fairness events. The engine treats these as weight 0

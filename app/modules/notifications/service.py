@@ -92,6 +92,8 @@ EVENT_NOTIFICATION_TYPES: dict[str, str] = {
     "work.no_show_decided": "no_show_declared",
     "work.wage_proposal_received": "wage_proposal_received",
     "work.wage_proposal_decided": "wage_proposal_decided",
+    "work.early_finish_requested": "early_finish_requested",
+    "work.early_finish_decided": "early_finish_decided",
     "external_payment.due": "external_payment_update",
 }
 EVENT_FIELDS: dict[str, frozenset[str]] = {

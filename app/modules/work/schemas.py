@@ -33,6 +33,14 @@ class MarkAbsentRequest(StrictModel):
     """Employment-side statement that the worker notified absence in advance."""
 
 
+class EarlyFinishRequestCreate(StrictModel):
+    """Worker asks to finish early inside the finish window (M5)."""
+
+
+class RespondEarlyFinishRequest(StrictModel):
+    """The decision travels in the path (accept/reject), never in the body."""
+
+
 class ReportNoShowRequest(StrictModel):
     """Employer early report; evidence only until the binding cutoff (M5)."""
 

@@ -1110,12 +1110,14 @@ All paths are under `/api/v1`. "Auth" column: **P** public, **U** logged-in user
 |---|---|---|---|
 | POST | /work-days/{id}/arrive | W | Mark arrival |
 | POST | /work-days/{id}/confirm-arrival | E | Confirm arrival |
-| POST | /work-days/{id}/finish | W | Work finished, starts the 24h review |
+| POST | /work-days/{id}/finish | W | Work finished at/after shift end, starts the 24h review |
+| POST | /work-days/{id}/early-finish-requests | W | Request mutual early finish inside [end−60m, end) |
 | POST | /work-days/{id}/approve | E | Approve (optional bonus) |
 | POST | /work-days/{id}/mark-absent | E | Mark absent |
 | POST | /work-days/{id}/report-no-show | E | Report no-show early |
 | POST | /work-days/{id}/wage-proposals | E | Propose reduce or bonus |
 | POST | /wage-proposals/{id}/accept, /reject | W | Respond |
+| POST | /early-finish-requests/{id}/accept, /reject | E | Accept (finishes the day) or reject a mutual early-finish request |
 | POST | /sessions/{id}/on-the-way, /clock-in, /clock-out | W | Hourly flow |
 | POST | /sessions/{id}/confirm-clock-in, /approve | E | Employer steps |
 

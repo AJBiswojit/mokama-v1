@@ -30,6 +30,7 @@ from app.db.models.enums import (
     WageProposalKind,
     WageProposalStatus,
     WorkActor,
+    WorkFinishRequestStatus,
     WorkPaymentState,
     WorkStatus,
     enum_check,
@@ -259,6 +260,55 @@ class WageProposal(UUIDPrimaryKey, Timestamped, Base):
     expires_at: Mapped[dt.datetime] = mapped_column(nullable=False)
     responded_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     responded_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+    )
+
+
+class WorkFinishRequest(UUIDPrimaryKey, Timestamped, Base):
+    """One mutual early-finish request for a daily unit (Prompt 15).
+
+    The worker requests inside the finish window ``[end - 60m, end)``; the
+    employer accepts (which alone finishes the day and starts the approval
+    clock) or rejects. Silence never decides, and a still-pending request is
+    superseded when the worker later completes the day normally. At most one
+    ``PENDING`` request exists per work day (partial unique index), mirroring
+    the wage-proposal invariant. Hourly sessions belong to Prompt 16 and are
+    deliberately not representable here yet.
+    """
+
+    __tablename__ = "work_finish_requests"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["work_day_id", "assignment_id"],
+            ["work_days.id", "work_days.assignment_id"],
+            name="work_day_assignment",
+            ondelete="RESTRICT",
+        ),
+        enum_check(WorkFinishRequestStatus, column="status", name="status_valid"),
+        CheckConstraint(
+            "(status = 'PENDING' AND decided_at IS NULL AND decided_by IS NULL) "
+            "OR (status <> 'PENDING' AND decided_at IS NOT NULL)",
+            name="decision_coherent",
+        ),
+        Index(
+            "uq_work_finish_requests_one_pending_day",
+            "work_day_id",
+            unique=True,
+            postgresql_where=text("status = 'PENDING'"),
+        ),
+        Index("ix_work_finish_requests_day", "work_day_id", "requested_at"),
+        Index("ix_work_finish_requests_assignment", "assignment_id"),
+    )
+
+    assignment_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    work_day_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    requested_by: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="PENDING")
+    requested_at: Mapped[dt.datetime] = mapped_column(nullable=False)
+    decided_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    decided_by: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
     )
 

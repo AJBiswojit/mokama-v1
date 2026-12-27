@@ -18,7 +18,7 @@ from app.core.errors import Forbidden, NotFound
 from app.core.uow import TransactionSession
 from app.db.models.identity import User, UserRoleAssignment
 from app.db.models.jobs import BookingAssignment, Job
-from app.db.models.work import WageProposal, WorkDay
+from app.db.models.work import WageProposal, WorkDay, WorkFinishRequest
 
 
 async def lock_work_chain(
@@ -66,6 +66,28 @@ async def lock_proposal_chain(
     if proposal is None or proposal.assignment_id != assignment.id:
         raise NotFound()
     return job, assignment, day, proposal
+
+
+async def lock_finish_request_chain(
+    session: TransactionSession, request_id: uuid.UUID
+) -> tuple[Job, BookingAssignment, WorkDay, WorkFinishRequest]:
+    """Lock job → assignment → work day → mutual early-finish request."""
+    peek = (
+        await session.execute(
+            select(WorkFinishRequest.work_day_id, WorkFinishRequest.assignment_id).where(
+                WorkFinishRequest.id == request_id
+            )
+        )
+    ).one_or_none()
+    if peek is None:
+        raise NotFound()
+    job, assignment, day = await lock_work_chain(session, peek.work_day_id)
+    request = await session.scalar(
+        select(WorkFinishRequest).where(WorkFinishRequest.id == request_id).with_for_update()
+    )
+    if request is None or request.assignment_id != assignment.id:
+        raise NotFound()
+    return job, assignment, day, request
 
 
 async def lock_actor_role(session: TransactionSession, user_id: uuid.UUID, role: str) -> User:

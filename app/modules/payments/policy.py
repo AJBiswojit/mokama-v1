@@ -30,8 +30,20 @@ FINANCIAL_KEYS = frozenset(
         "next_day_reminder_18",
         "next_day_reminder_1930",
         "hold_warning_seconds",
+        # Prompt 15 targeted corrections: immutable no-show timing policy
+        # captured at offer time so later live-setting changes never
+        # reinterpret an accepted booking (one shared cutoff/reminder
+        # calculation in honour.events).
+        "no_show_declare_seconds",
+        "no_show_reminder_seconds",
     }
 )
+
+#: No-show policy keys are optional in historical snapshots (bookings accepted
+#: before the keys existed resolve to the deterministic 4h/2h defaults in
+#: ``honour.events.no_show_policy_seconds``); every other financial key stays
+#: mandatory for a valid offer.
+NO_SHOW_POLICY_KEYS = frozenset({"no_show_declare_seconds", "no_show_reminder_seconds"})
 
 
 def rounded(numerator: int, denominator: int) -> int:
@@ -124,11 +136,13 @@ async def financial_terms(
         "next_day_reminder_18": await value("NEXT_DAY_FUNDING_REMINDER_18"),
         "next_day_reminder_1930": await value("NEXT_DAY_FUNDING_REMINDER_1930"),
         "hold_warning_seconds": 86400,
+        "no_show_declare_seconds": int(await value("NO_SHOW_DECLARE_SECONDS")),
+        "no_show_reminder_seconds": int(await value("NO_SHOW_REMINDER_SECONDS")),
     }
 
 
 def validate_terms(offer: dict[str, Any]) -> None:
-    if not FINANCIAL_KEYS.issubset(offer):
+    if not (FINANCIAL_KEYS - NO_SHOW_POLICY_KEYS).issubset(offer):
         raise Conflict(
             details={
                 "reason": "legacy_financial_terms_missing",
@@ -142,6 +156,17 @@ def validate_terms(offer: dict[str, Any]) -> None:
         or offer.get("gateway_fee_payer") != "platform"
     ):
         raise Conflict(details={"reason": "unsupported_financial_terms"})
+    # Historical snapshots may omit the no-show keys entirely (deterministic
+    # defaults apply); a present-but-corrupt value is never reinterpreted.
+    for key in NO_SHOW_POLICY_KEYS:
+        if key in offer:
+            value = offer[key]
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not 60 <= value <= 24 * 3600
+            ):
+                raise Conflict(details={"reason": "unsupported_financial_terms"})
 
 
 def funding_deadline(

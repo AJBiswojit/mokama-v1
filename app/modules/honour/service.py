@@ -225,7 +225,12 @@ async def _resolve_scope(
             )
             if arrived is not None:
                 raise ValidationFailed(details={"reason": "arrival_already_recorded"})
-            cutoff = policy.no_show_cutoff(unit.scheduled_start_at, unit.scheduled_end_at)
+            # Same immutable snapshot policy as the work HTTP/scheduler paths:
+            # Honour validation can never disagree about the cutoff.
+            declare_seconds, _reminder = policy.no_show_policy_seconds(assignment.terms_snapshot)
+            cutoff = policy.no_show_cutoff(
+                unit.scheduled_start_at, unit.scheduled_end_at, declare_seconds
+            )
             if now < cutoff:
                 raise ValidationFailed(details={"reason": "no_show_cutoff_not_reached"})
         else:

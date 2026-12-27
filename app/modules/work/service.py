@@ -20,10 +20,11 @@ from app.core.errors import Conflict, Forbidden, NotFound
 from app.core.uow import TransactionSession
 from app.db.models.identity import User
 from app.db.models.jobs import BookingAssignment, Job
-from app.db.models.work import ArrivalCheck, WageProposal, WorkDay
+from app.db.models.work import ArrivalCheck, WageProposal, WorkDay, WorkFinishRequest
 from app.modules.work import lifecycle
 from app.modules.work.repository import (
     lock_actor_role,
+    lock_finish_request_chain,
     lock_proposal_chain,
     lock_work_chain,
 )
@@ -55,6 +56,19 @@ def work_day_view(day: WorkDay) -> dict[str, Any]:
             day.no_show_declared_at.isoformat() if day.no_show_declared_at else None
         ),
         "response_overdue": day.response_overdue,
+    }
+
+
+def finish_request_view(request: WorkFinishRequest) -> dict[str, Any]:
+    return {
+        "id": str(request.id),
+        "assignment_id": str(request.assignment_id),
+        "work_day_id": str(request.work_day_id),
+        "requested_by": str(request.requested_by),
+        "status": request.status,
+        "requested_at": request.requested_at.isoformat(),
+        "decided_at": request.decided_at.isoformat() if request.decided_at else None,
+        "decided_by": str(request.decided_by) if request.decided_by else None,
     }
 
 
@@ -158,6 +172,49 @@ async def finish(
         session, job, assignment, day, actor_id=actor_id, now=now, settings=settings
     )
     return work_day_view(day)
+
+
+async def request_early_finish(
+    session: TransactionSession,
+    *,
+    actor_id: uuid.UUID,
+    work_day_id: uuid.UUID,
+    now: dt.datetime,
+    settings: Any = None,
+) -> dict[str, Any]:
+    job, assignment, day = await lock_work_chain(session, work_day_id)
+    _require_worker(assignment, actor_id)
+    await lock_actor_role(session, actor_id, "worker")
+    request = await lifecycle.request_early_finish(
+        session, job, assignment, day, actor_id=actor_id, now=now
+    )
+    return finish_request_view(request)
+
+
+async def respond_early_finish(
+    session: TransactionSession,
+    *,
+    actor_id: uuid.UUID,
+    finish_request_id: uuid.UUID,
+    decision: str,
+    now: dt.datetime,
+    settings: Any = None,
+) -> dict[str, Any]:
+    job, assignment, day, request = await lock_finish_request_chain(session, finish_request_id)
+    _require_employer(assignment, actor_id)
+    await lock_actor_role(session, actor_id, "employer")
+    await lifecycle.respond_early_finish(
+        session,
+        job,
+        assignment,
+        day,
+        request,
+        actor_id=actor_id,
+        decision=decision,
+        now=now,
+        settings=settings,
+    )
+    return finish_request_view(request)
 
 
 async def approve(
@@ -343,6 +400,16 @@ async def get_work_day(
             "within_radius": check.within_radius,
             "captured_at": check.captured_at.isoformat(),
         }
+    finish_request = (
+        await session.execute(
+            select(WorkFinishRequest)
+            .where(WorkFinishRequest.work_day_id == day.id)
+            .order_by(WorkFinishRequest.requested_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if finish_request is not None:
+        view["early_finish_request"] = finish_request_view(finish_request)
     return view
 
 
@@ -352,11 +419,14 @@ __all__ = [
     "confirm_arrival",
     "create_proposal",
     "finish",
+    "finish_request_view",
     "get_work_day",
     "mark_absent",
     "no_show_decision",
     "proposal_view",
     "report_no_show",
+    "request_early_finish",
+    "respond_early_finish",
     "respond_proposal",
     "work_day_view",
 ]

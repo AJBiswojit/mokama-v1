@@ -22,9 +22,11 @@ from app.modules.work import service
 from app.modules.work.schemas import (
     ApproveRequest,
     ArriveRequest,
+    EarlyFinishRequestCreate,
     MarkAbsentRequest,
     NoShowDecisionRequest,
     ReportNoShowRequest,
+    RespondEarlyFinishRequest,
     RespondProposalRequest,
     WageProposalCreate,
 )
@@ -204,6 +206,81 @@ async def finish(
             settings=_settings(request),
         ),
     )
+
+
+@router.post("/work-days/{work_day_id}/early-finish-requests", status_code=201)
+async def request_early_finish(
+    work_day_id: uuid.UUID,
+    body: EarlyFinishRequestCreate,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    _require_role(current, "worker")
+    return await _day_route(
+        request,
+        current,
+        idempotency_key,
+        work_day_id=work_day_id,
+        route="work.early_finish_request",
+        body={},
+        call=lambda session, uid: service.request_early_finish(
+            session,
+            actor_id=uid,
+            work_day_id=work_day_id,
+            now=request.app.state.clock.now(),
+            settings=_settings(request),
+        ),
+        status_code=201,
+    )
+
+
+async def _respond_early_finish(
+    request_id: uuid.UUID,
+    decision: str,
+    request: Request,
+    current: Current,
+    idempotency_key: Key,
+) -> JSONResponse:
+    _require_role(current, "employer")
+    user_id = _principal(current)
+    return await _mutate(
+        request,
+        user_id=user_id,
+        key=idempotency_key,
+        route=f"work.early_finish_{decision}",
+        body={"finish_request_id": str(request_id)},
+        work=lambda session: service.respond_early_finish(
+            session,
+            actor_id=user_id,
+            finish_request_id=request_id,
+            decision=decision,
+            now=request.app.state.clock.now(),
+            settings=_settings(request),
+        ),
+    )
+
+
+@router.post("/early-finish-requests/{request_id}/accept")
+async def accept_early_finish(
+    request_id: uuid.UUID,
+    body: RespondEarlyFinishRequest,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    return await _respond_early_finish(request_id, "accept", request, current, idempotency_key)
+
+
+@router.post("/early-finish-requests/{request_id}/reject")
+async def reject_early_finish(
+    request_id: uuid.UUID,
+    body: RespondEarlyFinishRequest,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    return await _respond_early_finish(request_id, "reject", request, current, idempotency_key)
 
 
 @router.post("/work-days/{work_day_id}/approve")

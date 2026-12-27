@@ -97,3 +97,42 @@ def test_prompt_15_assignment_edges_are_executable() -> None:
     # not by the work-execution completion cascade.
     error = refuse_future_assignment("booked", "cancelled")
     assert error.details.get("owner_prompt") == "14/15"
+
+
+def test_no_show_policy_seconds_come_from_the_booking_snapshot() -> None:
+    snapshot = {"no_show_declare_seconds": 1800, "no_show_reminder_seconds": 900}
+    assert honour_policy.no_show_policy_seconds(snapshot) == (1800, 900)
+    assert work_state.no_show_policy_seconds is honour_policy.no_show_policy_seconds
+    assert work_state.no_show_reminder_at is honour_policy.no_show_reminder_at
+
+
+def test_no_show_policy_seconds_default_for_historical_snapshots() -> None:
+    # Bookings accepted before the fields existed resolve deterministically
+    # to the previously binding 4h/2h defaults — never live settings, and
+    # never invented provenance.
+    assert honour_policy.no_show_policy_seconds({}) == (14400, 7200)
+    assert honour_policy.no_show_policy_seconds(None) == (14400, 7200)
+    assert honour_policy.no_show_policy_seconds("legacy") == (14400, 7200)
+
+
+def test_no_show_policy_seconds_fall_back_per_corrupt_field() -> None:
+    for bad in (True, "1800", 30, 90000, 18.5):
+        snapshot = {"no_show_declare_seconds": bad, "no_show_reminder_seconds": bad}
+        assert honour_policy.no_show_policy_seconds(snapshot) == (14400, 7200), bad
+    # One corrupt field does not poison the valid sibling.
+    snapshot = {"no_show_declare_seconds": 1800, "no_show_reminder_seconds": "x"}
+    assert honour_policy.no_show_policy_seconds(snapshot) == (1800, 7200)
+
+
+def test_no_show_cutoff_and_reminder_use_snapshot_offsets() -> None:
+    cutoff = work_state.no_show_cutoff(START, END, 1800)
+    assert cutoff == START + dt.timedelta(minutes=30)
+    # Reminder is capped at cutoff - 15m.
+    reminder = work_state.no_show_reminder_at(START, cutoff, 900)
+    assert reminder == START + dt.timedelta(minutes=15)
+    long_cutoff = work_state.no_show_cutoff(START, END, 14400)
+    assert work_state.no_show_reminder_at(START, long_cutoff, 7200) == START + dt.timedelta(hours=2)
+    # Defaults reproduce the frozen 4h/2h behaviour exactly.
+    assert work_state.no_show_cutoff(START, END) == START + dt.timedelta(hours=4)
+    default_cutoff = START + dt.timedelta(hours=4)
+    assert work_state.no_show_reminder_at(START, default_cutoff) == START + dt.timedelta(hours=2)

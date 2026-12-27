@@ -49,6 +49,8 @@ REQUIRED_TYPES: Final[frozenset[str]] = frozenset(
         "cancellation_compensation",
         "wage_proposal_received",
         "wage_proposal_decided",
+        "early_finish_requested",
+        "early_finish_decided",
         "dispute_raised",
         "dispute_response_due",
         "dispute_decided",

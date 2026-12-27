@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from app.core.errors import Conflict
+from app.core.errors import Conflict, Forbidden
 from app.core.uow import UnitOfWork
 from app.db.models.disputes import Dispute
 from app.db.models.identity import EmployerProfile, WorkerProfile
@@ -22,10 +22,17 @@ from app.db.models.jobs import BookingAssignment, BookingReservation, Job
 from app.db.models.payments import (
     EscrowTranche,
     ExternalPaymentRecord,
+    PaymentAccount,
     PaymentOperation,
 )
 from app.db.models.trust_ops import AuditLog, HonourEvent, OutboxEvent, ScheduledAction
-from app.db.models.work import ArrivalCheck, WageProposal, WorkDay, WorkDayEvent
+from app.db.models.work import (
+    ArrivalCheck,
+    WageProposal,
+    WorkDay,
+    WorkDayEvent,
+    WorkFinishRequest,
+)
 from app.modules.jobs.schemas import JobCreate
 from app.modules.jobs.service import JobService
 from app.modules.jobs.service import Principal as JobPrincipal
@@ -36,11 +43,12 @@ from app.modules.requests.service import Principal, RequestService
 from app.modules.scheduler.contracts import HandlerResult
 from app.modules.work import handlers as work_handlers
 from app.modules.work import service as work_service
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from tests.integration.jobs_support import job_body
 from tests.integration.requests_support import make_employer, make_worker, reference_data
 from tests.integration.test_escrow_lifecycle import (
+    NOW,
     SettingsStub,
     booking,
     capture,
@@ -238,7 +246,9 @@ async def _arrive_and_finish(
                 settings=stub,
             )
     day = await _day(sessions, day_id)
-    clock.set(day.scheduled_end_at - dt.timedelta(minutes=30))
+    # Ordinary completion is available at the scheduled end; finishing in the
+    # last hour requires mutual agreement (covered by dedicated tests below).
+    clock.set(day.scheduled_end_at)
     async with UnitOfWork(sessions) as uow:
         await work_service.finish(
             uow.session,
@@ -317,7 +327,7 @@ async def test_happy_path_arrival_autoconfirm_approve_and_paid_completes_once(
 
     # Finish opens the review window; employer approves; money settles via
     # provider confirmation only.
-    frozen_clock.set(day.scheduled_end_at - dt.timedelta(minutes=30))
+    frozen_clock.set(day.scheduled_end_at)
     async with UnitOfWork(sessionmaker) as uow:
         await work_service.finish(
             uow.session, actor_id=ids["worker"], work_day_id=day_id, now=frozen_clock.now()
@@ -1765,7 +1775,19 @@ async def test_finish_requires_confirmed_arrival_and_window(
                 work_day_id=ids["days"][0],
                 now=frozen_clock.now(),
             )
+    # Inside the finish window the unilateral tap refuses: finishing before
+    # the scheduled end requires the employer's accepted mutual agreement.
     frozen_clock.set(day.scheduled_end_at - dt.timedelta(minutes=30))
+    with pytest.raises(Conflict):
+        async with UnitOfWork(sessionmaker) as uow:
+            await work_service.finish(
+                uow.session,
+                actor_id=ids["worker"],
+                work_day_id=ids["days"][0],
+                now=frozen_clock.now(),
+            )
+    # At the scheduled end the ordinary tap completes the day.
+    frozen_clock.set(day.scheduled_end_at)
     async with UnitOfWork(sessionmaker) as uow:
         view = await work_service.finish(
             uow.session,
@@ -2610,3 +2632,622 @@ async def test_five_day_no_show_replacement_record_only_end_to_end(
     assert await _score(sessionmaker, ids2["worker"], "worker") == 57
     assert len(await _honour_rows(sessionmaker, ids2["worker"], "completed_work")) == 1
     await _assert_no_duplicate_honour(sessionmaker)
+
+
+# ---------------------------------------------------------------------------
+# Mutual early finish (targeted correction): request/accept/reject inside
+# [end - 60m, end); silence never completes; normal completion supersedes.
+# ---------------------------------------------------------------------------
+
+
+async def _arrive_confirmed(
+    sessions: Any, clock: Any, ids: dict[str, Any], day_id: uuid.UUID
+) -> WorkDay:
+    day = await _day(sessions, day_id)
+    clock.set(day.scheduled_start_at - dt.timedelta(minutes=30))
+    async with UnitOfWork(sessions) as uow:
+        await work_service.arrive(
+            uow.session,
+            actor_id=ids["worker"],
+            work_day_id=day_id,
+            latitude=None,
+            longitude=None,
+            now=clock.now(),
+        )
+    async with UnitOfWork(sessions) as uow:
+        await work_service.confirm_arrival(
+            uow.session,
+            actor_id=ids["employer"],
+            work_day_id=day_id,
+            now=clock.now(),
+        )
+    return await _day(sessions, day_id)
+
+
+async def _finish_requests(sessions: Any, day_id: uuid.UUID) -> list[WorkFinishRequest]:
+    async with UnitOfWork(sessions) as uow:
+        rows = (
+            (
+                await uow.session.execute(
+                    select(WorkFinishRequest)
+                    .where(WorkFinishRequest.work_day_id == day_id)
+                    .order_by(WorkFinishRequest.requested_at)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    return list(rows)
+
+
+async def _event_reasons(sessions: Any, day_id: uuid.UUID) -> list[str]:
+    async with UnitOfWork(sessions) as uow:
+        rows = (
+            (
+                await uow.session.execute(
+                    select(WorkDayEvent.reason)
+                    .where(WorkDayEvent.work_day_id == day_id)
+                    .order_by(WorkDayEvent.created_at)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    return list(rows)
+
+
+async def _request_early_finish(
+    sessions: Any, clock: Any, ids: dict[str, Any], day_id: uuid.UUID
+) -> dict[str, Any]:
+    async with UnitOfWork(sessions) as uow:
+        view = await work_service.request_early_finish(
+            uow.session, actor_id=ids["worker"], work_day_id=day_id, now=clock.now()
+        )
+    return view
+
+
+async def _respond_early_finish(
+    sessions: Any,
+    clock: Any,
+    ids: dict[str, Any],
+    request_id: uuid.UUID,
+    decision: str,
+    *,
+    actor_key: str = "employer",
+) -> dict[str, Any]:
+    async with UnitOfWork(sessions) as uow:
+        view = await work_service.respond_early_finish(
+            uow.session,
+            actor_id=ids[actor_key],
+            finish_request_id=request_id,
+            decision=decision,
+            now=clock.now(),
+        )
+    return view
+
+
+async def test_early_finish_request_window_and_single_pending(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock, days=2)
+    day_id, day2_id = ids["days"][0], ids["days"][1]
+    day = await _arrive_confirmed(sessionmaker, frozen_clock, ids, day_id)
+
+    # Before the window opens (end - 60m) no request is possible.
+    frozen_clock.set(day.scheduled_end_at - dt.timedelta(minutes=61))
+    with pytest.raises(Conflict) as raised:
+        await _request_early_finish(sessionmaker, frozen_clock, ids, day_id)
+    assert raised.value.details["reason"] == "finish_window_not_open"
+
+    # At the window open the request is recorded — and finishes nothing.
+    frozen_clock.set(day.scheduled_end_at - dt.timedelta(minutes=60))
+    view = await _request_early_finish(sessionmaker, frozen_clock, ids, day_id)
+    assert view["status"] == "PENDING"
+    assert view["work_day_id"] == str(day_id)
+    current = await _day(sessionmaker, day_id)
+    assert current.status == "ARRIVAL_CONFIRMED" and current.work_finished_at is None
+    assert await _action(sessionmaker, "AUTO_APPROVE", day_id) is None
+
+    # One active request per unit: a second ask refuses while pending.
+    with pytest.raises(Conflict) as raised:
+        await _request_early_finish(sessionmaker, frozen_clock, ids, day_id)
+    assert raised.value.details["reason"] == "early_finish_request_already_pending"
+
+    # At/after the scheduled end the mutual window is closed (ordinary tap).
+    day2 = await _arrive_confirmed(sessionmaker, frozen_clock, ids, day2_id)
+    frozen_clock.set(day2.scheduled_end_at)
+    with pytest.raises(Conflict) as raised:
+        await _request_early_finish(sessionmaker, frozen_clock, ids, day2_id)
+    assert raised.value.details["reason"] == "early_finish_window_closed"
+
+
+async def test_early_finish_reject_keeps_day_and_allows_new_request(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock)
+    day_id = ids["days"][0]
+    day = await _arrive_confirmed(sessionmaker, frozen_clock, ids, day_id)
+
+    frozen_clock.set(day.scheduled_end_at - dt.timedelta(minutes=30))
+    view = await _request_early_finish(sessionmaker, frozen_clock, ids, day_id)
+    decided = await _respond_early_finish(
+        sessionmaker, frozen_clock, ids, uuid.UUID(view["id"]), "reject"
+    )
+    assert decided["status"] == "REJECTED"
+    assert decided["decided_by"] == str(ids["employer"])
+    current = await _day(sessionmaker, day_id)
+    assert current.status == "ARRIVAL_CONFIRMED" and current.work_finished_at is None
+    assert await _action(sessionmaker, "AUTO_APPROVE", day_id) is None
+
+    # The worker is told about the decision; the employer was told of the ask.
+    decided_rows = await _outbox(sessionmaker, "work.early_finish_decided")
+    assert [row.payload["user_id"] for row in decided_rows] == [str(ids["worker"])]
+    asked_rows = await _outbox(sessionmaker, "work.early_finish_requested")
+    assert [row.payload["user_id"] for row in asked_rows] == [str(ids["employer"])]
+
+    # After a rejection the worker may ask again inside the window.
+    frozen_clock.set(day.scheduled_end_at - dt.timedelta(minutes=15))
+    second = await _request_early_finish(sessionmaker, frozen_clock, ids, day_id)
+    assert second["status"] == "PENDING" and second["id"] != view["id"]
+    reasons = await _event_reasons(sessionmaker, day_id)
+    assert reasons.count("work.early_finish_rejected") == 1
+    assert "work.finished" not in reasons
+
+
+async def test_early_finish_accept_starts_approval_clock(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock)
+    day_id = ids["days"][0]
+    day = await _arrive_confirmed(sessionmaker, frozen_clock, ids, day_id)
+
+    frozen_clock.set(day.scheduled_end_at - dt.timedelta(minutes=30))
+    view = await _request_early_finish(sessionmaker, frozen_clock, ids, day_id)
+    accept_at = day.scheduled_end_at - dt.timedelta(minutes=20)
+    frozen_clock.set(accept_at)
+    decided = await _respond_early_finish(
+        sessionmaker, frozen_clock, ids, uuid.UUID(view["id"]), "accept"
+    )
+    assert decided["status"] == "ACCEPTED"
+
+    finished = await _day(sessionmaker, day_id)
+    assert finished.status == "WORK_FINISHED"
+    assert finished.work_finished_at == accept_at
+    # No wage reduction or refund is invented by early completion.
+    assert finished.agreed_wage_paise + finished.wage_adjustment_paise == WAGE
+
+    # The approval clock starts at acceptance with exactly one timer set.
+    auto_approve = await _action(sessionmaker, "AUTO_APPROVE", day_id)
+    assert auto_approve is not None and auto_approve.status == "pending"
+    assert auto_approve.run_at == accept_at + dt.timedelta(hours=24)
+    assert await _action(sessionmaker, "APPROVAL_REMINDER_12H", day_id) is not None
+
+    reasons = await _event_reasons(sessionmaker, day_id)
+    assert reasons.count("work.early_finish_requested") == 1
+    assert reasons.count("work.early_finish_accepted") == 1
+    assert reasons.count("work.finished") == 1
+
+    # Employer gets the review-started notice; worker gets the decision.
+    assert [r.payload["user_id"] for r in await _outbox(sessionmaker, "work.finished")] == [
+        str(ids["employer"])
+    ]
+    decided_rows = await _outbox(sessionmaker, "work.early_finish_decided")
+    assert [r.payload["user_id"] for r in decided_rows] == [str(ids["worker"])]
+
+    # A second decision on the settled request refuses.
+    with pytest.raises(Conflict) as raised:
+        await _respond_early_finish(
+            sessionmaker, frozen_clock, ids, uuid.UUID(view["id"]), "accept"
+        )
+    assert raised.value.details["reason"] == "early_finish_request_not_pending"
+
+
+async def test_early_finish_silence_never_completes_and_normal_finish_supersedes(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock)
+    day_id = ids["days"][0]
+    day = await _arrive_confirmed(sessionmaker, frozen_clock, ids, day_id)
+
+    frozen_clock.set(day.scheduled_end_at - dt.timedelta(minutes=30))
+    await _request_early_finish(sessionmaker, frozen_clock, ids, day_id)
+
+    # Long past the scheduled end with no employer answer: still not finished,
+    # no approval timers, no invented completion of any kind.
+    frozen_clock.set(day.scheduled_end_at + dt.timedelta(hours=2))
+    current = await _day(sessionmaker, day_id)
+    assert current.status == "ARRIVAL_CONFIRMED" and current.work_finished_at is None
+    assert await _action(sessionmaker, "AUTO_APPROVE", day_id) is None
+    assert "work.finished" not in await _event_reasons(sessionmaker, day_id)
+
+    # The ordinary tap at/after the end completes the day and supersedes the
+    # still-pending request in the same transition.
+    async with UnitOfWork(sessionmaker) as uow:
+        await work_service.finish(
+            uow.session, actor_id=ids["worker"], work_day_id=day_id, now=frozen_clock.now()
+        )
+    current = await _day(sessionmaker, day_id)
+    assert current.status == "WORK_FINISHED"
+    requests = await _finish_requests(sessionmaker, day_id)
+    assert len(requests) == 1 and requests[0].status == "SUPERSEDED"
+    assert requests[0].decided_by == ids["worker"]
+    reasons = await _event_reasons(sessionmaker, day_id)
+    assert reasons.count("work.early_finish_superseded") == 1
+    assert reasons.count("work.finished") == 1
+
+
+async def test_early_finish_accept_after_scheduled_end_is_refused(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock)
+    day_id = ids["days"][0]
+    day = await _arrive_confirmed(sessionmaker, frozen_clock, ids, day_id)
+
+    frozen_clock.set(day.scheduled_end_at - dt.timedelta(minutes=10))
+    view = await _request_early_finish(sessionmaker, frozen_clock, ids, day_id)
+
+    # Once the scheduled end passes, acceptance lapses: the worker completes
+    # the day with the ordinary tap instead.
+    frozen_clock.set(day.scheduled_end_at + dt.timedelta(minutes=5))
+    with pytest.raises(Conflict) as raised:
+        await _respond_early_finish(
+            sessionmaker, frozen_clock, ids, uuid.UUID(view["id"]), "accept"
+        )
+    assert raised.value.details["reason"] == "early_finish_request_lapsed"
+    current = await _day(sessionmaker, day_id)
+    assert current.status == "ARRIVAL_CONFIRMED"
+    requests = await _finish_requests(sessionmaker, day_id)
+    assert requests[0].status == "PENDING"
+
+    async with UnitOfWork(sessionmaker) as uow:
+        await work_service.finish(
+            uow.session, actor_id=ids["worker"], work_day_id=day_id, now=frozen_clock.now()
+        )
+    requests = await _finish_requests(sessionmaker, day_id)
+    assert requests[0].status == "SUPERSEDED"
+
+
+async def test_early_finish_party_authorization(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock)
+    day_id = ids["days"][0]
+    day = await _arrive_confirmed(sessionmaker, frozen_clock, ids, day_id)
+    frozen_clock.set(day.scheduled_end_at - dt.timedelta(minutes=30))
+
+    # The employer cannot ask for their own early finish.
+    async with UnitOfWork(sessionmaker) as uow:
+        with pytest.raises(Forbidden):
+            await work_service.request_early_finish(
+                uow.session,
+                actor_id=ids["employer"],
+                work_day_id=day_id,
+                now=frozen_clock.now(),
+            )
+
+    view = await _request_early_finish(sessionmaker, frozen_clock, ids, day_id)
+    request_id = uuid.UUID(view["id"])
+
+    # The worker cannot decide their own request; strangers cannot either.
+    with pytest.raises(Forbidden):
+        await _respond_early_finish(
+            sessionmaker, frozen_clock, ids, request_id, "accept", actor_key="worker"
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        with pytest.raises(Forbidden):
+            await work_service.respond_early_finish(
+                uow.session,
+                actor_id=uuid.uuid4(),
+                finish_request_id=request_id,
+                decision="accept",
+                now=frozen_clock.now(),
+            )
+    requests = await _finish_requests(sessionmaker, day_id)
+    assert requests[0].status == "PENDING"
+
+
+async def _booking_with_no_show_policy(
+    sessions: Any,
+    clock: Any,
+    *,
+    declare_seconds: int,
+    reminder_seconds: int,
+) -> dict[str, Any]:
+    """A funded booking whose offer was made under custom no-show settings."""
+    from app.modules.reference.seed import run_seed
+
+    clock.set(NOW)
+    await run_seed(sessions)
+    refs = await reference_data(sessions)
+    employer, employer_session = await make_employer(sessions, now=NOW, refs=refs)
+    worker, worker_session = await make_worker(sessions, now=NOW, refs=refs)
+    jobs = JobService(sessions, clock, SettingsStub())
+    start = dt.date(2026, 12, 20)
+    values = job_body(refs, start_date=start, end_date=start, job_type="per_day")
+    values["wage_per_day_paise"] = WAGE
+    async with UnitOfWork(sessions) as uow:
+        created = await jobs.create(
+            uow.session,
+            principal=JobPrincipal(employer, employer_session),
+            body=JobCreate.model_validate(values),
+        )
+        job = uuid.UUID(created["job"]["id"])
+    requests = RequestService(
+        sessions,
+        clock,
+        SettingsStub(
+            NO_SHOW_DECLARE_SECONDS=declare_seconds,
+            NO_SHOW_REMINDER_SECONDS=reminder_seconds,
+        ),
+        deployment_payment_mode="ESCROW",
+        mock_allowed=True,
+    )
+    async with UnitOfWork(sessions) as uow:
+        offered = await requests.create_request(
+            uow.session,
+            principal=Principal(employer, employer_session),
+            job_id=job,
+            worker_user_id=worker,
+        )
+        request = uuid.UUID(offered["request"]["id"])
+    async with UnitOfWork(sessions) as uow:
+        await requests.accept(
+            uow.session, principal=Principal(worker, worker_session), request_id=request
+        )
+        uow.session.raw.add(
+            PaymentAccount(
+                user_id=worker,
+                provider="mock",
+                provider_account_id=f"account:{worker}",
+                payout_type="upi",
+                masked_identifier="****23",
+                kyc_status="verified",
+                verified_at=NOW,
+            )
+        )
+    async with UnitOfWork(sessions) as uow:
+        assignment = (
+            await uow.session.execute(
+                select(BookingAssignment).where(BookingAssignment.job_id == job)
+            )
+        ).scalar_one()
+        rows = (
+            (
+                await uow.session.execute(
+                    select(WorkDay)
+                    .where(WorkDay.assignment_id == assignment.id)
+                    .order_by(WorkDay.work_date)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    return {
+        "job": job,
+        "assignment": assignment.id,
+        "request": request,
+        "employer": employer,
+        "worker": worker,
+        "employer_session": employer_session,
+        "worker_session": worker_session,
+        "days": [row.id for row in rows],
+    }
+
+
+async def _assignment_row(sessions: Any, assignment_id: uuid.UUID) -> BookingAssignment:
+    async with UnitOfWork(sessions) as uow:
+        row = cast(
+            BookingAssignment,
+            await uow.session.raw.get_one(BookingAssignment, assignment_id),
+        )
+    return row
+
+
+async def test_no_show_timing_uses_immutable_snapshot_policy(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    """Offer-time no-show settings freeze into the snapshot; neither the
+    activation settings nor a later live change can move the cutoff."""
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _booking_with_no_show_policy(
+        sessionmaker, frozen_clock, declare_seconds=1800, reminder_seconds=600
+    )
+    day_id = ids["days"][0]
+
+    assignment = await _assignment_row(sessionmaker, ids["assignment"])
+    assert assignment.terms_snapshot["no_show_declare_seconds"] == 1800
+    assert assignment.terms_snapshot["no_show_reminder_seconds"] == 600
+
+    # Funding/activation runs with default settings, yet the scheduled
+    # timers follow the snapshot (declare start+30m, reminder start+10m).
+    result = await ready(sessionmaker, settings, frozen_clock, ids)
+    for order in result["orders"]:
+        await capture(
+            sessionmaker, settings, frozen_clock, ids, uuid.UUID(order["tranche_id"]), WAGE
+        )
+    day = await _day(sessionmaker, day_id)
+    declare_action = await _action(sessionmaker, "NO_SHOW_DECLARE", day_id)
+    assert declare_action is not None
+    assert declare_action.run_at == day.scheduled_start_at + dt.timedelta(seconds=1800)
+    reminder_action = await _action(sessionmaker, "NO_SHOW_REMINDER", day_id)
+    assert reminder_action is not None
+    assert reminder_action.run_at == day.scheduled_start_at + dt.timedelta(seconds=600)
+
+    # Manual eligibility follows the same snapshot cutoff even when the
+    # caller passes a conflicting live setting (60s): at start+29m the
+    # employer report is still evidence only.
+    frozen_clock.set(day.scheduled_start_at + dt.timedelta(minutes=29))
+    async with UnitOfWork(sessionmaker) as uow:
+        await work_service.report_no_show(
+            uow.session,
+            actor_id=ids["employer"],
+            work_day_id=day_id,
+            now=frozen_clock.now(),
+            settings=SettingsStub(NO_SHOW_DECLARE_SECONDS=60),
+        )
+    day = await _day(sessionmaker, day_id)
+    assert day.status == "SCHEDULED"
+
+    # At the snapshot cutoff the same report declares the no-show, although
+    # the default (4h) live setting horizon has not been reached.
+    frozen_clock.set(day.scheduled_start_at + dt.timedelta(minutes=30))
+    async with UnitOfWork(sessionmaker) as uow:
+        await work_service.report_no_show(
+            uow.session,
+            actor_id=ids["employer"],
+            work_day_id=day_id,
+            now=frozen_clock.now(),
+        )
+    day = await _day(sessionmaker, day_id)
+    assert day.status == "NO_SHOW"
+
+
+# ---------------------------------------------------------------------------
+# Existing-booking timer reconciliation (targeted correction): schedule only
+# missing applicable timers at their original snapshot deadlines; anything
+# past-due, wrong, or terminal is surfaced for review, never rewritten.
+# ---------------------------------------------------------------------------
+
+
+async def _delete_actions(sessions: Any, day_id: uuid.UUID, *action_types: str) -> None:
+    async with UnitOfWork(sessions) as uow:
+        await uow.session.execute(
+            delete(ScheduledAction).where(
+                ScheduledAction.entity_id == day_id,
+                ScheduledAction.action_type.in_(action_types),
+            )
+        )
+
+
+def _reconcile(sessions: Any, now: dt.datetime, **kwargs: Any) -> Any:
+    from app.modules.work.reconcile import reconcile_work_timers
+
+    return reconcile_work_timers(sessions, now=now, **kwargs)
+
+
+async def test_timer_reconciliation_schedules_missing_and_is_idempotent(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock)
+    day_id = ids["days"][0]
+    day = await _day(sessionmaker, day_id)
+    start, end = day.scheduled_start_at, day.scheduled_end_at
+    expected_cutoff = min(start + dt.timedelta(hours=4), end)
+    expected_reminder = min(
+        start + dt.timedelta(hours=2), expected_cutoff - dt.timedelta(minutes=15)
+    )
+    now = start - dt.timedelta(hours=1)
+
+    await _delete_actions(sessionmaker, day_id, "NO_SHOW_DECLARE", "NO_SHOW_REMINDER")
+
+    # Dry-run reports the plan and writes nothing.
+    dry = await _reconcile(sessionmaker, now, dry_run=True)
+    assert dry.dry_run and dry.inspected == 1
+    assert dry.scheduled == 2 and dry.unchanged == 2 and dry.review_required == 0
+    assert await _action(sessionmaker, "NO_SHOW_DECLARE", day_id) is None
+
+    # Real run recreates exactly the missing timers at original deadlines.
+    report = await _reconcile(sessionmaker, now)
+    assert report.scheduled == 2 and report.unchanged == 2 and report.skipped == 0
+    assert report.review_required == 0 and report.next_cursor is None
+    declare_action = await _action(sessionmaker, "NO_SHOW_DECLARE", day_id)
+    assert declare_action is not None and declare_action.run_at == expected_cutoff
+    reminder_action = await _action(sessionmaker, "NO_SHOW_REMINDER", day_id)
+    assert reminder_action is not None and reminder_action.run_at == expected_reminder
+    assert len(await _audit_actions(sessionmaker, "work.timer_reconciled")) == 2
+
+    # Replay is a no-op: everything already correct recounts as unchanged.
+    replay = await _reconcile(sessionmaker, now)
+    assert replay.scheduled == 0 and replay.unchanged == 4 and replay.review_required == 0
+
+
+async def test_timer_reconciliation_past_deadline_is_review_required(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock)
+    day_id = ids["days"][0]
+    day = await _day(sessionmaker, day_id)
+    start, end = day.scheduled_start_at, day.scheduled_end_at
+    cutoff = min(start + dt.timedelta(hours=4), end)
+
+    await _delete_actions(sessionmaker, day_id, "NO_SHOW_DECLARE")
+    # Past the cutoff with no trusted evidence: review, never auto-declare.
+    report = await _reconcile(sessionmaker, cutoff + dt.timedelta(minutes=1))
+    assert report.inspected == 1 and report.scheduled == 0
+    assert report.review_required == 1 and report.review_day_ids == (day_id,)
+    assert await _action(sessionmaker, "NO_SHOW_DECLARE", day_id) is None
+    current = await _day(sessionmaker, day_id)
+    assert current.status == "SCHEDULED" and current.no_show_declared_at is None
+
+
+async def test_timer_reconciliation_skips_unfunded_escrow_days(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock, days=5, plan="per_day_tranche")
+    day_ids = ids["days"]
+    first = await _day(sessionmaker, day_ids[0])
+    now = first.scheduled_start_at - dt.timedelta(hours=1)
+
+    # Even with its declare timer deleted, an unfunded day is not touched.
+    await _delete_actions(sessionmaker, day_ids[1], "NO_SHOW_DECLARE")
+    report = await _reconcile(sessionmaker, now)
+    assert report.inspected == 5
+    assert report.skipped == 4
+    assert report.scheduled == 0
+    assert await _action(sessionmaker, "NO_SHOW_DECLARE", day_ids[1]) is None
+
+
+async def test_timer_reconciliation_wrong_run_at_is_review_required(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    from app.modules.scheduler import service as scheduler_service
+
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock)
+    day_id = ids["days"][0]
+    day = await _day(sessionmaker, day_id)
+    start, end = day.scheduled_start_at, day.scheduled_end_at
+    expected_cutoff = min(start + dt.timedelta(hours=4), end)
+    wrong_run_at = expected_cutoff + dt.timedelta(hours=1)
+
+    await _delete_actions(sessionmaker, day_id, "NO_SHOW_DECLARE")
+    async with UnitOfWork(sessionmaker) as uow:
+        await scheduler_service.schedule(
+            uow.session,
+            action_type="NO_SHOW_DECLARE",
+            entity_type="work_unit",
+            entity_id=day_id,
+            run_at=wrong_run_at,
+        )
+
+    report = await _reconcile(sessionmaker, start - dt.timedelta(hours=1))
+    assert report.review_required == 1 and report.review_day_ids == (day_id,)
+    assert report.scheduled == 0
+    action = await _action(sessionmaker, "NO_SHOW_DECLARE", day_id)
+    assert action is not None and action.run_at == wrong_run_at
+
+
+async def test_timer_reconciliation_batches_with_cursor(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    settings = settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings, frozen_clock, days=2)
+    first = await _day(sessionmaker, ids["days"][0])
+    now = first.scheduled_start_at - dt.timedelta(hours=1)
+
+    first_batch = await _reconcile(sessionmaker, now, batch_size=1)
+    assert first_batch.inspected == 1 and first_batch.unchanged == 4
+    assert first_batch.next_cursor is not None
+
+    second_batch = await _reconcile(sessionmaker, now, batch_size=1, cursor=first_batch.next_cursor)
+    assert second_batch.inspected == 1 and second_batch.unchanged == 4
+    assert second_batch.next_cursor is None

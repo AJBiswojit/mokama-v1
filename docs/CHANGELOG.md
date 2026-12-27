@@ -1,10 +1,36 @@
 # Changelog
 
+## Prompt 15 targeted corrections — mutual early finish, snapshot no-show policy, timer reconciliation (2026-12-27)
+
+Owner-directed corrections after the Prompt 15 acceptance review (PR #19);
+same branch, no scope beyond daily execution. Decisions D-15-06..D-15-08.
+
+- Mutual early finish (D-15-06): inside `[end − 60m, end)` the worker
+  requests and the employer accepts/rejects
+  (`POST /work-days/{id}/early-finish-requests`,
+  `POST /early-finish-requests/{id}/accept|reject`); only acceptance starts
+  the approval clock before the scheduled end, silence never completes the
+  day, and the ordinary finish tap at/after the scheduled end supersedes a
+  pending request. New `work_finish_requests` ledger in migration
+  `0007_work_execution` (69 tables total). Support-review early finish
+  remains Prompt 17.
+- No-show timing (D-15-07): cutoff/reminder resolve from the immutable
+  booking-policy snapshot (`no_show_declare_seconds`/
+  `no_show_reminder_seconds` in the financial terms) through one shared
+  calculation across HTTP, scheduler materialization/handlers and Honour;
+  historical snapshots default deterministically to 4h/2h. Live settings no
+  longer move accepted bookings.
+- Timer reconciliation (D-15-08): internal batched operator command
+  (`app/modules/work/reconcile.py`) schedules only missing applicable
+  activation timers at original snapshot deadlines for existing bookings;
+  past-due/wrong/terminal timers are review-required, never rewritten;
+  dry-run supported; `UNFUNDED`/waiting-funding restrictions preserved.
+
 ## Prompt 15 — per-day work execution (2026-12-27)
 
 - New `app/modules/work/` module: shared lifecycle state machine for all E4 day states, HTTP service, Part G6 router, and the 12 Prompt 15 Mode A scheduler handlers. Prompt 12 work rows are reused via the existing idempotent bootstrap; nothing is recreated.
-- Migration `0007_work_execution`: `work_days.no_show_declared_at`, nonnegative due/adjustment CHECKs, one-pending-wage-proposal partial unique indexes, and allowlist-protected nullable job site coordinates with pair/range CHECKs. Downgrade refuses while Prompt 15 facts exist. No new tables (68 application tables).
-- Timers activated: arrival auto-confirm (+30m), no-show reminder/declare (frozen cutoff `min(start+4h, end)`, shared with the Honour authority), approval reminders (12h/22h), auto-approve (+24h, dispute-blocked), wage-proposal expiry, finish reminder and completion-overdue support alerts, no-show decision expiry (future-only reopen), and external-payment reminder/escalation (+24h/+72h). Hourly siblings remain Prompt 16.
+- Migration `0007_work_execution`: `work_days.no_show_declared_at`, nonnegative due/adjustment CHECKs, one-pending-wage-proposal partial unique indexes, and allowlist-protected nullable job site coordinates with pair/range CHECKs. Downgrade refuses while Prompt 15 facts exist. The targeted corrections above add the `work_finish_requests` table (69 application tables).
+- Timers activated: arrival auto-confirm (+30m), no-show reminder/declare (shared cutoff `min(start+declare_after, end)` from the booking snapshot, default 4h; see D-15-07), approval reminders (12h/22h), auto-approve (+24h, dispute-blocked), wage-proposal expiry, finish reminder and completion-overdue support alerts, no-show decision expiry (future-only reopen), and external-payment reminder/escalation (+24h/+72h). Hourly siblings remain Prompt 16.
 - Wages: reductions require accepted proposals and fail closed without an authoritative floor; bonuses are capped and funded through a distinct top-up tranche that never blocks the base wage; PAID is set only on provider confirmation (ESCROW) or both-side external confirmation (RECORD_ONLY). Job/assignment completion derives exactly once, with Honour only for actually paid work; disputed and unresolved-no-show days block completion (D-15-01).
 - Bonus top-ups funded after base settlement still capture and release: the capture gate's completed-assignment exception is scoped to approved/paid-day top-ups under their own deadlines (D-15-02). Webhook-driven settlement now threads the settings service through the outbox publisher so configured Honour/policy values apply on that path (D-15-03).
 - Optional location check stores only rounded distance and within-radius; raw coordinates are never persisted and never block arrival.

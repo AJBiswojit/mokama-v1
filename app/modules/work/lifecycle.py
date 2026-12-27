@@ -29,8 +29,18 @@ from app.db.models.disputes import Dispute
 from app.db.models.jobs import BookingAssignment, BookingReservation, Job, JobStatusEvent
 from app.db.models.payments import EscrowTranche, ExternalPaymentRecord, PaymentAccount
 from app.db.models.trust_ops import AuditLog, OutboxEvent
-from app.db.models.work import ArrivalCheck, WageProposal, WorkDay, WorkDayEvent
+from app.db.models.work import (
+    ArrivalCheck,
+    WageProposal,
+    WorkDay,
+    WorkDayEvent,
+    WorkFinishRequest,
+)
 from app.modules.honour.events import no_show_cutoff as _shared_no_show_cutoff
+from app.modules.honour.events import (
+    no_show_policy_seconds,
+    no_show_reminder_at,
+)
 from app.modules.jobs.state import JobActorKind, Transition, edge_for, occurrence_key
 from app.modules.payments.funding import cancel_action, order_for
 from app.modules.payments.settlement import release_tranche
@@ -259,6 +269,17 @@ def _require_live_assignment(assignment: BookingAssignment) -> None:
         )
 
 
+def _booking_no_show_policy(assignment: BookingAssignment) -> tuple[int, int]:
+    """The immutable snapshot no-show offsets for one booking.
+
+    The single resolution point every cutoff/reminder computation in this
+    module uses: snapshot values from offer time, deterministic 4h/2h
+    defaults for historical snapshots that predate the fields. Live
+    settings are never consulted for no-show timing.
+    """
+    return no_show_policy_seconds(assignment.terms_snapshot)
+
+
 # ---------------------------------------------------------------------------
 # Activation timers (booked assignments only)
 # ---------------------------------------------------------------------------
@@ -276,7 +297,7 @@ async def schedule_activation(
     predicate, or RECORD_ONLY acceptance). Scheduling is idempotent by the
     scheduler's durable logical keys, so a replay cannot duplicate timers.
     """
-    reminder_seconds = int(await _setting(settings, "NO_SHOW_REMINDER_SECONDS"))
+    declare_seconds, reminder_seconds = _booking_no_show_policy(assignment)
     escalation_seconds = int(await _setting(settings, "WORK_COMPLETION_ESCALATION_SECONDS"))
     days = (
         (
@@ -292,11 +313,8 @@ async def schedule_activation(
     for day in days:
         if day.status != "SCHEDULED":
             continue
-        cutoff = no_show_cutoff(day.scheduled_start_at, day.scheduled_end_at)
-        reminder_at = min(
-            day.scheduled_start_at + dt.timedelta(seconds=reminder_seconds),
-            cutoff - dt.timedelta(minutes=15),
-        )
+        cutoff = no_show_cutoff(day.scheduled_start_at, day.scheduled_end_at, declare_seconds)
+        reminder_at = no_show_reminder_at(day.scheduled_start_at, cutoff, reminder_seconds)
         if reminder_at > now:
             await scheduler.schedule(
                 session,
@@ -483,22 +501,23 @@ async def confirm_arrival(
     return day
 
 
-async def record_finish(
+async def _apply_finish(
     session: TransactionSession,
-    job: Job,
     assignment: BookingAssignment,
     day: WorkDay,
     *,
+    actor_type: str,
     actor_id: uuid.UUID,
     now: dt.datetime,
     settings: Any = None,
-) -> WorkDay:
-    """Worker "work finished" tap; starts the 24h employer review window."""
-    _require_live_assignment(assignment)
-    if day.status != "ARRIVAL_CONFIRMED":
-        raise Conflict(details={"reason": "arrival_not_confirmed", "status": day.status})
-    if now < finish_window_opens_at(day.scheduled_end_at):
-        raise Conflict(details={"reason": "early_finish_requires_mutual_agreement"})
+) -> None:
+    """The shared finish transition: WORK_FINISHED + approval-clock timers.
+
+    Used by the worker's ordinary tap at/after the scheduled end and by an
+    employer's acceptance of a mutual early-finish request. Exactly one
+    caller wins per day because both paths require ``ARRIVAL_CONFIRMED``
+    under the day-row lock, so the approval timers are never duplicated.
+    """
     previous = day.status
     day.status = "WORK_FINISHED"
     day.work_finished_at = now
@@ -508,7 +527,7 @@ async def record_finish(
         day,
         before=previous,
         after="WORK_FINISHED",
-        actor_type="worker",
+        actor_type=actor_type,
         actor_id=actor_id,
         reason="work.finished",
         event_key=f"finish:{day.id}",
@@ -544,7 +563,285 @@ async def record_finish(
     )
     await _notify(session, "work.finished", day.id, assignment.employer_id, now=now)
     await _audit(session, "work.finished", "work_day", day.id, actor_id=actor_id)
+
+
+async def record_finish(
+    session: TransactionSession,
+    job: Job,
+    assignment: BookingAssignment,
+    day: WorkDay,
+    *,
+    actor_id: uuid.UUID,
+    now: dt.datetime,
+    settings: Any = None,
+) -> WorkDay:
+    """Worker "work finished" tap; starts the 24h employer review window.
+
+    Ordinary (unilateral) completion is available only at/after the
+    scheduled end. Inside the finish window ``[end - 60m, end)`` finishing
+    early requires the employer's explicit acceptance of a mutual
+    early-finish request (:func:`request_early_finish`); a pending request
+    alone never finishes the day and silence never completes it. At/after
+    the scheduled end the tap completes the day regardless of any pending
+    request, which is superseded inside the same transition.
+    """
+    _require_live_assignment(assignment)
+    if day.status != "ARRIVAL_CONFIRMED":
+        raise Conflict(details={"reason": "arrival_not_confirmed", "status": day.status})
+    window_opens_at = finish_window_opens_at(day.scheduled_end_at)
+    if now < window_opens_at:
+        raise Conflict(
+            details={
+                "reason": "finish_window_not_open",
+                "window_opens_at": window_opens_at.isoformat(),
+            }
+        )
+    if now < day.scheduled_end_at:
+        raise Conflict(
+            details={
+                "reason": "early_finish_requires_mutual_agreement",
+                "scheduled_end_at": day.scheduled_end_at.isoformat(),
+            }
+        )
+    await _supersede_pending_finish_request(session, day, actor_id=actor_id, now=now)
+    await _apply_finish(
+        session,
+        assignment,
+        day,
+        actor_type="worker",
+        actor_id=actor_id,
+        now=now,
+        settings=settings,
+    )
     return day
+
+
+# ---------------------------------------------------------------------------
+# Mutual early finish (finish window only; Part M M5)
+# ---------------------------------------------------------------------------
+
+
+async def _pending_finish_request(
+    session: TransactionSession, day_id: uuid.UUID, *, lock: bool = False
+) -> WorkFinishRequest | None:
+    stmt = select(WorkFinishRequest).where(
+        WorkFinishRequest.work_day_id == day_id,
+        WorkFinishRequest.status == "PENDING",
+    )
+    if lock:
+        stmt = stmt.with_for_update()
+    return cast(WorkFinishRequest | None, await session.scalar(stmt))
+
+
+async def _supersede_pending_finish_request(
+    session: TransactionSession,
+    day: WorkDay,
+    *,
+    actor_id: uuid.UUID,
+    now: dt.datetime,
+) -> WorkFinishRequest | None:
+    """Retire a still-pending mutual request because the day finished normally."""
+    request = await _pending_finish_request(session, day.id, lock=True)
+    if request is None:
+        return None
+    request.status = "SUPERSEDED"
+    request.decided_at = now
+    request.decided_by = actor_id
+    request.updated_at = now
+    await _event(
+        session,
+        day,
+        before=day.status,
+        after=day.status,
+        actor_type="worker",
+        actor_id=actor_id,
+        reason="work.early_finish_superseded",
+        event_key=f"early-finish-supersede:{request.id}",
+        now=now,
+    )
+    await _audit(
+        session,
+        "work.early_finish_superseded",
+        "work_finish_request",
+        request.id,
+        actor_id=actor_id,
+    )
+    return request
+
+
+async def request_early_finish(
+    session: TransactionSession,
+    job: Job,
+    assignment: BookingAssignment,
+    day: WorkDay,
+    *,
+    actor_id: uuid.UUID,
+    now: dt.datetime,
+) -> WorkFinishRequest:
+    """Worker asks to finish early inside ``[end - 60m, end)`` (M5).
+
+    A request alone never finishes the day, starts no approval clock and
+    schedules no timer: only the employer's explicit acceptance does. At
+    most one request is pending per day (partial unique index backstop).
+    """
+    _require_live_assignment(assignment)
+    if day.status != "ARRIVAL_CONFIRMED":
+        raise Conflict(details={"reason": "arrival_not_confirmed", "status": day.status})
+    window_opens_at = finish_window_opens_at(day.scheduled_end_at)
+    if now < window_opens_at:
+        raise Conflict(
+            details={
+                "reason": "finish_window_not_open",
+                "window_opens_at": window_opens_at.isoformat(),
+            }
+        )
+    if now >= day.scheduled_end_at:
+        raise Conflict(
+            details={
+                "reason": "early_finish_window_closed",
+                "scheduled_end_at": day.scheduled_end_at.isoformat(),
+            }
+        )
+    if await _pending_finish_request(session, day.id) is not None:
+        raise Conflict(details={"reason": "early_finish_request_already_pending"})
+    request = WorkFinishRequest(
+        assignment_id=assignment.id,
+        work_day_id=day.id,
+        requested_by=actor_id,
+        status="PENDING",
+        requested_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    session.raw.add(request)
+    await session.flush()
+    await _event(
+        session,
+        day,
+        before=day.status,
+        after=day.status,
+        actor_type="worker",
+        actor_id=actor_id,
+        reason="work.early_finish_requested",
+        event_key=f"early-finish-request:{request.id}",
+        now=now,
+    )
+    await _notify(
+        session,
+        "work.early_finish_requested",
+        request.id,
+        assignment.employer_id,
+        now=now,
+        aggregate_type="work_finish_request",
+    )
+    await _audit(
+        session,
+        "work.early_finish_requested",
+        "work_finish_request",
+        request.id,
+        actor_id=actor_id,
+    )
+    return request
+
+
+async def respond_early_finish(
+    session: TransactionSession,
+    job: Job,
+    assignment: BookingAssignment,
+    day: WorkDay,
+    request: WorkFinishRequest,
+    *,
+    actor_id: uuid.UUID,
+    decision: str,
+    now: dt.datetime,
+    settings: Any = None,
+) -> WorkFinishRequest:
+    """Employer accepts or rejects one pending mutual early-finish request.
+
+    Acceptance finishes the day through the shared :func:`_apply_finish`
+    transition (the only path that starts the approval clock before the
+    scheduled end) and is refused once the scheduled end has passed — from
+    then on the worker completes the day with the ordinary tap. Rejection
+    leaves the day untouched; the worker may ask again inside the window.
+    """
+    _require_live_assignment(assignment)
+    if request.status != "PENDING":
+        raise Conflict(
+            details={"reason": "early_finish_request_not_pending", "status": request.status}
+        )
+    if day.status != "ARRIVAL_CONFIRMED":
+        raise Conflict(details={"reason": "arrival_not_confirmed", "status": day.status})
+    if decision == "accept":
+        if now >= day.scheduled_end_at:
+            raise Conflict(
+                details={
+                    "reason": "early_finish_request_lapsed",
+                    "scheduled_end_at": day.scheduled_end_at.isoformat(),
+                }
+            )
+        request.status = "ACCEPTED"
+        request.decided_at = now
+        request.decided_by = actor_id
+        request.updated_at = now
+        await _event(
+            session,
+            day,
+            before=day.status,
+            after=day.status,
+            actor_type="employer",
+            actor_id=actor_id,
+            reason="work.early_finish_accepted",
+            event_key=f"early-finish-accept:{request.id}",
+            now=now,
+        )
+        await _audit(
+            session,
+            "work.early_finish_accepted",
+            "work_finish_request",
+            request.id,
+            actor_id=actor_id,
+        )
+        await _apply_finish(
+            session,
+            assignment,
+            day,
+            actor_type="employer",
+            actor_id=actor_id,
+            now=now,
+            settings=settings,
+        )
+    else:
+        request.status = "REJECTED"
+        request.decided_at = now
+        request.decided_by = actor_id
+        request.updated_at = now
+        await _event(
+            session,
+            day,
+            before=day.status,
+            after=day.status,
+            actor_type="employer",
+            actor_id=actor_id,
+            reason="work.early_finish_rejected",
+            event_key=f"early-finish-reject:{request.id}",
+            now=now,
+        )
+        await _audit(
+            session,
+            "work.early_finish_rejected",
+            "work_finish_request",
+            request.id,
+            actor_id=actor_id,
+        )
+    await _notify(
+        session,
+        "work.early_finish_decided",
+        request.id,
+        assignment.worker_id,
+        now=now,
+        aggregate_type="work_finish_request",
+    )
+    return request
 
 
 # ---------------------------------------------------------------------------
@@ -1268,7 +1565,8 @@ async def declare_no_show(
     _require_live_assignment(assignment)
     if day.status != "SCHEDULED" or day.worker_arrived_at is not None:
         raise Conflict(details={"reason": "arrival_already_recorded", "status": day.status})
-    cutoff = no_show_cutoff(day.scheduled_start_at, day.scheduled_end_at)
+    declare_seconds, _reminder_seconds = _booking_no_show_policy(assignment)
+    cutoff = no_show_cutoff(day.scheduled_start_at, day.scheduled_end_at, declare_seconds)
     if now < cutoff:
         raise Conflict(
             details={"reason": "no_show_cutoff_not_reached", "cutoff": cutoff.isoformat()}
@@ -1392,7 +1690,8 @@ async def report_no_show(
 ) -> WorkDay:
     """Employer early report: evidence only until the cutoff, then declare."""
     _require_live_assignment(assignment)
-    cutoff = no_show_cutoff(day.scheduled_start_at, day.scheduled_end_at)
+    declare_seconds, _reminder_seconds = _booking_no_show_policy(assignment)
+    cutoff = no_show_cutoff(day.scheduled_start_at, day.scheduled_end_at, declare_seconds)
     if day.status == "SCHEDULED" and now >= cutoff:
         return await declare_no_show(
             session,
@@ -1981,6 +2280,8 @@ __all__ = [
     "record_arrival",
     "record_finish",
     "report_no_show",
+    "request_early_finish",
+    "respond_early_finish",
     "respond_wage_proposal",
     "schedule_activation",
 ]

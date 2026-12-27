@@ -1822,15 +1822,25 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
         # contract as job_status_events: read and insert only, never UPDATE.
         ("job_interest_events", p)
         for p in ("SELECT", "INSERT")
-    } | {("payment_provider_attempts", p) for p in ("SELECT", "INSERT")}, (
-        "only recovery evidence, interest history and immutable payment attempts "
-        "get new runtime privileges"
+    } | {("payment_provider_attempts", p) for p in ("SELECT", "INSERT")} | {
+        # Prompt 15's mutual early-finish ledger: decisions transition the
+        # row in place (UPDATE) but deletion is never granted.
+        ("work_finish_requests", p)
+        for p in ("SELECT", "INSERT", "UPDATE")
+    }, (
+        "only recovery evidence, interest history, immutable payment attempts "
+        "and the Prompt 15 finish-request ledger get new runtime privileges"
     )
     assert after_downgrade == before, "downgrade must restore the 0004 grants exactly"
     assert not {priv for _, priv in at_head if priv == "TRUNCATE"}
     assert {t for t, p in before if p == "SELECT"} == (
         {t for t, p in at_head if p == "SELECT"}
-        - {"recovery_evidence", "job_interest_events", "payment_provider_attempts"}
+        - {
+            "recovery_evidence",
+            "job_interest_events",
+            "payment_provider_attempts",
+            "work_finish_requests",
+        }
     ), "existing table reads must be unchanged by 0005/0006"
 
 

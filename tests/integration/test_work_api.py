@@ -112,9 +112,9 @@ async def test_work_endpoints_arrive_confirm_finish_proposal_approve(
         assert fetched.json()["status"] == "ARRIVAL_CONFIRMED"
         assert fetched.headers["cache-control"] == "no-store"
 
-        # Worker finishes inside the last hour; employer proposes a bonus and
+        # Worker finishes at the scheduled end; employer proposes a bonus and
         # the worker accepts it; approval then releases base + bonus top-up.
-        frozen_clock.set(end_at - dt.timedelta(minutes=30))
+        frozen_clock.set(end_at)
         finished = await client.post(
             f"/api/v1/work-days/{day_id}/finish",
             json={},
@@ -229,3 +229,98 @@ async def test_work_endpoint_no_show_decision_cancel(
             headers=_hdr(settings, frozen_clock, ids, "worker"),
         )
         assert fetched.status_code == 200 and fetched.json()["status"] == "NO_SHOW"
+
+
+async def test_work_endpoint_mutual_early_finish(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any, tmp_path: Any
+) -> None:
+    settings_for(test_settings, tmp_path)
+    ids = await _funded(sessionmaker, settings_for(test_settings, tmp_path), frozen_clock)
+    await _extend_sessions(sessionmaker, ids)
+    day_id = ids["days"][0]
+    start_at, end_at = await _day_times(sessionmaker, day_id)
+    settings = app_settings(test_settings)
+    app = create_app(settings, clock=frozen_clock)
+    async with app.router.lifespan_context(app), client_for(app) as client:
+        frozen_clock.set(start_at - dt.timedelta(minutes=30))
+        arrived = await client.post(
+            f"/api/v1/work-days/{day_id}/arrive",
+            json={},
+            headers={
+                **_hdr(settings, frozen_clock, ids, "worker"),
+                "Idempotency-Key": "work-api-ef-arrive-0001",
+            },
+        )
+        assert arrived.status_code == 200, arrived.text
+        frozen_clock.set(start_at)
+        confirmed = await client.post(
+            f"/api/v1/work-days/{day_id}/confirm-arrival",
+            json={},
+            headers={
+                **_hdr(settings, frozen_clock, ids, "employer"),
+                "Idempotency-Key": "work-api-ef-confirm-0001",
+            },
+        )
+        assert confirmed.status_code == 200, confirmed.text
+
+        # Inside the finish window the unilateral tap refuses (409).
+        frozen_clock.set(end_at - dt.timedelta(minutes=30))
+        early_tap = await client.post(
+            f"/api/v1/work-days/{day_id}/finish",
+            json={},
+            headers={
+                **_hdr(settings, frozen_clock, ids, "worker"),
+                "Idempotency-Key": "work-api-ef-tap-0001",
+            },
+        )
+        assert early_tap.status_code == 409, early_tap.text
+
+        # The worker requests mutual early finish; replay is idempotent.
+        created = await client.post(
+            f"/api/v1/work-days/{day_id}/early-finish-requests",
+            json={},
+            headers={
+                **_hdr(settings, frozen_clock, ids, "worker"),
+                "Idempotency-Key": "work-api-ef-request-0001",
+            },
+        )
+        assert created.status_code == 201, created.text
+        request_id = created.json()["id"]
+        assert created.json()["status"] == "PENDING"
+        replay = await client.post(
+            f"/api/v1/work-days/{day_id}/early-finish-requests",
+            json={},
+            headers={
+                **_hdr(settings, frozen_clock, ids, "worker"),
+                "Idempotency-Key": "work-api-ef-request-0001",
+            },
+        )
+        assert replay.status_code == 201 and replay.json() == created.json()
+
+        # Both parties can discover the pending request on the day view.
+        fetched = await client.get(
+            f"/api/v1/work-days/{day_id}",
+            headers=_hdr(settings, frozen_clock, ids, "employer"),
+        )
+        assert fetched.status_code == 200, fetched.text
+        assert fetched.json()["status"] == "ARRIVAL_CONFIRMED"
+        assert fetched.json()["early_finish_request"]["id"] == request_id
+        assert fetched.json()["early_finish_request"]["status"] == "PENDING"
+
+        # The employer accepts: the day finishes and review starts now.
+        accepted = await client.post(
+            f"/api/v1/early-finish-requests/{request_id}/accept",
+            json={},
+            headers={
+                **_hdr(settings, frozen_clock, ids, "employer"),
+                "Idempotency-Key": "work-api-ef-accept-0001",
+            },
+        )
+        assert accepted.status_code == 200, accepted.text
+        assert accepted.json()["status"] == "ACCEPTED"
+        fetched = await client.get(
+            f"/api/v1/work-days/{day_id}",
+            headers=_hdr(settings, frozen_clock, ids, "worker"),
+        )
+        assert fetched.json()["status"] == "WORK_FINISHED"
+        assert fetched.json()["early_finish_request"]["status"] == "ACCEPTED"
