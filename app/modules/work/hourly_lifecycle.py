@@ -90,7 +90,7 @@ def _transition(hourly: HourlySession, target: str) -> str:
 
 
 def _snapshot_policy(assignment: BookingAssignment) -> tuple[int, int]:
-    terms = assignment.financial_terms_snapshot or {}
+    terms = assignment.terms_snapshot or {}
     return no_show_policy_seconds(terms)
 
 
@@ -229,7 +229,7 @@ async def clock_in(
         and job.site_longitude is not None
     ):
         distance = haversine_distance_m(latitude, longitude, job.site_latitude, job.site_longitude)
-        session.add(
+        session.raw.add(
             ArrivalCheck(
                 id=uuid.uuid4(),
                 assignment_id=hourly.assignment_id,
@@ -451,3 +451,205 @@ async def declare_no_show(
         now=now,
     )
     return serialize_session(hourly, assignment=assignment)
+
+
+async def clock_out_reminder(
+    session: TransactionSession,
+    *,
+    session_id: uuid.UUID,
+    now: dt.datetime,
+) -> dict[str, Any]:
+    """Scheduled reminder at shift end when clock-out is still missing.
+
+    Never invents a clock-out timestamp or forfeits wages.
+    """
+    _job, assignment, hourly = await lock_hourly_chain(session, session_id)
+    if hourly.status != "CLOCKED_IN" or hourly.clock_out_at is not None:
+        return serialize_session(hourly, assignment=assignment)
+    await _append_event(
+        session,
+        hourly=hourly,
+        event_key=f"hourly:{hourly.id}:clock_out_reminder",
+        before_status="CLOCKED_IN",
+        after_status="CLOCKED_IN",
+        actor_type="system",
+        actor_id=None,
+        reason="missing_clock_out_reminder",
+        now=now,
+    )
+    return serialize_session(hourly, assignment=assignment)
+
+
+async def clock_out_overdue(
+    session: TransactionSession,
+    *,
+    session_id: uuid.UUID,
+    now: dt.datetime,
+) -> dict[str, Any]:
+    """Escalate unresolved missing clock-out 24h after scheduled shift end.
+
+    Flags ``response_overdue = True`` for support review without inventing
+    worked hours or forfeiting wages.
+    """
+    _job, assignment, hourly = await lock_hourly_chain(session, session_id)
+    if hourly.status != "CLOCKED_IN" or hourly.clock_out_at is not None:
+        return serialize_session(hourly, assignment=assignment)
+    if not hourly.response_overdue:
+        hourly.response_overdue = True
+        hourly.updated_at = now
+    await _append_event(
+        session,
+        hourly=hourly,
+        event_key=f"hourly:{hourly.id}:clock_out_overdue",
+        before_status="CLOCKED_IN",
+        after_status="CLOCKED_IN",
+        actor_type="system",
+        actor_id=None,
+        reason="missing_clock_out_overdue_escalation",
+        now=now,
+    )
+    return serialize_session(hourly, assignment=assignment)
+
+
+async def propose_wage_adjustment(
+    session: TransactionSession,
+    *,
+    session_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    kind: str,
+    proposed_minutes: int | None,
+    amount_paise: int,
+    reason: str,
+    expires_at: dt.datetime,
+    now: dt.datetime,
+) -> dict[str, Any]:
+    """Create an hourly WageProposal with explicit minute-level provenance (D-16-B)."""
+    job, assignment, hourly = await lock_hourly_chain(session, session_id)
+    _require_employer(job, actor_id)
+    await lock_actor_role(session, actor_id, "employer")
+    if hourly.status != "CLOCKED_OUT" or hourly.worked_minutes is None:
+        raise Conflict(details={"reason": "proposal_requires_clocked_out"})
+    existing = await session.scalar(
+        select(WageProposal).where(
+            WageProposal.session_id == hourly.id,
+            WageProposal.status == "PENDING",
+        )
+    )
+    if existing is not None:
+        raise Conflict(details={"reason": "pending_proposal_exists"})
+    if kind == "reduce":
+        if proposed_minutes is None or not 0 <= proposed_minutes < hourly.worked_minutes:
+            raise Conflict(details={"reason": "invalid_proposed_minutes"})
+        original_wage = hourly_amount(
+            hourly.rate_per_hour_paise, min(hourly.worked_minutes, hourly.max_minutes)
+        )
+        proposed_wage = hourly_amount(
+            hourly.rate_per_hour_paise, min(proposed_minutes, hourly.max_minutes)
+        )
+        expected_delta = original_wage - proposed_wage
+        if amount_paise != expected_delta:
+            raise Conflict(
+                details={
+                    "reason": "proposal_amount_mismatch",
+                    "expected_paise": expected_delta,
+                    "received_paise": amount_paise,
+                }
+            )
+    proposal = WageProposal(
+        id=uuid.uuid4(),
+        assignment_id=hourly.assignment_id,
+        session_id=hourly.id,
+        proposed_by=actor_id,
+        kind=kind,
+        amount_paise=amount_paise,
+        reason=reason,
+        status="PENDING",
+        expires_at=expires_at,
+        created_at=now,
+        updated_at=now,
+    )
+    session.raw.add(proposal)
+    await _append_event(
+        session,
+        hourly=hourly,
+        event_key=f"hourly:{hourly.id}:proposal:{proposal.id}:created",
+        before_status=hourly.status,
+        after_status=hourly.status,
+        actor_type="employer",
+        actor_id=actor_id,
+        reason=(
+            f"wage_proposal:{kind}:recorded_min={hourly.worked_minutes}"
+            f":proposed_min={proposed_minutes}:amount_paise={amount_paise}"
+        ),
+        now=now,
+    )
+    return {
+        "id": str(proposal.id),
+        "session_id": str(hourly.id),
+        "assignment_id": str(assignment.id),
+        "kind": proposal.kind,
+        "recorded_minutes": hourly.worked_minutes,
+        "proposed_minutes": proposed_minutes,
+        "amount_paise": proposal.amount_paise,
+        "status": proposal.status,
+        "expires_at": proposal.expires_at.isoformat(),
+    }
+
+
+async def respond_wage_proposal(
+    session: TransactionSession,
+    *,
+    proposal_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    accept: bool,
+    now: dt.datetime,
+) -> dict[str, Any]:
+    """Worker explicitly accepts or rejects an hourly WageProposal."""
+    peek = (
+        await session.execute(
+            select(WageProposal.session_id).where(WageProposal.id == proposal_id)
+        )
+    ).one_or_none()
+    if peek is None or peek.session_id is None:
+        raise Conflict(details={"reason": "not_hourly_proposal"})
+    _job, assignment, hourly = await lock_hourly_chain(session, peek.session_id)
+    _require_worker(assignment, actor_id)
+    proposal = await session.scalar(
+        select(WageProposal).where(WageProposal.id == proposal_id).with_for_update()
+    )
+    if proposal is None or proposal.status != "PENDING":
+        raise Conflict(details={"reason": "proposal_not_pending"})
+    if now >= proposal.expires_at:
+        proposal.status = "EXPIRED"
+        proposal.updated_at = now
+        raise Conflict(details={"reason": "proposal_expired"})
+
+    proposal.status = "ACCEPTED" if accept else "REJECTED"
+    proposal.responded_at = now
+    proposal.responded_by = actor_id
+    proposal.updated_at = now
+    if accept:
+        if proposal.kind == "reduce":
+            hourly.wage_adjustment_paise -= proposal.amount_paise
+        else:
+            hourly.wage_adjustment_paise += proposal.amount_paise
+        hourly.updated_at = now
+    await _append_event(
+        session,
+        hourly=hourly,
+        event_key=f"hourly:{hourly.id}:proposal:{proposal.id}:{proposal.status.lower()}",
+        before_status=hourly.status,
+        after_status=hourly.status,
+        actor_type="worker",
+        actor_id=actor_id,
+        reason=f"wage_proposal_{proposal.status.lower()}:{proposal.kind}:{proposal.amount_paise}",
+        now=now,
+    )
+    return {
+        "id": str(proposal.id),
+        "session_id": str(hourly.id),
+        "status": proposal.status,
+        "kind": proposal.kind,
+        "amount_paise": proposal.amount_paise,
+        "wage_adjustment_paise": hourly.wage_adjustment_paise,
+    }
