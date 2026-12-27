@@ -1169,7 +1169,25 @@ async def approve(
                     now=now,
                     refund_remainder=False,
                 )
-        hourly.payment_state = "PENDING" if (base_release or additional_release) else "DUE"
+        if base_release or additional_release:
+            hourly.payment_state = "PENDING"
+        else:
+            # Nothing earned and nothing bonus-funded: the refund settled the
+            # principal in full, so the unit closes exactly like the daily
+            # zero-due path instead of waiting for a payment that is not owed.
+            hourly.payment_state = "SETTLED"
+            _transition(hourly, "PAID")
+            await _append_event(
+                session,
+                hourly=hourly,
+                event_key=f"hourly:{hourly.id}:paid_zero_due",
+                before_status=target_status,
+                after_status="PAID",
+                actor_type="system",
+                actor_id=None,
+                reason="hourly_paid_zero_due",
+                now=now,
+            )
     else:  # RECORD_ONLY: approval establishes the obligation, never payment.
         if earned > 0:
             record = await session.scalar(
@@ -1448,6 +1466,9 @@ async def declare_no_show(
         now=now,
     )
     if assignment.payment_mode == "RECORD_ONLY":
+        # A declared no-show is a valid decision, not an unpaid obligation:
+        # waiving keeps later settlement/external-receipt hooks from mirroring
+        # money onto a unit that owes nothing.
         hourly.payment_state = "WAIVED_BY_VALID_DECISION"
     await _honour(
         session,

@@ -1297,3 +1297,67 @@ async def test_clock_out_arms_approval_timers_and_auto_approve_pays_once(
     assert row.approved_minutes == 60
     assert row.final_amount_paise == 10_000
     assert row.computed_amount_paise == BASE_AMOUNT  # anchor still immutable
+
+
+async def test_escrow_fully_reduced_session_closes_zero_due(sessionmaker: Any) -> None:
+    """A fully reduced ESCROW session refunds the principal and closes PAID."""
+    _employer, worker, _job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="ESCROW", fund=True
+    )
+    employer = await _employer_of(sessionmaker, session_id)
+    await _clock(sessionmaker, session_id, worker, START, START + dt.timedelta(minutes=60))
+    async with UnitOfWork(sessionmaker) as uow:
+        proposal = await hourly_lifecycle.propose_wage_adjustment(
+            uow.session,
+            session_id=session_id,
+            actor_id=employer,
+            kind="reduce",
+            proposed_minutes=0,
+            amount_paise=10_000,
+            reason="Session cancelled by mutual agreement after clock-out",
+            now=START + dt.timedelta(minutes=65),
+            settings=_settings(),
+        )
+        proposal_id = uuid.UUID(proposal["id"])
+    async with UnitOfWork(sessionmaker) as uow:
+        await hourly_lifecycle.respond_wage_proposal(
+            uow.session,
+            proposal_id=proposal_id,
+            actor_id=worker,
+            accept=True,
+            now=START + dt.timedelta(minutes=70),
+            settings=_settings(),
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        view = await hourly_lifecycle.approve(
+            uow.session,
+            session_id=session_id,
+            actor_id=employer,
+            actor_type="employer",
+            now=START + dt.timedelta(minutes=75),
+            settings=_settings(),
+        )
+    assert view["approved_minutes"] == 0
+    assert view["final_amount_paise"] == 0
+    row = await _session_row(sessionmaker, session_id)
+    assert (row.status, row.payment_state) == ("PAID", "SETTLED")
+    async with UnitOfWork(sessionmaker) as uow:
+        tranche = await uow.session.scalar(
+            select(EscrowTranche).where(
+                EscrowTranche.session_id == session_id, EscrowTranche.kind == "hourly"
+            )
+        )
+        assert tranche is not None
+        refunds = (
+            (
+                await uow.session.execute(
+                    select(PaymentOperation).where(
+                        PaymentOperation.tranche_id == tranche.id,
+                        PaymentOperation.kind == "REFUND",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert refunds and refunds[0].requested_amount_paise == BASE_AMOUNT
