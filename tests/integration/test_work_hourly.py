@@ -25,6 +25,13 @@ END = dt.datetime(2026, 12, 28, 7, 30, 0, tzinfo=UTC)  # 13:00 Asia/Kolkata
 RATE = 10_000  # ₹100.00/hr
 
 
+def _settings(**overrides: Any) -> Any:
+    """Synthetic policy fixtures (O1A): a typed floor, never an invented rate."""
+    from tests.integration.discovery_support import StubSettings
+
+    return StubSettings(**{"WAGE_FLOOR_PER_HOUR_PAISE": 5_000, **overrides})
+
+
 async def _seed_hourly(
     sessionmaker: Any,
     *,
@@ -157,7 +164,9 @@ async def test_hourly_happy_path_with_rounding_and_no_unilateral_reduction(
         )
         assert view["status"] == "CLOCKED_OUT"
         assert view["worked_minutes"] == 61
-        assert view["computed_amount_paise"] == 10_167
+        assert view["payable_minutes"] == 61
+        # D-1: the funding anchor is immutable; clock-out never rewrites it.
+        assert view["computed_amount_paise"] == 40_000
 
     # Unilateral reduction refused
     async with UnitOfWork(sessionmaker) as uow:
@@ -210,6 +219,7 @@ async def test_hourly_wage_proposal_accept_and_reduced_approval(sessionmaker: An
             reason="Agreed half hour",
             expires_at=out_at + dt.timedelta(hours=12),
             now=out_at + dt.timedelta(minutes=5),
+            settings=_settings(),
         )
         proposal_id = uuid.UUID(prop["id"])
     # Worker accepts explicitly
@@ -222,7 +232,8 @@ async def test_hourly_wage_proposal_accept_and_reduced_approval(sessionmaker: An
             now=out_at + dt.timedelta(minutes=10),
         )
         assert resp["status"] == "ACCEPTED"
-        assert resp["wage_adjustment_paise"] == -5_000
+        # D-5: the accepted reduction is a minute ceiling, not a money deduction.
+        assert resp["wage_adjustment_paise"] == 0
     # Now employer can approve 30 minutes
     async with UnitOfWork(sessionmaker) as uow:
         view = await hourly_lifecycle.approve(
@@ -235,6 +246,7 @@ async def test_hourly_wage_proposal_accept_and_reduced_approval(sessionmaker: An
         )
         assert view["status"] == "APPROVED"
         assert view["approved_minutes"] == 30
+        assert view["final_amount_paise"] == 5_000
 
 
 async def test_hourly_no_show_and_missing_clock_out_recovery(sessionmaker: Any) -> None:

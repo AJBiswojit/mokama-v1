@@ -45,9 +45,14 @@ async def lock_work_chain(
 
 
 async def lock_hourly_chain(
-    session: TransactionSession, session_id: uuid.UUID
+    session: TransactionSession, session_id: uuid.UUID, *, for_update: bool = True
 ) -> tuple[Job, BookingAssignment, HourlySession]:
-    """Lock job -> assignment -> hourly session for one hourly unit."""
+    """Lock job -> assignment -> hourly session for one hourly unit.
+
+    ``for_update=False`` is the read-only variant used by the party view: a GET
+    must never take row locks, otherwise concurrent readers serialize behind
+    each other and a dashboard refresh can block a live clock-out (D-17).
+    """
     peek = (
         await session.execute(
             select(HourlySession.job_id, HourlySession.assignment_id).where(
@@ -57,15 +62,16 @@ async def lock_hourly_chain(
     ).one_or_none()
     if peek is None:
         raise NotFound()
-    job = await session.scalar(select(Job).where(Job.id == peek.job_id).with_for_update())
-    assignment = await session.scalar(
-        select(BookingAssignment)
-        .where(BookingAssignment.id == peek.assignment_id)
-        .with_for_update()
-    )
-    hourly = await session.scalar(
-        select(HourlySession).where(HourlySession.id == session_id).with_for_update()
-    )
+    job_stmt = select(Job).where(Job.id == peek.job_id)
+    assignment_stmt = select(BookingAssignment).where(BookingAssignment.id == peek.assignment_id)
+    hourly_stmt = select(HourlySession).where(HourlySession.id == session_id)
+    if for_update:
+        job_stmt = job_stmt.with_for_update()
+        assignment_stmt = assignment_stmt.with_for_update()
+        hourly_stmt = hourly_stmt.with_for_update()
+    job = await session.scalar(job_stmt)
+    assignment = await session.scalar(assignment_stmt)
+    hourly = await session.scalar(hourly_stmt)
     if job is None or assignment is None or hourly is None:
         raise NotFound()
     return job, assignment, hourly

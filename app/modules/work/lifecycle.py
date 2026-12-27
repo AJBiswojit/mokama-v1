@@ -31,6 +31,7 @@ from app.db.models.payments import EscrowTranche, ExternalPaymentRecord, Payment
 from app.db.models.trust_ops import AuditLog, OutboxEvent
 from app.db.models.work import (
     ArrivalCheck,
+    HourlySession,
     WageProposal,
     WorkDay,
     WorkDayEvent,
@@ -47,6 +48,7 @@ from app.modules.payments.settlement import release_tranche
 from app.modules.reference.settings_registry import BY_KEY
 from app.modules.requests.state import assignment_transition_for
 from app.modules.scheduler import service as scheduler
+from app.modules.work.hourly import CLOCK_OUT_OVERDUE_HOURS
 from app.modules.work.state import (
     PRE_FINISH_DAY_STATES,
     TERMINAL_DAY_STATES,
@@ -343,6 +345,65 @@ async def schedule_activation(
             entity_type="work_unit",
             entity_id=day.id,
             run_at=day.scheduled_end_at + dt.timedelta(seconds=escalation_seconds),
+        )
+    await _schedule_hourly_activation(session, assignment, now=now, declare_seconds=declare_seconds)
+
+
+async def _schedule_hourly_activation(
+    session: TransactionSession,
+    assignment: BookingAssignment,
+    *,
+    now: dt.datetime,
+    declare_seconds: int,
+    reminder_seconds: int = 0,
+) -> None:
+    """Prompt 16 D-10/O5': make the hourly timers actually reachable.
+
+    Without this, the hourly reminder/overdue/no-show handlers exist but nothing
+    ever schedules them. Three canonical action types are used:
+
+    * ``NO_SHOW_DECLARE`` (``work_unit``) — an hourly session is a work unit, so
+      the same canonical timer declares its no-show at the frozen cutoff.
+    * ``SESSION_REMINDER`` (``hourly_session``) — the *only* clock-out reminder
+      (owner decision O5'); the deprecated ``HOURLY_CLOCK_OUT_REMINDER`` alias is
+      never scheduled.
+    * ``HOURLY_CLOCK_OUT_OVERDUE`` (``hourly_session``) — 24h escalation.
+    """
+    sessions = (
+        (
+            await session.execute(
+                select(HourlySession)
+                .where(HourlySession.assignment_id == assignment.id)
+                .order_by(HourlySession.scheduled_start_at)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for hourly in sessions:
+        if hourly.status != "SCHEDULED":
+            continue
+        cutoff = no_show_cutoff(hourly.scheduled_start_at, hourly.scheduled_end_at, declare_seconds)
+        await scheduler.schedule(
+            session,
+            action_type="NO_SHOW_DECLARE",
+            entity_type="work_unit",
+            entity_id=hourly.id,
+            run_at=cutoff,
+        )
+        await scheduler.schedule(
+            session,
+            action_type="SESSION_REMINDER",
+            entity_type="hourly_session",
+            entity_id=hourly.id,
+            run_at=max(hourly.scheduled_end_at, now),
+        )
+        await scheduler.schedule(
+            session,
+            action_type="HOURLY_CLOCK_OUT_OVERDUE",
+            entity_type="hourly_session",
+            entity_id=hourly.id,
+            run_at=hourly.scheduled_end_at + dt.timedelta(hours=CLOCK_OUT_OVERDUE_HOURS),
         )
 
 
@@ -1254,7 +1315,12 @@ async def on_topup_funded(
 ) -> None:
     """Capture hook: a bonus top-up funded after approval releases at once."""
     if tranche.work_day_id is None:
-        return  # hourly top-ups are Prompt 16
+        # Prompt 16: hourly bonus/overage occurrences release on their own
+        # identity, once, from the funded occurrence's own principal.
+        from app.modules.work.hourly_lifecycle import on_hourly_topup_funded
+
+        await on_hourly_topup_funded(session, tranche, now=now)
+        return
     day = await session.scalar(
         select(WorkDay).where(WorkDay.id == tranche.work_day_id).with_for_update()
     )

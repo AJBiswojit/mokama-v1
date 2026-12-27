@@ -231,3 +231,21 @@ includes the job version so a genuine second reopening is a distinct occurrence.
 The three new Prompt 12-specific bodies exist in `en`, `hi` and `or`. The Hindi
 and Odia strings are unreviewed machine translations, exactly like the rest of the
 catalogue; no production template registration IDs are claimed.
+
+## Prompt 16 — hourly clock-out reminder (`clock_out_reminder`)
+
+Owner decision O5' makes `SESSION_REMINDER` the only hourly clock-out reminder.
+Prompt 16 adds **one** minimal localized notification for it, reusing the
+existing template/outbox machinery rather than inventing a second reminder
+channel:
+
+| Type | Event key | Recipient | Trigger |
+| --- | --- | --- | --- |
+| `clock_out_reminder` | `work.clock_out_reminder:{session_id}:{user_id}:v1` (worker) / `…:employer` (employer) | worker + employer | `SESSION_REMINDER` handler, when a session is still `CLOCKED_IN` at its planned clock-out |
+
+`clock_out_reminder` exists in `en`, `hi` and `or` with the same unreviewed
+machine-translation caveat as the rest of the catalogue. Its payload is the
+routing minimum (`user_id`) only — no minutes, wage, or location. The deprecated
+`HOURLY_CLOCK_OUT_REMINDER` alias has no event type, no template and no handler.
+No-show, approval-reminder, wage-proposal and external-payment messages reuse the
+existing Prompt 15 types and localized templates unchanged.

@@ -1,6 +1,31 @@
 # Session handover
 
-## Current task — Prompt 15: Per-day work execution
+## Current task — Prompt 16: Hourly work execution (audit corrections complete)
+
+PR **#20** (head `arena/568ec0a0-mokama-v1`) implements Prompt 16. The PR #20
+review produced 18 findings (D-1…D-18) plus owner decisions O1A/O2A/O3A/O4A/O5′/
+O7A/O8A; all corrections are implemented on that branch and the repo gates are
+green locally (see the implementation report in the PR conversation).
+
+State: `0008_hourly_work_execution` is the sole head (71 ORM-registered tables).
+The hourly machine is `app/modules/work/hourly.py` (pure policy) plus
+`hourly_lifecycle.py` (durable transitions); it reuses the Prompt 15 session row,
+the append-only `hourly_session_events` ledger, the Prompt 14 settlement verbs and
+the Prompt 09 scheduler. `computed_amount_paise` is the immutable funding anchor;
+O3A payable minutes, O7A approved base/additional minutes and the outstanding
+overage stay separately identifiable; approval settles, and `PAID` comes only from
+provider/counterparty confirmation. See `docs/WORK_EXECUTION.md` (hourly section),
+`docs/DECISIONS.md` D-16-A..H, `docs/SCHEDULER.md` §16 and `docs/SCHEMA_INVENTORY.md`.
+
+Not done / next owners: Prompt 17 adjudicates contested attendance corrections,
+claimed no-shows and unfunded overage obligations (they are preserved, never
+silently paid or dropped); real provider execution is Prompt 21. Adjacent risk
+recorded for the Prompt 17 owner: Prompt 15's `approve_day` cancels `AUTO_APPROVE`
+unconditionally, so a daily auto-approval driven through the handler would
+self-cancel its own running row (the hourly path passes `running_action_type` and
+is unaffected).
+
+## Previous task — Prompt 15: Per-day work execution
 
 Branch `arena/aae02a25-mokama-v1`, based on `main` at
 `924b67bccd30f6524eca58721cee6f8fe97e915a` (merged PR #18, Prompt 14).

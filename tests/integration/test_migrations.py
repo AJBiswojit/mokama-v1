@@ -36,7 +36,7 @@ logger = get_logger(__name__)
 
 #: Prompt 01 remains the ancestor; Prompt 02 owns the current linear head.
 PROMPT_01_REVISION = "0001_idempotency_keys"
-HEAD_REVISION = "0007_work_execution"
+HEAD_REVISION = "0008_hourly_work_execution"
 #: Prompt 01 alone owns this infrastructure table. Prompt 02 extends, never recreates it.
 PROMPT_01_TABLES = {"idempotency_keys", "alembic_version"}
 
@@ -430,7 +430,7 @@ def test_scratch_table_detection_separates_leaks_from_schema() -> None:
 def test_prompt_02_extends_prompt_01_without_recreating_its_table(alembic_target: str) -> None:
     """Prompt 01's revision/table ownership stays stable as Prompt 02 advances."""
     assert PROMPT_01_REVISION == "0001_idempotency_keys"
-    assert HEAD_REVISION == "0007_work_execution"
+    assert HEAD_REVISION == "0008_hourly_work_execution"
     assert "0006_auth_sessions" in _output(_alembic("history", database_url=alembic_target))
     assert {"idempotency_keys", "alembic_version"} == PROMPT_01_TABLES
 
@@ -1827,9 +1827,20 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
         # row in place (UPDATE) but deletion is never granted.
         ("work_finish_requests", p)
         for p in ("SELECT", "INSERT", "UPDATE")
+    } | {
+        # Prompt 16's two new ledgers: authorizations and worker correction
+        # reports transition in place; deletion is never granted, and the
+        # append-only hourly_session_events/audit_log grants are unchanged.
+        (table, p)
+        for table in (
+            "hourly_additional_work_authorizations",
+            "hourly_attendance_corrections",
+        )
+        for p in ("SELECT", "INSERT", "UPDATE")
     }, (
-        "only recovery evidence, interest history, immutable payment attempts "
-        "and the Prompt 15 finish-request ledger get new runtime privileges"
+        "only recovery evidence, interest history, immutable payment attempts, "
+        "the Prompt 15 finish ledger and the Prompt 16 hourly ledgers get new "
+        "runtime privileges"
     )
     assert after_downgrade == before, "downgrade must restore the 0004 grants exactly"
     assert not {priv for _, priv in at_head if priv == "TRUNCATE"}
@@ -1840,6 +1851,8 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
             "job_interest_events",
             "payment_provider_attempts",
             "work_finish_requests",
+            "hourly_additional_work_authorizations",
+            "hourly_attendance_corrections",
         }
     ), "existing table reads must be unchanged by 0005/0006"
 

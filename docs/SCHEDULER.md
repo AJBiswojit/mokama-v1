@@ -379,7 +379,7 @@ equivalence exactly one name is authoritative.
 | `LEDGER_VERIFY` | 09 | same | same | `LEDGER_VERIFY:daily:{date}:v1` | **executed** |
 | `APPROVAL_QUEUE_SLA_20H` | 05/06 | same | same | `APPROVAL_QUEUE_SLA_20H:approval_request:{id}:v1` | **executed** |
 | `APPROVAL_QUEUE_SLA_24H` | 05/06 | same | same | `APPROVAL_QUEUE_SLA_24H:approval_request:{id}:v1` | **executed** |
-| `SESSION_REMINDER` | 12 | `HOURLY_CLOCK_OUT_REMINDER` | **alias (codified)** | `SESSION_REMINDER:hourly_session:{id}:v1` | manifest-only |
+| `SESSION_REMINDER` | 12 | `HOURLY_CLOCK_OUT_REMINDER` | **alias (codified)** | `SESSION_REMINDER:hourly_session:{id}:v1` | **implemented** (Prompt 16, O5') |
 | `RECONCILE` | 14 | same | same | `RECONCILE:daily:{date}:v1` | manifest-only |
 | `PROVIDER_RECONCILE` | 14 | same | same | `PROVIDER_RECONCILE:provider_settlement:{id}:v1` | manifest-only |
 | `MATCH_AUTOEXPIRE` | 11 | same | same | `MATCH_AUTOEXPIRE:job_match:{id}:v1` | manifest-only |
@@ -430,7 +430,13 @@ workflows.
 * Established alias `HOURLY_CLOCK_OUT_REMINDER → SESSION_REMINDER`: the alias
   is manifest-only, shares the entity type, and `production_registry()` raises
   if an alias is ever registered — equivalent names cannot become separately
-  executable operations with independent dedupe.
+  executable operations with independent dedupe. Owner decision O5' (Prompt 16)
+  confirms this: `SESSION_REMINDER` is the **only** hourly clock-out reminder
+  and Prompt 16 activates its handler; the alias stays permanently `future`.
+  Reported semantic conflict: the canonical name is declared with owner `12`
+  while the only implementation is Prompt 16's hourly handler; the owner field
+  is left untouched (Prompt 12 provenance) and the implementation is recorded
+  here instead of renaming a binding action identity.
 
 ## 15. Prompt 12 — `REQUEST_EXPIRE` activation
 
@@ -529,3 +535,32 @@ rows remain Prompt `12`-attributed in §28 and are **not** implemented by this
 prompt: they are hourly-work and daily-digest timers over entities Prompt 12
 does not own, and activating them would require handlers that write rows no
 approved contract defines.
+
+## 16. Prompt 16 — hourly execution timers (`SESSION_REMINDER`, `HOURLY_CLOCK_OUT_OVERDUE`, hourly `NO_SHOW_*`, approval window)
+
+Prompt 16 makes the hourly timers **reachable**. Before it, the handlers existed
+but nothing ever scheduled them (audit D-10).
+
+| Trigger | Action | Entity | Deadline |
+| --- | --- | --- | --- |
+| `schedule_activation` (RECORD_ONLY acceptance / ESCROW funding complete) | `NO_SHOW_REMINDER` | `work_unit` (hourly session id) | snapshot `no_show_reminder_seconds` before the frozen cutoff |
+| `schedule_activation` | `NO_SHOW_DECLARE` | `work_unit` (hourly session id) | frozen cutoff (`no_show_declare_seconds` after the scheduled start, capped by the shift end) |
+| `schedule_activation` | `SESSION_REMINDER` | `hourly_session` | `scheduled_end_at` (planned clock-out) |
+| `schedule_activation` | `HOURLY_CLOCK_OUT_OVERDUE` | `hourly_session` | `scheduled_end_at + CLOCK_OUT_OVERDUE_HOURS` (24h, one constant) |
+| `clock_out` | `APPROVAL_REMINDER_12H`, `APPROVAL_REMINDER_22H`, `AUTO_APPROVE` | `work_unit` (hourly session id) | `clock_out_at + 12h / 22h / APPROVAL_WINDOW_SECONDS` |
+| wage proposal creation | `WAGE_PROPOSAL_EXPIRE` | `wage_proposal` | `now + WAGE_PROPOSAL_TTL_SECONDS` |
+
+Rules preserved from Prompt 09/15:
+
+* One action type, one handler. `NO_SHOW_REMINDER`, `NO_SHOW_DECLARE`,
+  `APPROVAL_REMINDER_*` and `AUTO_APPROVE` keep the `work_unit` entity and
+  dispatch on what the id actually is (an hourly session is a work unit), so no
+  second action identity is invented for hourly units.
+* The deprecated `HOURLY_CLOCK_OUT_REMINDER` alias is never scheduled, never
+  registered and never executed (O5').
+* A running action is never cancelled by the transition it is executing:
+  `approve` receives `running_action_type` and skips that timer, so a completed
+  row can never carry a cancel reason (`ck_scheduled_actions_cancelled_state_coherent`).
+* Expiry is written by exactly one durable writer (the timer). The HTTP response
+  path refuses an expired proposal **before** mutating, so a `409` can never roll
+  back the `EXPIRED` fact (D-15).

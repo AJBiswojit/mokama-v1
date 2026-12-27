@@ -8,8 +8,9 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Header, Request, Response
 from fastapi.responses import JSONResponse
+from sqlalchemy import select
 
-from app.core.errors import Forbidden
+from app.core.errors import Forbidden, NotFound
 from app.core.idempotency import (
     EndpointResult,
     IdempotencyContext,
@@ -17,13 +18,16 @@ from app.core.idempotency import (
     validate_key,
 )
 from app.core.uow import TransactionSession, UnitOfWork
+from app.db.models.work import WageProposal
 from app.modules.auth.router import Current
 from app.modules.work import hourly_lifecycle, service
 from app.modules.work.schemas import (
     ApproveRequest,
     ArriveRequest,
     EarlyFinishRequestCreate,
+    HourlyAdditionalWorkRequest,
     HourlyApproveRequest,
+    HourlyAttendanceCorrectionCreate,
     HourlyWageProposalCreate,
     MarkAbsentRequest,
     NoShowDecisionRequest,
@@ -401,21 +405,50 @@ async def _respond_proposal(
     current: Current,
     idempotency_key: Key,
 ) -> JSONResponse:
+    """One proposal namespace for both units (D-13).
+
+    The kind is resolved from the persisted proposal inside the same
+    transaction, so a daily proposal can never reach the hourly machine and an
+    hourly proposal is never reported as ``not found`` by the daily one.
+    """
     user_id = _principal(current)
-    return await _mutate(
-        request,
-        user_id=user_id,
-        key=idempotency_key,
-        route=f"work.wage_proposal_{decision}",
-        body={"proposal_id": str(proposal_id)},
-        work=lambda session: service.respond_proposal(
+
+    async def _dispatch(session: TransactionSession) -> dict[str, Any]:
+        owner = (
+            await session.execute(
+                select(WageProposal.session_id, WageProposal.work_day_id).where(
+                    WageProposal.id == proposal_id
+                )
+            )
+        ).one_or_none()
+        if owner is None:
+            raise NotFound()
+        if owner.session_id is not None:
+            _require_role(current, "worker")
+            return await hourly_lifecycle.respond_wage_proposal(
+                session,
+                proposal_id=proposal_id,
+                actor_id=user_id,
+                accept=decision == "accept",
+                now=request.app.state.clock.now(),
+                settings=_settings(request),
+            )
+        return await service.respond_proposal(
             session,
             actor_id=user_id,
             proposal_id=proposal_id,
             decision=decision,
             now=request.app.state.clock.now(),
             settings=_settings(request),
-        ),
+        )
+
+    return await _mutate(
+        request,
+        user_id=user_id,
+        key=idempotency_key,
+        route=f"work.wage_proposal_{decision}",
+        body={"proposal_id": str(proposal_id)},
+        work=_dispatch,
     )
 
 
@@ -594,6 +627,7 @@ async def session_clock_out(
             session_id=session_id,
             actor_id=user_id,
             now=request.app.state.clock.now(),
+            settings=_settings(request),
         ),
     )
 
@@ -621,7 +655,9 @@ async def session_approve(
             actor_type="employer",
             now=request.app.state.clock.now(),
             approved_minutes=body.approved_minutes,
+            approved_additional_minutes=body.approved_additional_minutes,
             bonus_paise=body.bonus_paise,
+            settings=_settings(request),
         ),
     )
 
@@ -652,55 +688,75 @@ async def session_create_wage_proposal(
             proposed_minutes=body.proposed_minutes,
             amount_paise=body.amount_paise,
             reason=body.reason,
-            expires_at=now + dt.timedelta(hours=12),
             now=now,
+            settings=_settings(request),
         ),
     )
 
 
-@router.post("/sessions/wage-proposals/{proposal_id}/accept")
-async def session_accept_wage_proposal(
-    proposal_id: uuid.UUID,
+@router.post("/sessions/{session_id}/additional-work")
+async def session_authorize_additional_work(
+    session_id: uuid.UUID,
+    body: HourlyAdditionalWorkRequest,
     request: Request,
     current: Current,
     idempotency_key: Key = None,
 ) -> JSONResponse:
+    """Employer authorizes extra minutes for one session occurrence (O6).
+
+    The authorization is durable and occurrence-specific; its funding tranche
+    identity is ``topup:overage:{session_id}:{authorization_id}``.
+    """
+    _require_role(current, "employer")
     user_id = _principal(current)
     return await _mutate(
         request,
         user_id=user_id,
         key=idempotency_key,
-        route="work.hourly_wage_proposal_accept",
-        body={"proposal_id": str(proposal_id), "accept": True},
-        work=lambda session: hourly_lifecycle.respond_wage_proposal(
+        route="work.hourly_authorize_additional",
+        body={"session_id": str(session_id), **body.model_dump(mode="json")},
+        status_code=201,
+        work=lambda session: hourly_lifecycle.authorize_additional_work(
             session,
-            proposal_id=proposal_id,
+            session_id=session_id,
             actor_id=user_id,
-            accept=True,
+            authorized_minutes=body.authorized_minutes,
+            reason=body.reason,
             now=request.app.state.clock.now(),
         ),
     )
 
 
-@router.post("/sessions/wage-proposals/{proposal_id}/reject")
-async def session_reject_wage_proposal(
-    proposal_id: uuid.UUID,
+@router.post("/sessions/{session_id}/attendance-corrections", status_code=201)
+async def session_report_attendance_correction(
+    session_id: uuid.UUID,
+    body: HourlyAttendanceCorrectionCreate,
     request: Request,
     current: Current,
     idempotency_key: Key = None,
 ) -> JSONResponse:
+    """Worker reports a clock-time correction for support review (O4A).
+
+    The authoritative timestamp is never rewritten by this route; the report
+    is append-only evidence and adjudication belongs to Prompt 17.
+    """
+    _require_role(current, "worker")
     user_id = _principal(current)
+    evidence: dict[str, Any] = {"reason_code": "attendance_correction_reported"}
     return await _mutate(
         request,
         user_id=user_id,
         key=idempotency_key,
-        route="work.hourly_wage_proposal_reject",
-        body={"proposal_id": str(proposal_id), "accept": False},
-        work=lambda session: hourly_lifecycle.respond_wage_proposal(
+        route="work.hourly_attendance_correction",
+        body={"session_id": str(session_id), **body.model_dump(mode="json")},
+        status_code=201,
+        work=lambda session: hourly_lifecycle.report_attendance_correction(
             session,
-            proposal_id=proposal_id,
+            session_id=session_id,
             actor_id=user_id,
-            accept=False,
+            kind=body.kind,
+            reported_event_at=body.reported_event_at,
+            evidence=evidence,
             now=request.app.state.clock.now(),
         ),
     )

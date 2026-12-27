@@ -757,6 +757,7 @@ def production_registry() -> HandlerRegistry:
         external_payment_escalate,
         external_payment_reminder,
         hourly_clock_out_overdue,
+        hourly_clock_out_reminder,
         no_show_decision_expire,
         no_show_declare,
         no_show_reminder,
@@ -776,6 +777,9 @@ def production_registry() -> HandlerRegistry:
         "WORK_FINISH_REMINDER": work_finish_reminder,
         "WORK_COMPLETION_OVERDUE": work_completion_overdue,
         "HOURLY_CLOCK_OUT_OVERDUE": hourly_clock_out_overdue,
+        # O5': the canonical hourly clock-out reminder. The Part M8 alias
+        # HOURLY_CLOCK_OUT_REMINDER stays unregistered (alias guard below).
+        "SESSION_REMINDER": hourly_clock_out_reminder,
         "NO_SHOW_DECISION_EXPIRE": no_show_decision_expire,
         "EXTERNAL_PAYMENT_REMINDER": external_payment_reminder,
         "EXTERNAL_PAYMENT_ESCALATE": external_payment_escalate,
@@ -785,7 +789,7 @@ def production_registry() -> HandlerRegistry:
                 action_type=action_type,
                 mode=HandlerMode.TRANSACTIONAL,
                 run=handler,
-                description="Prompt 15 fenced per-day work execution",
+                description="Prompt 15/16 fenced per-work-unit execution",
             )
         )
 

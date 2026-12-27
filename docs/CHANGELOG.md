@@ -1,5 +1,46 @@
 # Changelog
 
+## Prompt 16 — hourly work execution: audit corrections and completion (2026-12-27)
+
+PR #20 review found 18 defects (D-1…D-18) in the hourly slice; this entry records
+the corrections. Decisions D-16-A..D-16-H. The legacy Prompt 16 instructions and
+the binding V3 contracts (Part M) are unchanged.
+
+- **Money never rewrites its own anchor (D-1)** — `computed_amount_paise` stays
+  the immutable funding anchor; clock-out records `clock_out_at`,
+  `worked_minutes` (ROUND_HALF_UP) and O3A `payable_minutes`.
+- **Approval settles (D-2/D-4)** — ESCROW is released from the anchor and each
+  funded additional occurrence (`work-hourly-overage:{session}:{authorization}`),
+  unearned remainder refunded, bonuses funded through `topup:bonus:{session}`;
+  RECORD_ONLY creates the obligation and arms 24h/72h timers. `PAID` only from
+  provider/counterparty confirmation.
+- **Funded work only (D-3)** — an ESCROW session cannot clock in before its base
+  principal is funded.
+- **No double deduction (D-5), no over-approval (D-6), O7A bounds** — an accepted
+  reduction sets the approved-minute ceiling once; approval can never exceed
+  `min(payable, contracted_max)`; additional minutes are separately identified and
+  only payable when funded, with the rest preserved as an outstanding obligation.
+- **No-show and missing clock-out (D-7/D-8)** — principal refund, `worker_no_show`,
+  decision timer and both notifications; the clock-out reminder is a durable
+  localized notification.
+- **Scheduler reachable (D-10, O5′)** — `schedule_activation` arms the hourly
+  no-show reminder/declare, `SESSION_REMINDER` (the only clock-out reminder; the
+  `HOURLY_CLOCK_OUT_REMINDER` alias stays non-executable) and the 24h overdue
+  escalation; clock-out arms the 12h/22h reminders and auto-approval.
+- **Audit identity (D-11), authorization (D-12/D-13), TTL (D-14), expiry writer
+  (D-15), zero-rounded review (D-16), lock-free reads (D-17), one constant per
+  policy value (D-18).**
+- **O2A/O1A** — strict allowlisted `hourly_session_events.evidence`; a typed
+  `WAGE_FLOOR_PER_HOUR_PAISE` that is never derived from the daily floor, fails
+  closed only for reductions and never blocks a full-wage approval.
+- **O4A/O6/O8A** — append-only worker attendance corrections, durable
+  occurrence-specific additional-hours authorizations, and minimal localized
+  notifications (`clock_out_reminder` in en/hi/or).
+- Migration `0008_hourly_work_execution` (amended in place, 71 tables): the two
+  new ledgers, the hourly provenance columns/CHECKs and the JSONB evidence column;
+  guarded downgrade; append-only runtime protections re-asserted and tested with
+  real `mokama_app` credentials.
+
 ## Prompt 15 targeted corrections — mutual early finish, snapshot no-show policy, timer reconciliation (2026-12-27)
 
 Owner-directed corrections after the Prompt 15 acceptance review (PR #19);

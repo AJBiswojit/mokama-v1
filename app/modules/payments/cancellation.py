@@ -25,6 +25,7 @@ from app.modules.payments.handlers import _release_reservations
 from app.modules.payments.policy import hourly_amount, split
 from app.modules.payments.settlement import capacity, reserve
 from app.modules.work.bootstrap import units
+from app.modules.work.hourly import approved_base_minutes, payable_seconds, round_minutes
 
 
 async def _honour(
@@ -103,11 +104,25 @@ def _earned(unit: WorkDay | HourlySession) -> int:
         return 0
     if unit.final_amount_paise is not None and unit.status in {"APPROVED", "AUTO_APPROVED", "PAID"}:
         return unit.final_amount_paise
+    # Prompt 16 §4: every hourly quantity derives from the same authoritative
+    # ROUND_HALF_UP attendance/payable minutes the work machine persists. The
+    # old ``// 60`` integer floor is gone: it was unreachable while
+    # ``worked_minutes`` was always written, and it would have disagreed with
+    # clock-out by one minute at :30 boundaries.
     if unit.worked_minutes is not None:
-        return hourly_amount(unit.rate_per_hour_paise, min(unit.worked_minutes, unit.max_minutes))
+        payable = unit.payable_minutes if unit.payable_minutes is not None else unit.worked_minutes
+        return hourly_amount(
+            unit.rate_per_hour_paise,
+            approved_base_minutes(payable_minutes=payable, contracted_max_minutes=unit.max_minutes),
+        )
     if unit.clock_out_at is not None and unit.clock_in_at is not None:
-        minutes = max(0, int((unit.clock_out_at - unit.clock_in_at).total_seconds() // 60))
-        return hourly_amount(unit.rate_per_hour_paise, min(minutes, unit.max_minutes))
+        payable = round_minutes(
+            payable_seconds(unit.scheduled_start_at, unit.clock_in_at, unit.clock_out_at)
+        )
+        return hourly_amount(
+            unit.rate_per_hour_paise,
+            approved_base_minutes(payable_minutes=payable, contracted_max_minutes=unit.max_minutes),
+        )
     return 0
 
 

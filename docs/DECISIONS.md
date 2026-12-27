@@ -2183,3 +2183,118 @@ monetary amount by the hourly rate. No unilateral reduction is permitted.
 `WorkActor`) and `no_show_declared_at TIMESTAMPTZ` (CHECK coherent with
 `status = 'NO_SHOW'`). Historical rows and previous migrations are untouched;
 no duplicate employment, attendance, or payment tables are introduced.
+
+## D-16-D — Hourly payable minutes, approval bounds and additional hours (2026-12-27)
+
+**Context.** The PR #20 audit found the clock-out writing `computed_amount_paise`
+(the funding anchor used by `base_tranches`), approval paying more than the
+recorded work, reductions deducted twice, and worked time truncated to funded
+capacity. Owner decisions O3A/O7A bind the shape of the fix.
+
+**Decision.**
+
+1. `computed_amount_paise` is the **immutable funding anchor**, written once by
+   the bootstrap from `max_minutes × rate`. Clock-out writes `clock_out_at`,
+   `worked_minutes` (ROUND_HALF_UP on the exact recorded duration) and the new
+   `payable_minutes` only.
+2. O3A: ordinary payable minutes start at `max(scheduled_start_at, clock_in_at)`.
+   Earlier presence is preserved as `early_arrival_seconds` evidence but is not
+   automatically paid work.
+3. O7A: approval enforces `0 ≤ approved_base_minutes ≤ min(worked_minutes,
+   contracted_max)` against the persisted record; over-approval is refused
+   (`approved_minutes_exceed_work`), never clamped silently.
+4. O7A/O6: additional legitimate minutes live in
+   `approved_additional_minutes`, are payable only when a durable funded
+   occurrence-specific authorization covers them, and are never capped by the
+   contracted maximum. Minutes beyond funding stay visible as
+   `outstanding_overage_minutes` — an identified obligation for Prompt 17, not a
+   silent truncation and not an invented payment.
+5. D-5: an accepted reduction sets the approved-minute ceiling once. The money
+   consequence is derived from minutes at approval; `wage_adjustment_paise` is
+   only ever used for accepted bonus money, so a reduction can never be deducted
+   twice.
+6. Splits use cumulative differences, so `base + additional` always equals
+   `hourly_amount(rate, total)` (1 min = 167 paise, 3 min = 500, never 501).
+
+**Consequences.** Historical sessions keep `payable_minutes NULL` (never
+backfilled). Cancellation compensation and reconciliation read the same
+persisted ROUND_HALF_UP minutes instead of re-deriving them with an integer
+floor. Any future policy change to what counts as payable time needs a new owner
+decision, not a code edit.
+
+## D-16-E — O2A structured evidence and the wage-floor setting (2026-12-27)
+
+**Decision.** `hourly_session_events.evidence` (JSONB) carries strict,
+allowlisted, immutable structured provenance for every hourly monetary
+transition: session/assignment identities, original/proposed/approved minutes,
+original/proposed/approved wages, monetary adjustment, hourly rate, policy
+provenance, proposal and authorization identities and the paid/earned split. The
+free-text `reason` is never the only record. Unknown keys are rejected in code
+(`_provenance`), so evidence cannot drift into an untyped bag.
+
+O1A: `WAGE_FLOOR_PER_HOUR_PAISE` is a typed, nullable integer setting owned by
+Prompt 16. It is never derived from `WAGE_FLOOR_PER_DAY_PAISE` and no statutory
+rate is invented. It is consulted **only** when a reduction is proposed: unset
+means reductions fail closed (`wage_floor_not_configured`), while a full-wage
+approval is never blocked. Tests use synthetic fixture values.
+
+**Consequences.** An operator who wants hourly reductions must configure an
+authoritative floor first. Adding a floor later never reinterprets an accepted
+booking or an approved session.
+
+## D-16-F — Additional-hours and attendance-correction ledgers (2026-12-27)
+
+**Decision.** Two Prompt 16-owned ledgers, no table family duplication:
+
+* `hourly_additional_work_authorizations` — one row per employer authorization
+  of extra minutes on one session occurrence, carrying its own rate snapshot and
+  funding tranche. The top-up occurrence identity is
+  `topup:overage:{session_id}:{authorization_id}`; a static per-session key is
+  insufficient because a second increment would reuse the first tranche's money
+  and could not be released or refunded independently.
+* `hourly_attendance_corrections` — append-only worker reports
+  (`CLOCK_IN`/`CLOCK_OUT`), at most one `PENDING` per session/kind. A report never
+  rewrites `clock_in_at`/`clock_out_at`; adjudication is Prompt 17 (O4A).
+
+Both are runtime SELECT/INSERT/UPDATE with **no DELETE**, consistent with the
+Prompt 02/03 append-only posture.
+
+## D-16-G — Proposal expiry, TTL and audit identity (2026-12-27)
+
+**Decision.**
+
+* D-15: the durable `WAGE_PROPOSAL_EXPIRE` timer is the **single** writer of the
+  `EXPIRED` transition. The HTTP response path refuses an expired proposal
+  before mutating, so a `409` can no longer roll back the `EXPIRED` fact (the
+  previous code wrote it and then raised).
+* D-14: the TTL comes from `WAGE_PROPOSAL_TTL_SECONDS`; the hardcoded 12h is
+  gone.
+* D-13: one proposal namespace (`/work/wage-proposals/{id}/accept|reject`)
+  dispatches on the persisted proposal's owner, so hourly proposals are no longer
+  duplicated under a second route tree and no longer answer `not found`.
+* D-11: hourly audit rows use `entity_type = 'hourly_session'`.
+* D-17: the party read view never takes `FOR UPDATE`.
+
+## D-16-H — Hourly scheduler wiring and the canonical reminder (2026-12-27)
+
+**Decision.** `schedule_activation` schedules the hourly timers, so the handlers
+are reachable (D-10). `SESSION_REMINDER` is activated as the **only** hourly
+clock-out reminder (O5'); `HOURLY_CLOCK_OUT_REMINDER` stays a permanently
+non-executable alias. Hourly no-show and approval-window timers keep the
+`work_unit` entity and dispatch on the actual row kind, so no second action
+identity is invented.
+
+A running action is never cancelled by the transition it executes:
+`approve(..., running_action_type=...)` skips the claiming action, which keeps
+`ck_scheduled_actions_cancelled_state_coherent` true.
+
+**Reported semantic conflict.** The canonical name is declared with owner `12`
+while its only implementation is Prompt 16. The owner field is left untouched
+(Pro06/12 provenance) and the implementation is recorded in `docs/SCHEDULER.md`
+§16 rather than renaming a binding action identity.
+
+**Observed adjacent risk (not changed here).** Prompt 15's `approve_day` cancels
+`AUTO_APPROVE` unconditionally, so a daily auto-approval executed through the
+handler would self-cancel its own running row and hit the same CHECK. Prompt 16's
+hourly path avoids it; the daily path is out of Prompt 16's scope and is recorded
+for the Prompt 17 owner rather than changed without its own verification.
