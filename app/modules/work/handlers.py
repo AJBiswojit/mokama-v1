@@ -462,7 +462,7 @@ async def external_payment_escalate(ctx: HandlerContext) -> HandlerResult:
 
 
 async def hourly_clock_out_reminder(ctx: HandlerContext) -> HandlerResult:
-    session_id = ctx.entity_id
+    session_id = ctx.claim.entity_id
     if session_id is None:
         return ctx.noop("missing_entity")
     try:
@@ -481,7 +481,7 @@ async def hourly_clock_out_reminder(ctx: HandlerContext) -> HandlerResult:
 
 
 async def hourly_clock_out_overdue(ctx: HandlerContext) -> HandlerResult:
-    session_id = ctx.entity_id
+    session_id = ctx.claim.entity_id
     if session_id is None:
         return ctx.noop("missing_entity")
     try:

@@ -102,7 +102,9 @@ async def _seed_hourly(
         assert len(rows) == 1
         hourly = rows[0]
         assert isinstance(hourly, HourlySession)
-        return employer, worker, job.id, hourly.id
+    job_id = job.id
+    hourly_id = hourly.id
+    return employer, worker, job_id, hourly_id
 
 
 async def test_hourly_happy_path_with_rounding_and_no_unilateral_reduction(
@@ -262,13 +264,9 @@ async def test_hourly_no_show_and_missing_clock_out_recovery(sessionmaker: Any) 
     # Missing clock-out reminder & overdue escalation
     _e2, w2, _j2, s_missing = await _seed_hourly(sessionmaker)
     async with UnitOfWork(sessionmaker) as uow:
-        await hourly_lifecycle.clock_in(
-            uow.session, session_id=s_missing, actor_id=w2, now=START
-        )
+        await hourly_lifecycle.clock_in(uow.session, session_id=s_missing, actor_id=w2, now=START)
     async with UnitOfWork(sessionmaker) as uow:
-        await hourly_lifecycle.clock_out_reminder(
-            uow.session, session_id=s_missing, now=END
-        )
+        await hourly_lifecycle.clock_out_reminder(uow.session, session_id=s_missing, now=END)
     async with UnitOfWork(sessionmaker) as uow:
         view = await hourly_lifecycle.clock_out_overdue(
             uow.session, session_id=s_missing, now=END + dt.timedelta(hours=24)
@@ -276,10 +274,14 @@ async def test_hourly_no_show_and_missing_clock_out_recovery(sessionmaker: Any) 
         assert view["status"] == "CLOCKED_IN"
         assert view["response_overdue"] is True
         events = (
-            await uow.session.execute(
-                select(HourlySessionEvent).where(HourlySessionEvent.session_id == s_missing)
+            (
+                await uow.session.execute(
+                    select(HourlySessionEvent).where(HourlySessionEvent.session_id == s_missing)
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         keys = {e.event_key for e in events}
         assert f"hourly:{s_missing}:clock_out_reminder" in keys
         assert f"hourly:{s_missing}:clock_out_overdue" in keys

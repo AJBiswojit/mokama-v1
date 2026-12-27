@@ -201,9 +201,7 @@ async def clock_in(
     _require_worker(assignment, actor_id)
     await lock_actor_role(session, actor_id, "worker")
     if hourly.status != "SCHEDULED" and hourly.status != "ON_THE_WAY":
-        raise Conflict(
-            details={"reason": "already_clocked_in_or_invalid", "status": hourly.status}
-        )
+        raise Conflict(details={"reason": "already_clocked_in_or_invalid", "status": hourly.status})
     if now < clock_in_window_opens_at(hourly.scheduled_start_at):
         raise Conflict(details={"reason": "clock_in_window_not_open"})
     declare_s, _reminder_s = _snapshot_policy(assignment)
@@ -606,9 +604,7 @@ async def respond_wage_proposal(
 ) -> dict[str, Any]:
     """Worker explicitly accepts or rejects an hourly WageProposal."""
     peek = (
-        await session.execute(
-            select(WageProposal.session_id).where(WageProposal.id == proposal_id)
-        )
+        await session.execute(select(WageProposal.session_id).where(WageProposal.id == proposal_id))
     ).one_or_none()
     if peek is None or peek.session_id is None:
         raise Conflict(details={"reason": "not_hourly_proposal"})
