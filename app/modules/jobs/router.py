@@ -311,16 +311,11 @@ async def cancel_job(
     body: JobCancel | None = None,
     idempotency_key: Key = None,
 ) -> JSONResponse:
-    """Cancel an uncommitted ``OPEN`` job.
-
-    A worker-role caller is refused with a documented "not supported yet"
-    conflict rather than being treated as the employer: worker cancellation
-    requires the authoritative assignment owned by Prompts 12/14.
-    """
+    """Cancel an uncommitted listing or settle an assigned ESCROW booking."""
     principal = _principal(current)
     roles = _roles(current)
     payload = body or JobCancel(reason_code=ReasonCode.OTHER)
-    actor_is_worker = "worker" in roles and "employer" not in roles
+    actor_is_worker = None if "worker" in roles and "employer" in roles else "worker" in roles
 
     async def work(session: TransactionSession) -> dict[str, Any]:
         return await svc.cancel(

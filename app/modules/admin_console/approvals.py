@@ -30,12 +30,16 @@ def propose(
     maker: uuid.UUID,
     reason: str,
     now: dt.datetime,
+    amount_paise: int | None = None,
+    related_assignment_id: uuid.UUID | None = None,
 ) -> AdminActionApproval:
     row = AdminActionApproval(
         id=uuid.uuid4(),
         operation_type=operation,
         target_type=target_type,
         target_id=target,
+        amount_paise=amount_paise,
+        related_assignment_id=related_assignment_id,
         maker_admin_id=maker,
         reason=reason,
         request_hash=payload_digest(operation, target, payload),

@@ -164,7 +164,12 @@ async def _resolve_scope(
         HonourEventType.EMPLOYER_LATE_CANCEL,
     }:
         assert isinstance(evidence, AssignmentEvidence)
-        if str(evidence.assignment_id) != scope_id:
+        expected_scope = (
+            str(evidence.obligation_id)
+            if isinstance(evidence, FundingMissedEvidence) and evidence.obligation_id is not None
+            else str(evidence.assignment_id)
+        )
+        if expected_scope != scope_id:
             raise ValidationFailed(details={"reason": "scope_evidence_mismatch"})
         assignment = await repo.booking_assignment(session, evidence.assignment_id)
         if assignment is None:
@@ -490,7 +495,11 @@ async def _resolve_assignment_event(
         raise ValidationFailed(details={"reason": "cancel_before_acceptance"})
     if evidence.shift_start_at <= assignment.accepted_at:
         raise ValidationFailed(details={"reason": "invalid_shift_window"})
-    if evidence.cancelled_at <= evidence.shift_start_at - LATE_CANCEL_WINDOW:
+    if evidence.cancelled_at <= evidence.shift_start_at - (
+        dt.timedelta(hours=evidence.free_window_hours)
+        if evidence.free_window_hours is not None
+        else LATE_CANCEL_WINDOW
+    ):
         raise ValidationFailed(details={"reason": "cancellation_not_late"})
     return refs
 

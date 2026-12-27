@@ -136,6 +136,10 @@ def test_part_m_ledger_mappings_are_exact_and_balanced() -> None:
         (line.account, line.direction)
         for line in exact_part_m_lines(PostingKind.REFUND, amount_paise=100)
     ] == [("ESCROW_HELD", "debit"), ("EMPLOYER_REFUNDED", "credit")]
+    assert [
+        (line.account, line.direction, line.amount_paise)
+        for line in exact_part_m_lines(PostingKind.GATEWAY_FEE, amount_paise=7)
+    ] == [("GATEWAY_FEE", "debit", 7), ("PLATFORM_FEE_CLEARING", "credit", 7)]
 
 
 @pytest.mark.unit
@@ -185,6 +189,8 @@ def test_record_only_needs_real_approved_work_evidence() -> None:
 
 @pytest.mark.unit
 def test_external_declaration_expiry_is_the_only_new_payment_timer() -> None:
+    """Preserve the baseline node ID; P13 expiry remains distinct from P14 reconcile."""
     assert "EXTERNAL_DECLARATION_EXPIRE" in production_action_types()
     assert BY_TYPE["EXTERNAL_DECLARATION_EXPIRE"].owner_prompt == "13"
-    assert BY_TYPE["RECONCILE"].action_type not in production_action_types()
+    assert "RECONCILE" in production_action_types()
+    assert BY_TYPE["RECONCILE"].owner_prompt == "14"

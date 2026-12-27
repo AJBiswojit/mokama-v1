@@ -250,6 +250,7 @@ class SchedulerEngine:
             clock=self.clock,
             sessions=self.sessions,
             renew=renew,
+            settings=self.settings,
         )
         result = await handler.run(ctx)
         async with UnitOfWork(self.sessions) as uow:

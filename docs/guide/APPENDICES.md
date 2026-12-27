@@ -22,8 +22,8 @@
 | `PROVIDER_MAX_HOLD_DAYS` | (set from provider) | Hard cap; **required before ESCROW mode** |
 | `FULL_UPFRONT_MAX_DAYS` | 3 | Multi-day jobs up to this are funded up front |
 | `FUND_NEXT_DAY_BY` | 20:00 | IST, evening before |
-| `CANCEL_FREE_WINDOW_HOURS` | 12 | Full refund before this |
-| `CANCEL_LATE_COMP_PCT` | 25 | Of first day's wage |
+| `CANCEL_FREE_WINDOW_HOURS` | 12 | Full refund only when more than this many hours remain before start |
+| `CANCEL_LATE_COMP_PCT` | 25 | Of first day's wage at or within the free window |
 | `CANCEL_AFTER_ARRIVAL_PCT` | 50 | Of that day's wage |
 | `PLATFORM_FEE_BPS` | 0 | Basis points (100 = 1%) |
 | `PLATFORM_FEE_PAYER` | employer | worker / employer / split |

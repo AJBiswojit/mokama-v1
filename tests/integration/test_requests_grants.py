@@ -507,7 +507,8 @@ async def test_no_second_offer_table_was_introduced(
     finally:
         await owner_engine.dispose()
     assert list(tables) == ["job_requests"]
-    assert total == 67
+    # Prompt 14 adds one immutable provider-attempt table, not an offer table.
+    assert total == 68
 
 
 async def test_accepted_assignment_terms_are_immutable_for_the_runtime_role(

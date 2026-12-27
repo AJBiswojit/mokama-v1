@@ -1870,3 +1870,24 @@ version-only write are each refused with `permanently incomplete` and no
 acceptance by a fully eligible worker is refused `offer_provenance_missing` with
 zero assignments; and the runtime-created offer on the same fixture is still
 intact, proving `INSERT` is unaffected.
+
+## D-14-01 — E9 compensation includes exactly 12 hours; Honour does not (2026-12-24)
+
+**Owner decision (PR #18 boundary review).** Employer cancellation at or within
+12 hours before scheduled start attracts `CANCEL_LATE_COMP_PCT` (default 25%) of
+the first day's wage, from funded unearned principal; the remainder is refunded.
+The employer Honour penalty remains strictly less than 12 hours (default −3):
+at exactly 12 hours there is no Honour event. More than 12 hours before start
+remains a full refund without Honour. For a 1,000-paise funded first day:
+12h+1s = 0 compensation / 1,000 refund / no Honour; exactly 12h = 250 / 750 /
+no Honour; 12h−1s = 250 / 750 / −3 Honour. The 50% trusted-arrival rule and
+worker-cancellation rules are unchanged. Completed past days remain earned and
+cannot be refunded by later cancellation; compensation never replaces earned wage
+(Part M M3).
+
+The prior E9 equality test expected full refund and the standalone Honour test
+used a mismatched scope at equality; neither overrides the owner-approved plan.
+The producer and Honour authority retain separate comparisons: compensation is
+inclusive, Honour remains strict. The canonical E8/E9 and settings descriptions
+now state the boundary explicitly; tests verify both sides, equality, confirmed
+principal conservation and prior earned wage.

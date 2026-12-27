@@ -59,6 +59,7 @@ class JobActorKind(enum.StrEnum):
     """Who initiated a transition (persisted as ``job_status_events.actor_type``)."""
 
     EMPLOYER = "employer"
+    WORKER = "worker"
     SYSTEM = "system"
 
 
@@ -74,6 +75,9 @@ class Transition(enum.StrEnum):
     REQUEST_CLOSE = "request_close"
     REQUEST_EXPIRE = "request_expire"
     RECORD_ONLY_BOOK = "record_only_book"
+    ESCROW_ACCEPT = "escrow_accept"
+    ESCROW_BOOK = "escrow_book"
+    FUNDING_EXPIRE = "funding_expire"
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,8 +142,60 @@ PROMPT_12_EDGES: Final[tuple[Edge, ...]] = (
     ),
 )
 
+PROMPT_14_EDGES: Final[tuple[Edge, ...]] = (
+    Edge(
+        Transition.ESCROW_ACCEPT,
+        JobStatus.REQUEST_PENDING.value,
+        JobStatus.ACCEPTED_AWAITING_FUNDING.value,
+        frozenset({JobActorKind.WORKER}),
+        "14",
+    ),
+    Edge(
+        Transition.ESCROW_BOOK,
+        JobStatus.ACCEPTED_AWAITING_FUNDING.value,
+        JobStatus.BOOKED.value,
+        frozenset({JobActorKind.SYSTEM}),
+        "14",
+    ),
+    Edge(
+        Transition.FUNDING_EXPIRE,
+        JobStatus.ACCEPTED_AWAITING_FUNDING.value,
+        OPEN,
+        frozenset({JobActorKind.SYSTEM}),
+        "14",
+    ),
+    Edge(
+        Transition.FUNDING_EXPIRE,
+        JobStatus.ACCEPTED_AWAITING_FUNDING.value,
+        EXPIRED,
+        frozenset({JobActorKind.SYSTEM}),
+        "14",
+    ),
+    Edge(
+        Transition.CANCEL,
+        JobStatus.ACCEPTED_AWAITING_FUNDING.value,
+        CANCELLED,
+        frozenset({JobActorKind.EMPLOYER, JobActorKind.WORKER}),
+        "14",
+    ),
+    Edge(
+        Transition.CANCEL,
+        JobStatus.BOOKED.value,
+        CANCELLED,
+        frozenset({JobActorKind.EMPLOYER, JobActorKind.WORKER, JobActorKind.SYSTEM}),
+        "14",
+    ),
+    Edge(
+        Transition.CANCEL,
+        JobStatus.IN_PROGRESS.value,
+        CANCELLED,
+        frozenset({JobActorKind.EMPLOYER, JobActorKind.WORKER, JobActorKind.SYSTEM}),
+        "14",
+    ),
+)
+
 #: Every executable edge, in one place. ``edge_for`` resolves against this.
-ALL_EDGES: Final[tuple[Edge, ...]] = PROMPT_10_EDGES + PROMPT_12_EDGES
+ALL_EDGES: Final[tuple[Edge, ...]] = PROMPT_10_EDGES + PROMPT_12_EDGES + PROMPT_14_EDGES
 
 _BY_KEY: Final[dict[tuple[Transition, str | None, str], Edge]] = {
     (edge.transition, edge.from_status, edge.to_status): edge for edge in ALL_EDGES
@@ -148,23 +204,18 @@ _BY_KEY: Final[dict[tuple[Transition, str | None, str], Edge]] = {
 #: Part E2 edges owned by later prompts. Declared so refusals are explicit and
 #: greppable; nothing here is executable, scheduled or reported as successful.
 FUTURE_EDGES: Final[tuple[tuple[str, str, str], ...]] = (
-    (JobStatus.REQUEST_PENDING.value, JobStatus.ACCEPTED_AWAITING_FUNDING.value, "14"),
-    (JobStatus.ACCEPTED_AWAITING_FUNDING.value, JobStatus.BOOKED.value, "14"),
-    (JobStatus.ACCEPTED_AWAITING_FUNDING.value, OPEN, "14"),
     (JobStatus.BOOKED.value, JobStatus.IN_PROGRESS.value, "15/16"),
     (JobStatus.BOOKED.value, OPEN, "15"),
-    (JobStatus.BOOKED.value, CANCELLED, "14"),
     (JobStatus.IN_PROGRESS.value, JobStatus.COMPLETED.value, "15/16"),
     (JobStatus.IN_PROGRESS.value, JobStatus.DISPUTED.value, "17"),
     (JobStatus.BOOKED.value, JobStatus.DISPUTED.value, "17"),
     (JobStatus.DISPUTED.value, JobStatus.IN_PROGRESS.value, "17"),
     (JobStatus.DISPUTED.value, JobStatus.COMPLETED.value, "17"),
     (JobStatus.DISPUTED.value, CANCELLED, "17"),
-    (JobStatus.ACCEPTED_AWAITING_FUNDING.value, CANCELLED, "14"),
 )
 
 
-def edge_for(transition: Transition, current: str | None) -> Edge:
+def edge_for(transition: Transition, current: str | None, target: str | None = None) -> Edge:
     """Return the authorized edge, or refuse with a documented reason.
 
     The refusal distinguishes "this module never performs that transition"
@@ -175,8 +226,13 @@ def edge_for(transition: Transition, current: str | None) -> Edge:
     prompt instead of being silently reachable.
     """
     for candidate in ALL_EDGES:
-        if candidate.transition is transition and (
-            candidate.from_status == current or (candidate.from_status is None and current is None)
+        if (
+            candidate.transition is transition
+            and (target is None or candidate.to_status == target)
+            and (
+                candidate.from_status == current
+                or (candidate.from_status is None and current is None)
+            )
         ):
             return candidate
     future = next(
@@ -213,6 +269,9 @@ def _target_for(transition: Transition) -> str:
         Transition.REQUEST_CLOSE: OPEN,
         Transition.REQUEST_EXPIRE: EXPIRED,
         Transition.RECORD_ONLY_BOOK: JobStatus.BOOKED.value,
+        Transition.ESCROW_ACCEPT: JobStatus.ACCEPTED_AWAITING_FUNDING.value,
+        Transition.ESCROW_BOOK: JobStatus.BOOKED.value,
+        Transition.FUNDING_EXPIRE: OPEN,
     }[transition]
 
 
@@ -236,6 +295,7 @@ __all__ = [
     "OPEN",
     "PROMPT_10_EDGES",
     "PROMPT_12_EDGES",
+    "PROMPT_14_EDGES",
     "Edge",
     "JobActorKind",
     "Transition",

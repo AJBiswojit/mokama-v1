@@ -249,7 +249,8 @@ REGISTRY: Final[tuple[SettingDef, ...]] = (
         12,
         unit="hours",
         description=(
-            "Full refund is available for cancellations made before this many hours before start."
+            "Full refund is available only when more than this many hours remain before start; "
+            "at the boundary, late compensation applies."
         ),
         owner="14",
         minimum=0,
@@ -555,7 +556,10 @@ REGISTRY: Final[tuple[SettingDef, ...]] = (
         "HONOUR_EMPLOYER_LATE_CANCEL_DELTA",
         -3,
         unit="points",
-        description="Employer cancels within 12 hours of start after booking.",
+        description=(
+            "Employer cancels less than 12 hours before start after booking; "
+            "exactly 12 hours is not penalised."
+        ),
         owner="08",
         minimum=-100,
         maximum=100,

@@ -169,7 +169,7 @@ Accounts: `EMPLOYER_PAID_IN`, `ESCROW_HELD`, `WORKER_PAYABLE`, `WORKER_PAID_OUT`
 3. Employer disputes, funds freeze, admin favours worker, payout happens, honour changes only for the employer.
 4. Admin splits 70/30, both payouts happen once.
 5. Worker no-show, full refund, worker −8, job reopens.
-6. Employer cancels 20 hours before start: full refund. Cancels 5 hours before: 25% compensation, rest refunded.
+6. Employer cancels 20 hours before start: full refund. Cancels 5 hours before: 25% compensation, rest refunded. At 12h+1s: full refund/no Honour; exactly 12h: 25% compensation/no Honour; at 12h−1s: 25% compensation/employer −3 Honour.
 7. Duplicate `payment.captured` webhook processed once.
 8. Late payment after expiry is auto-refunded.
 9. Release call times out then succeeds on retry, no double payout.

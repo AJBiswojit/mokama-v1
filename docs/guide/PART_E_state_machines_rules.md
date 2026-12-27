@@ -111,7 +111,7 @@ Start at 50. Range 0 to 100. Labels: 85+ Excellent, 70-84 Good, 50-69 Average, 3
 | Worker cancels after booking | Worker | −6 |
 | Funded and approved on time | Employer | +3 |
 | Funding window missed | Employer | −2 |
-| Employer cancels within 12 hours of start (after booking) | Employer | −3 |
+| Employer cancels less than 12 hours before start (after booking; not at exactly 12 hours) | Employer | −3 |
 | Employer silent past the review window (auto-approve used) | Employer | −1 |
 | Dispute raised | Either | **0** (no penalty for raising) |
 | Dispute lost | Loser | −5 |
@@ -130,7 +130,7 @@ Start at 50. Range 0 to 100. Labels: 85+ Excellent, 70-84 Good, 50-69 Average, 3
 |---|---|
 | Employer cancels before the worker accepts | Nothing funded, no cost |
 | Employer cancels after funding, more than 12 hours before start | Full refund |
-| Employer cancels after funding, within 12 hours of start | Worker gets `CANCEL_LATE_COMP_PCT` (default 25%) of the first day's wage, rest refunded |
+| Employer cancels after funding, at or within 12 hours of start | Worker gets `CANCEL_LATE_COMP_PCT` (default 25%) of the first day's wage, rest refunded |
 | Employer cancels after the worker has arrived | Worker gets `CANCEL_AFTER_ARRIVAL_PCT` (default 50%) of that day's wage |
 | Worker cancels after booking | Pay earned wages; refund only unearned funds, reopen future unworked dates separately or cancel |
 | Worker no-show | Full refund of that day, job reopens or cancels (employer's choice) |
@@ -139,6 +139,8 @@ Start at 50. Range 0 to 100. Labels: 85+ Excellent, 70-84 Good, 50-69 Average, 3
 | Employer wants to pay less | Only through an accepted `wage_proposal` or a dispute decision |
 | Advance payment | Not in version 1. Escrow replaces the need for it. |
 | Partial completion of a multi-day job | Each day is its own tranche. Finished days are paid. Unfinished days are refunded. |
+
+Exactly 12 hours before start is in the E9 compensation window, but not in the E8 employer Honour window. The Honour penalty applies only when less than 12 hours remain; no penalty applies at equality.
 
 ## E10. Required fields before "submit for review"
 - **Worker:** name, date of birth (18+), primary trade, state/district/block, experience years, at least one verified phone, consent records (privacy notice and terms), language.

@@ -36,7 +36,7 @@ logger = get_logger(__name__)
 
 #: Prompt 01 remains the ancestor; Prompt 02 owns the current linear head.
 PROMPT_01_REVISION = "0001_idempotency_keys"
-HEAD_REVISION = "0005_payment_integrity"
+HEAD_REVISION = "0006_escrow_lifecycle"
 #: Prompt 01 alone owns this infrastructure table. Prompt 02 extends, never recreates it.
 PROMPT_01_TABLES = {"idempotency_keys", "alembic_version"}
 
@@ -293,6 +293,14 @@ def test_round_trip_is_idempotent(fresh_alembic_target: str) -> None:
     assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
     current = _alembic("current", database_url=fresh_alembic_target)
     assert HEAD_REVISION in _output(current)
+    prior = _alembic("downgrade", "0005_payment_integrity", database_url=fresh_alembic_target)
+    assert prior.returncode == 0, _output(prior)
+    assert "0005_payment_integrity" in _output(
+        _alembic("current", database_url=fresh_alembic_target)
+    )
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    assert _output(_alembic("heads", database_url=fresh_alembic_target)).count("(head)") == 1
+    assert _alembic("check", database_url=fresh_alembic_target).returncode == 0
 
 
 def test_no_pending_autogenerate_diff(alembic_target: str) -> None:
@@ -422,7 +430,7 @@ def test_scratch_table_detection_separates_leaks_from_schema() -> None:
 def test_prompt_02_extends_prompt_01_without_recreating_its_table(alembic_target: str) -> None:
     """Prompt 01's revision/table ownership stays stable as Prompt 02 advances."""
     assert PROMPT_01_REVISION == "0001_idempotency_keys"
-    assert HEAD_REVISION == "0005_payment_integrity"
+    assert HEAD_REVISION == "0006_escrow_lifecycle"
     assert "0006_auth_sessions" in _output(_alembic("history", database_url=alembic_target))
     assert {"idempotency_keys", "alembic_version"} == PROMPT_01_TABLES
 
@@ -1814,15 +1822,16 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
         # contract as job_status_events: read and insert only, never UPDATE.
         ("job_interest_events", p)
         for p in ("SELECT", "INSERT")
-    }, (
-        "only the narrow Prompt 05 recovery-evidence table and the Prompt 11 "
-        "append-only interest history get new runtime privileges"
+    } | {("payment_provider_attempts", p) for p in ("SELECT", "INSERT")}, (
+        "only recovery evidence, interest history and immutable payment attempts "
+        "get new runtime privileges"
     )
     assert after_downgrade == before, "downgrade must restore the 0004 grants exactly"
     assert not {priv for _, priv in at_head if priv == "TRUNCATE"}
     assert {t for t, p in before if p == "SELECT"} == (
-        {t for t, p in at_head if p == "SELECT"} - {"recovery_evidence", "job_interest_events"}
-    ), "existing table reads must be unchanged by 0005"
+        {t for t, p in at_head if p == "SELECT"}
+        - {"recovery_evidence", "job_interest_events", "payment_provider_attempts"}
+    ), "existing table reads must be unchanged by 0005/0006"
 
 
 _REPRESENTABLE_ROWS: tuple[str, ...] = (
@@ -3290,5 +3299,132 @@ async def test_payment_integrity_downgrade_refuses_populated_financial_identity(
                     "'public.payment_operations', 'UPDATE')"
                 )
             )
+    finally:
+        await engine.dispose()
+    await _prompt14_guarded_downgrade(fresh_alembic_target, ids)
+
+
+async def _prompt14_guarded_downgrade(database_url: str, ids: dict[str, uuid.UUID]) -> None:
+    engine = _scratch_engine(database_url)
+
+    def refused() -> None:
+        result = _run_alembic_downgrade(database_url, "0005_payment_integrity")
+        assert result.returncode != 0
+        assert "downgrade 0006 would discard Prompt 14 financial history" in _output(result)
+        assert HEAD_REVISION in _output(_alembic("current", database_url=database_url))
+
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text(
+                    "INSERT INTO payment_provider_attempts "
+                    "(operation_key, attempt_no, provider, request, outcome) "
+                    "VALUES ('guard', 1, 'mock', '{}'::jsonb, 'accepted')"
+                )
+            )
+        refused()
+        async with engine.begin() as connection:
+            await connection.execute(text("TRUNCATE payment_provider_attempts"))
+            await connection.execute(
+                text("UPDATE escrow_tranches SET occurrence_key='guard' WHERE id=:id"),
+                {"id": ids["tranche_id"]},
+            )
+        refused()
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("UPDATE escrow_tranches SET occurrence_key=NULL WHERE id=:id"),
+                {"id": ids["tranche_id"]},
+            )
+            await connection.execute(
+                text(
+                    "INSERT INTO payment_events (provider, provider_event_id, event_type, payload, "
+                    "signature_valid, fencing_token) VALUES "
+                    "('mock', 'guard', 'mock.notice', '{}'::jsonb, true, 1)"
+                )
+            )
+        refused()
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("UPDATE payment_events SET fencing_token=0 WHERE provider_event_id='guard'")
+            )
+            admin_id = uuid.uuid4()
+            await connection.execute(
+                text(
+                    "INSERT INTO admin_users (id, email, full_name, password_hash, role) "
+                    "VALUES (:id, :email, 'Guard', 'x', 'super_admin')"
+                ),
+                {"id": admin_id, "email": f"{admin_id}@example.test"},
+            )
+            await connection.execute(
+                text(
+                    "INSERT INTO admin_action_approvals (operation_type, target_type, target_id, "
+                    "maker_admin_id, expires_at, reason, request_hash, related_assignment_id) "
+                    "VALUES ('guard', 'escrow_tranche', :tranche, :admin, "
+                    "now()+interval '1 hour', 'guard', :hash, :assignment)"
+                ),
+                {
+                    "tranche": ids["tranche_id"],
+                    "admin": admin_id,
+                    "hash": "a" * 64,
+                    "assignment": ids["assignment_id"],
+                },
+            )
+        refused()
+        async with engine.begin() as connection:
+            await connection.execute(text("DELETE FROM admin_action_approvals"))
+            for phase in ("P2", "P3"):
+                await connection.execute(
+                    text(
+                        "INSERT INTO ledger_groups (tranche_id, assignment_id, operation_id, "
+                        "operation_event_key, phase, reason) VALUES "
+                        "(:tranche, :assignment, :operation, :key, :phase, 'guard')"
+                    ),
+                    {
+                        "tranche": ids["tranche_id"],
+                        "assignment": ids["assignment_id"],
+                        "operation": ids["operation_id"],
+                        "key": f"guard-{phase}",
+                        "phase": phase,
+                    },
+                )
+        refused()
+        async with engine.begin() as connection:
+            await connection.execute(text("TRUNCATE ledger_entries, ledger_groups"))
+            order = uuid.uuid4()
+            capture = uuid.uuid4()
+            await connection.execute(
+                text(
+                    "INSERT INTO funding_orders (id, tranche_id, assignment_id, provider, "
+                    "attempt_no, expected_paise, expires_at) VALUES "
+                    "(:id, :tranche, :assignment, 'mock', 1, 1, now()+interval '1 hour')"
+                ),
+                {"id": order, "tranche": ids["tranche_id"], "assignment": ids["assignment_id"]},
+            )
+            await connection.execute(
+                text(
+                    "INSERT INTO payment_captures (id, funding_order_id, tranche_id, "
+                    "assignment_id, provider, provider_payment_id, actual_paise) VALUES "
+                    "(:id, :order, :tranche, :assignment, 'mock', 'guard', 1)"
+                ),
+                {
+                    "id": capture,
+                    "order": order,
+                    "tranche": ids["tranche_id"],
+                    "assignment": ids["assignment_id"],
+                },
+            )
+            await connection.execute(
+                text(
+                    "INSERT INTO ledger_groups (tranche_id, assignment_id, capture_id, "
+                    "operation_event_key, phase, reason) VALUES "
+                    "(:tranche, :assignment, :capture, 'guard-P5', 'P5', 'guard')"
+                ),
+                {
+                    "tranche": ids["tranche_id"],
+                    "assignment": ids["assignment_id"],
+                    "capture": capture,
+                },
+            )
+        refused()
     finally:
         await engine.dispose()

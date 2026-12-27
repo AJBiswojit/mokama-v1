@@ -162,13 +162,13 @@ async def _ledger_findings(
                 LedgerEntry.tranche_id.label("tranche_id"),
                 (
                     func.coalesce(
-                        func.sum(LedgerEntry.amount_paise).filter(LedgerEntry.direction == "debit"),
-                        0,
-                    )
-                    - func.coalesce(
                         func.sum(LedgerEntry.amount_paise).filter(
                             LedgerEntry.direction == "credit"
                         ),
+                        0,
+                    )
+                    - func.coalesce(
+                        func.sum(LedgerEntry.amount_paise).filter(LedgerEntry.direction == "debit"),
                         0,
                     )
                 ).label("held"),
@@ -711,6 +711,45 @@ def production_registry() -> HandlerRegistry:
             description="Expire a pending RECORD_ONLY declaration at its immutable deadline",
         )
     )
+    from app.modules.payments.handlers import (
+        funding_reminder,
+        funding_window_expire,
+        hold_warning,
+        order_expire,
+        rolling,
+        stuck,
+    )
+    from app.modules.payments.reconciliation import reconcile
+
+    for action_type, handler in {
+        "FUNDING_WINDOW_EXPIRE": funding_window_expire,
+        "FUNDING_REMINDER": funding_reminder,
+        "TRANCHE_FUNDING_EXPIRE": order_expire,
+        "HOLD_EXPIRY_WARNING": hold_warning,
+        "TRANCHE_STUCK_CHECK": stuck,
+        "NEXT_DAY_FUNDING_REMINDER_18": rolling,
+        "NEXT_DAY_FUNDING_REMINDER_1930": rolling,
+        "NEXT_DAY_FUNDING_EXPIRE": rolling,
+        "UNFUNDED_JOB_CANCEL": rolling,
+    }.items():
+        registry.register(
+            Handler(
+                action_type=action_type,
+                mode=HandlerMode.TRANSACTIONAL,
+                run=handler,
+                description="Prompt 14 fenced escrow lifecycle",
+            )
+        )
+    for action_type in ("RECONCILE", "PROVIDER_RECONCILE"):
+        registry.register(
+            Handler(
+                action_type=action_type,
+                mode=HandlerMode.SELF_MANAGED,
+                run=reconcile,
+                description="Prompt 14 provider transaction reconciliation",
+            )
+        )
+
     from app.modules.scheduler.manifest import ALIAS_TO_CANONICAL
 
     registered = registry.action_types()

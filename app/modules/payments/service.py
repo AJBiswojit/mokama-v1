@@ -1,8 +1,7 @@
-"""Payment infrastructure primitives and RECORD_ONLY declarations (Prompt 13).
+"""Payment infrastructure, signed ingress and RECORD_ONLY declarations.
 
-This module deliberately does not activate ESCROW funding or move real money.
-All external-provider operations require durable identities and remain pending
-until a workflow owned by the appropriate prompt supplies authoritative proof.
+Synthetic ESCROW workflow I/O is dispatched by the outbox; real providers are
+not enabled. RECORD_ONLY never asserts provider settlement or moves money.
 """
 
 from __future__ import annotations
@@ -38,6 +37,17 @@ from app.modules.scheduler import service as scheduler
 WEBHOOK_MAX_BYTES = 256 * 1024
 WEBHOOK_FRESHNESS_SECONDS = 300
 WEBHOOK_DOMAIN = b"mokama.mock-payment-webhook.v1\n"
+ECONOMIC_EVENTS = frozenset(
+    {
+        "payment.captured",
+        "payment.failed",
+        "release.settled",
+        "release.failed",
+        "release.allocated",
+        "refund.processed",
+        "refund.failed",
+    }
+)
 
 
 def _outbox(
@@ -189,9 +199,13 @@ def _event_payload(value: Any) -> dict[str, Any]:
         "event_id",
         "event_type",
         "provider_reference",
+        "payment_id",
+        "order_id",
         "operation_key",
+        "provider_account_id",
         "occurred_at",
         "amount_paise",
+        "gateway_fee_paise",
         "currency",
         "status",
     }
@@ -204,9 +218,22 @@ def _event_payload(value: Any) -> dict[str, Any]:
     amount = value.get("amount_paise")
     if amount is not None and (type(amount) is not int or amount <= 0):
         raise ValidationFailed(details={"reason": "webhook_amount_invalid"})
+    fee = value.get("gateway_fee_paise")
+    if "gateway_fee_paise" in value and (
+        value["event_type"] != "payment.captured" or type(fee) is not int or fee < 0
+    ):
+        raise ValidationFailed(details={"reason": "webhook_gateway_fee_invalid"})
     if value.get("currency", "INR") != "INR":
         raise ValidationFailed(details={"reason": "webhook_currency_invalid"})
-    for key in ("provider_reference", "operation_key", "occurred_at", "status"):
+    for key in (
+        "provider_reference",
+        "payment_id",
+        "order_id",
+        "operation_key",
+        "provider_account_id",
+        "occurred_at",
+        "status",
+    ):
         item = value.get(key)
         if item is not None and (not isinstance(item, str) or len(item) > 255):
             raise ValidationFailed(details={"reason": "webhook_field_invalid"})
@@ -271,6 +298,17 @@ async def receive_webhook(
             await uow.session.execute(statement.returning(PaymentEvent.id))
         ).scalar_one_or_none()
         if inserted is not None:
+            if payload["event_type"] in ECONOMIC_EVENTS:
+                uow.session.raw.add(
+                    OutboxEvent(
+                        event_key=f"webhook:{inserted}",
+                        event_type="escrow.webhook",
+                        aggregate_type="payment_event",
+                        aggregate_id=inserted,
+                        payload={"event_id": str(inserted)},
+                        next_attempt_at=clock.now(),
+                    )
+                )
             result = {"accepted": True, "duplicate": False}
         else:
             existing = await uow.session.scalar(
@@ -296,6 +334,19 @@ async def receive_webhook(
                 )
                 result = {"accepted": True, "duplicate": False, "conflict": True}
             else:
+                if payload["event_type"] in ECONOMIC_EVENTS and existing.status not in {
+                    "processed",
+                    "ignored",
+                }:
+                    outbox = await uow.session.scalar(
+                        select(OutboxEvent).where(OutboxEvent.event_key == f"webhook:{existing.id}")
+                    )
+                    if outbox is not None and outbox.status in {"failed", "processed"}:
+                        outbox.status = "pending"
+                        outbox.attempts = 0
+                        outbox.next_attempt_at = clock.now()
+                        outbox.lease_token = None
+                        outbox.lease_expires_at = None
                 result = {"accepted": True, "duplicate": True}
     return result
 

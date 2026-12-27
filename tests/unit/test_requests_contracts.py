@@ -124,10 +124,11 @@ def test_prompt_12_job_edges_are_the_approved_set() -> None:
 
 
 def test_funding_transition_stays_owned_by_prompt_14() -> None:
+    """Preserve the baseline node ID while asserting Prompt 14 now implements it."""
     future = set(FUTURE_EDGES)
-    assert ("REQUEST_PENDING", "ACCEPTED_AWAITING_FUNDING", "14") in future
-    implemented = {(edge.from_status, edge.to_status) for edge in ALL_EDGES}
-    assert ("REQUEST_PENDING", "ACCEPTED_AWAITING_FUNDING") not in implemented
+    assert ("REQUEST_PENDING", "ACCEPTED_AWAITING_FUNDING", "14") not in future
+    implemented = {(edge.from_status, edge.to_status, edge.owner_prompt) for edge in ALL_EDGES}
+    assert ("REQUEST_PENDING", "ACCEPTED_AWAITING_FUNDING", "14") in implemented
 
 
 def test_only_the_record_only_assignment_edge_exists() -> None:

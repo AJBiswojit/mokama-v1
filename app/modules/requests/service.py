@@ -251,11 +251,13 @@ class RequestService:
         settings_reader: SettingsReader,
         *,
         deployment_payment_mode: str,
+        mock_allowed: bool = False,
     ) -> None:
         self.sessions = sessions
         self.clock = clock
         self.settings = settings_reader
         self.deployment_payment_mode = deployment_payment_mode
+        self.mock_allowed = mock_allowed
 
     # -- settings ---------------------------------------------------------
     async def _request_ttl(self) -> int:
@@ -424,8 +426,25 @@ class RequestService:
         # 6. Persist the offer with its immutable terms; the job moves to
         #    REQUEST_PENDING in the same transaction.
         payment_mode = offered_payment_mode(self.deployment_payment_mode)
+        financial = None
+        if payment_mode == PaymentMode.ESCROW.value:
+            from app.modules.payments.policy import financial_terms
+
+            if not self.mock_allowed:
+                raise self._escrow_unavailable()
+            financial = await financial_terms(
+                self.settings,
+                requested_plan=job.funding_plan,
+                job_type=job.job_type,
+                days=int(job.days_count or 1),
+                mock=True,
+            )
         snapshot = offers.offer_snapshot(
-            job=job, worker_id=worker_user_id, payment_mode=payment_mode, now=now
+            job=job,
+            worker_id=worker_user_id,
+            payment_mode=payment_mode,
+            now=now,
+            financial=financial,
         )
         request = JobRequest(
             id=uuid.uuid4(),
@@ -590,7 +609,13 @@ class RequestService:
         # 6. Payment-mode contract. The offered mode is authoritative and immutable.
         mode = request.payment_mode
         if mode == PaymentMode.ESCROW.value:
-            raise self._escrow_unavailable()
+            from app.modules.payments.policy import funding_deadline, validate_terms
+
+            if not self.mock_allowed or self.deployment_payment_mode != PaymentMode.ESCROW.value:
+                raise self._escrow_unavailable()
+            validate_terms(request.offer_snapshot)
+            if funding_deadline(now, offers.first_shift_start(job), request.offer_snapshot) <= now:
+                raise RequestConflict(details={"reason": "no_feasible_funding_window"})
         # 7. Overlap advisory; the exclusion constraint remains authoritative.
         slots = offers.shift_slots(job)
         if await repo.worker_overlap_exists(session, worker_id=principal.user_id, slots=slots):
@@ -613,21 +638,26 @@ class RequestService:
             job_id=job.id,
             employer_id=job.employer_id,
             worker_id=principal.user_id,
-            status="booked",
+            status="accepted_awaiting_funding" if mode == PaymentMode.ESCROW.value else "booked",
             payment_mode=mode,
-            provider=None,
+            provider="mock" if mode == PaymentMode.ESCROW.value else None,
             terms_snapshot=snapshot,
             snapshot_version=offers.SNAPSHOT_VERSION,
             accepted_at=accepted_at,
             # RECORD_ONLY has no funding window; the deadline is the work start it
             # commits to, expressed as an exact instant (never a fake timer).
-            booking_deadline=slots[-1][1],
+            booking_deadline=funding_deadline(now, slots[0][0], snapshot)
+            if mode == PaymentMode.ESCROW.value
+            else slots[-1][1],
             created_at=now,
             updated_at=now,
         )
         await session.flush()
         await repo.add_assignment(session, assignment)
         await session.flush()
+        from app.modules.work.bootstrap import bootstrap
+
+        await bootstrap(session, job=job, assignment=assignment, now=now)
 
         for index, (start, end) in enumerate(slots):
             reservation = BookingReservation(
@@ -650,18 +680,22 @@ class RequestService:
         request.updated_at = now
 
         previous_job_status = job.status
-        job.status = "BOOKED"
+        job.status = "ACCEPTED_AWAITING_FUNDING" if mode == PaymentMode.ESCROW.value else "BOOKED"
         job.version = int(job.version) + 1
         job.updated_at = now
         await session.flush()
         await self._record_job_transition(
             session,
             job=job,
-            transition=Transition.RECORD_ONLY_BOOK,
-            actor_kind=JobActorKind.EMPLOYER,
-            actor_id=job.employer_id,
+            transition=Transition.ESCROW_ACCEPT
+            if mode == PaymentMode.ESCROW.value
+            else Transition.RECORD_ONLY_BOOK,
+            actor_kind=JobActorKind.WORKER
+            if mode == PaymentMode.ESCROW.value
+            else JobActorKind.EMPLOYER,
+            actor_id=principal.user_id if mode == PaymentMode.ESCROW.value else job.employer_id,
             discriminator=f"request:{request.id}",
-            reason="job.booked",
+            reason="job.awaiting_funding" if mode == PaymentMode.ESCROW.value else "job.booked",
             meta={
                 "request_id": str(request.id),
                 "assignment_id": str(assignment.id),
@@ -675,6 +709,10 @@ class RequestService:
         await self._cancel_expiry(
             session, request_id=request.id, now=now, reason="request_accepted"
         )
+        if mode == PaymentMode.ESCROW.value:
+            from app.modules.payments.funding import schedule_window
+
+            await schedule_window(session, assignment=assignment, now=now)
         await self._refresh_response_stats(session, profile=profile, worker_id=principal.user_id)
 
         # 10. Honour: RECORD_ONLY fast-accept is producible now (D-12-11); ESCROW

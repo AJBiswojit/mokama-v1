@@ -113,6 +113,29 @@ class EscrowTranche(UUIDPrimaryKey, Timestamped, Base):
         enum_check(PaymentMode, column="payment_mode", name="payment_mode_valid"),
         enum_check(TrancheKind, column="kind", name="kind_valid"),
         enum_check(TrancheStatus, column="status", name="status_valid"),
+        Index(
+            "uq_escrow_base_day",
+            "assignment_id",
+            "work_day_id",
+            "kind",
+            unique=True,
+            postgresql_where=text("kind = 'day'"),
+        ),
+        Index(
+            "uq_escrow_base_hourly",
+            "assignment_id",
+            "session_id",
+            "kind",
+            unique=True,
+            postgresql_where=text("kind = 'hourly'"),
+        ),
+        Index(
+            "uq_escrow_occurrence",
+            "assignment_id",
+            "occurrence_key",
+            unique=True,
+            postgresql_where=text("occurrence_key IS NOT NULL"),
+        ),
         Index("ix_escrow_tranches_assignment", "assignment_id"),
         Index("ix_escrow_tranches_status_hold", "status", "hold_until"),
         Index("ix_escrow_tranches_funding_deadline", "funding_deadline"),
@@ -123,6 +146,7 @@ class EscrowTranche(UUIDPrimaryKey, Timestamped, Base):
     work_day_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
     session_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
     kind: Mapped[str] = mapped_column(String(24), nullable=False)
+    occurrence_key: Mapped[str | None] = mapped_column(String(160), nullable=True)
     amount_paise: Mapped[int] = mapped_column(BigInteger, nullable=False)
     platform_fee_paise: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
     gateway_fee_paise: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
@@ -314,14 +338,22 @@ class LedgerGroup(UUIDPrimaryKey, CreatedAt, Base):
         Index(
             "uq_ledger_groups_capture",
             "capture_id",
+            "phase",
             unique=True,
             postgresql_where=text("capture_id IS NOT NULL"),
         ),
         Index(
-            "uq_ledger_groups_operation",
+            "uq_ledger_groups_operation_phase",
             "operation_id",
+            "phase",
             unique=True,
             postgresql_where=text("operation_id IS NOT NULL"),
+        ),
+        CheckConstraint("phase IN ('legacy','P1','P2','P3','P4','P5')", name="phase_valid"),
+        CheckConstraint(
+            "phase = 'legacy' OR (phase IN ('P1','P5') AND capture_id IS NOT NULL) "
+            "OR (phase IN ('P2','P3','P4') AND operation_id IS NOT NULL)",
+            name="phase_source_valid",
         ),
     )
 
@@ -330,6 +362,7 @@ class LedgerGroup(UUIDPrimaryKey, CreatedAt, Base):
     capture_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
     operation_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
     operation_event_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    phase: Mapped[str] = mapped_column(String(16), nullable=False, server_default="legacy")
     currency: Mapped[str] = mapped_column(String(3), nullable=False, server_default="INR")
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="draft")
@@ -386,6 +419,7 @@ class PaymentEvent(UUIDPrimaryKey, Timestamped, Base):
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     lease_token: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
     lease_expires_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    fencing_token: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     next_attempt_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
 
@@ -411,6 +445,23 @@ class ProviderCall(UUIDPrimaryKey, Timestamped, Base):
     status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="pending")
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     next_retry_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+
+
+class PaymentProviderAttempt(UUIDPrimaryKey, CreatedAt, Base):
+    __tablename__ = "payment_provider_attempts"
+    __table_args__ = (
+        UniqueConstraint("operation_key", "attempt_no", name="uq_payment_attempt_key"),
+        CheckConstraint("attempt_no > 0", name="attempt_positive"),
+        enum_check(PaymentProvider, column="provider", name="provider_valid"),
+        Index("ix_payment_attempt_reference", "provider", "provider_reference"),
+    )
+
+    operation_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    attempt_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    provider: Mapped[str] = mapped_column(String(24), nullable=False)
+    request: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    provider_reference: Mapped[str | None] = mapped_column(String(200), nullable=True)
 
 
 class ReconciliationRun(UUIDPrimaryKey, CreatedAt, Base):
