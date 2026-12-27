@@ -509,6 +509,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "hourly session still open after reminder",
         "support queue escalation",
         "admin alert + audit",
+        readiness="implemented",
     ),
     _business(
         "NEXT_DAY_FUNDING_REMINDER_18",

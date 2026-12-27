@@ -24,6 +24,7 @@ from app.modules.work.schemas import (
     ArriveRequest,
     EarlyFinishRequestCreate,
     HourlyApproveRequest,
+    HourlyWageProposalCreate,
     MarkAbsentRequest,
     NoShowDecisionRequest,
     ReportNoShowRequest,
@@ -621,6 +622,86 @@ async def session_approve(
             now=request.app.state.clock.now(),
             approved_minutes=body.approved_minutes,
             bonus_paise=body.bonus_paise,
+        ),
+    )
+
+
+@router.post("/sessions/{session_id}/wage-proposals")
+async def session_create_wage_proposal(
+    session_id: uuid.UUID,
+    body: HourlyWageProposalCreate,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    _require_role(current, "employer")
+    user_id = _principal(current)
+    now = request.app.state.clock.now()
+    return await _mutate(
+        request,
+        user_id=user_id,
+        key=idempotency_key,
+        route="work.hourly_wage_proposal_create",
+        body={"session_id": str(session_id), **body.model_dump(mode="json")},
+        status_code=201,
+        work=lambda session: hourly_lifecycle.propose_wage_adjustment(
+            session,
+            session_id=session_id,
+            actor_id=user_id,
+            kind=body.kind,
+            proposed_minutes=body.proposed_minutes,
+            amount_paise=body.amount_paise,
+            reason=body.reason,
+            expires_at=now + dt.timedelta(hours=12),
+            now=now,
+        ),
+    )
+
+
+@router.post("/sessions/wage-proposals/{proposal_id}/accept")
+async def session_accept_wage_proposal(
+    proposal_id: uuid.UUID,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    user_id = _principal(current)
+    return await _mutate(
+        request,
+        user_id=user_id,
+        key=idempotency_key,
+        route="work.hourly_wage_proposal_accept",
+        body={"proposal_id": str(proposal_id), "accept": True},
+        work=lambda session: hourly_lifecycle.respond_wage_proposal(
+            session,
+            proposal_id=proposal_id,
+            actor_id=user_id,
+            accept=True,
+            now=request.app.state.clock.now(),
+        ),
+    )
+
+
+@router.post("/sessions/wage-proposals/{proposal_id}/reject")
+async def session_reject_wage_proposal(
+    proposal_id: uuid.UUID,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    user_id = _principal(current)
+    return await _mutate(
+        request,
+        user_id=user_id,
+        key=idempotency_key,
+        route="work.hourly_wage_proposal_reject",
+        body={"proposal_id": str(proposal_id), "accept": False},
+        work=lambda session: hourly_lifecycle.respond_wage_proposal(
+            session,
+            proposal_id=proposal_id,
+            actor_id=user_id,
+            accept=False,
+            now=request.app.state.clock.now(),
         ),
     )
 

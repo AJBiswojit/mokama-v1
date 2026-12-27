@@ -30,8 +30,8 @@ from app.modules.honour.events import (
 from app.modules.payments.funding import admin_alert
 from app.modules.reference.settings_registry import BY_KEY
 from app.modules.scheduler.contracts import HandlerContext, HandlerResult
-from app.modules.work import lifecycle
-from app.modules.work.repository import lock_proposal_chain, lock_work_chain
+from app.modules.work import hourly_lifecycle, lifecycle
+from app.modules.work.repository import lock_hourly_chain, lock_proposal_chain, lock_work_chain
 from app.modules.work.state import PRE_FINISH_DAY_STATES
 
 _OPEN_DISPUTE_STATUSES: tuple[str, ...] = ("OPEN", "AWAITING_RESPONSE", "UNDER_REVIEW", "ESCALATED")
@@ -461,12 +461,63 @@ async def external_payment_escalate(ctx: HandlerContext) -> HandlerResult:
     return ctx.done(escalated=True)
 
 
+async def hourly_clock_out_reminder(ctx: HandlerContext) -> HandlerResult:
+    session_id = ctx.entity_id
+    if session_id is None:
+        return ctx.noop("missing_entity")
+    try:
+        _job, _assignment, hourly = await lock_hourly_chain(ctx.session, session_id)
+    except NotFound:
+        return ctx.noop("session_missing")
+    await ctx.fence()
+    now = ctx.clock.now()
+    if hourly.status != "CLOCKED_IN" or hourly.clock_out_at is not None:
+        return ctx.noop("state_moved_on")
+    if now < hourly.scheduled_end_at:
+        return ctx.noop("deadline_not_reached")
+    await hourly_lifecycle.clock_out_reminder(ctx.session, session_id=session_id, now=now)
+    await _audit(ctx.session, "work.hourly_clock_out_reminder", session_id)
+    return ctx.done(reminded=True)
+
+
+async def hourly_clock_out_overdue(ctx: HandlerContext) -> HandlerResult:
+    session_id = ctx.entity_id
+    if session_id is None:
+        return ctx.noop("missing_entity")
+    try:
+        _job, assignment, hourly = await lock_hourly_chain(ctx.session, session_id)
+    except NotFound:
+        return ctx.noop("session_missing")
+    await ctx.fence()
+    now = ctx.clock.now()
+    if hourly.status != "CLOCKED_IN" or hourly.clock_out_at is not None:
+        return ctx.noop("state_moved_on")
+    if now < hourly.scheduled_end_at + dt.timedelta(hours=24):
+        return ctx.noop("deadline_not_reached")
+    await hourly_lifecycle.clock_out_overdue(ctx.session, session_id=session_id, now=now)
+    await admin_alert(
+        ctx.session,
+        event="hourly_clock_out_overdue",
+        entity_id=session_id,
+        now=now,
+        details={
+            "code": "hourly_clock_out_overdue",
+            "assignment_id": str(assignment.id),
+            "worker_id": str(assignment.worker_id),
+        },
+    )
+    await _audit(ctx.session, "work.hourly_clock_out_overdue", session_id)
+    return ctx.done(escalated=True)
+
+
 __all__ = [
     "approval_reminder",
     "arrival_auto_confirm",
     "auto_approve",
     "external_payment_escalate",
     "external_payment_reminder",
+    "hourly_clock_out_overdue",
+    "hourly_clock_out_reminder",
     "no_show_decision_expire",
     "no_show_declare",
     "no_show_reminder",
