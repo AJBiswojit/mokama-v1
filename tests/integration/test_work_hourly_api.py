@@ -14,6 +14,7 @@ from typing import Any, cast
 import pytest
 from app.core.uow import UnitOfWork
 from app.db.models.identity import AuthSession
+from app.db.models.payments import EscrowTranche, ExternalPaymentRecord
 from app.db.models.reference import Setting
 from app.db.models.work import HourlySession
 from app.main import create_app
@@ -406,3 +407,109 @@ async def test_hourly_http_proposals_additional_work_and_corrections(
         assert reduced.status_code == 200, reduced.text
         assert reduced.json()["approved_minutes"] == 60
         assert reduced.json()["final_amount_paise"] == 10_000
+
+
+async def test_record_only_hourly_obligation_and_receipt_over_http(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_settings: Any
+) -> None:
+    """§6 over authenticated routes: RECORD_ONLY obligation + confirmed receipt.
+
+    No ESCROW order, tranche, capture or provider call exists at any point; the
+    obligation is created by approval and settled only by the counterparty's
+    confirmation.
+    """
+    await run_seed(sessionmaker)
+    employer, worker, _job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="RECORD_ONLY", fund=False
+    )
+    settings = app_settings(test_settings)
+    app = create_app(settings, clock=frozen_clock)
+    employer_session = await _auth_session(sessionmaker, employer)
+    worker_session = await _auth_session(sessionmaker, worker)
+
+    def employer_hdr() -> dict[str, str]:
+        return _hdr(settings, frozen_clock, employer, employer_session)
+
+    def worker_hdr() -> dict[str, str]:
+        return _hdr(settings, frozen_clock, worker, worker_session)
+
+    async with app.router.lifespan_context(app), client_for(app) as client:
+        frozen_clock.set(START)
+        clock_in = await client.post(
+            f"/api/v1/sessions/{session_id}/clock-in",
+            json={},
+            headers={**worker_hdr(), "Idempotency-Key": "hourly-ro-clock-in-0001"},
+        )
+        assert clock_in.status_code == 200, clock_in.text
+        assert (
+            await client.post(
+                f"/api/v1/sessions/{session_id}/confirm-clock-in",
+                json={},
+                headers={**employer_hdr(), "Idempotency-Key": "hourly-ro-confirm-0001"},
+            )
+        ).status_code == 200
+        frozen_clock.set(START + dt.timedelta(minutes=90))
+        assert (
+            await client.post(
+                f"/api/v1/sessions/{session_id}/clock-out",
+                json={},
+                headers={**worker_hdr(), "Idempotency-Key": "hourly-ro-clock-out-0001"},
+            )
+        ).status_code == 200
+        approved = await client.post(
+            f"/api/v1/sessions/{session_id}/approve",
+            json={},
+            headers={**employer_hdr(), "Idempotency-Key": "hourly-ro-approve-0001"},
+        )
+        assert approved.status_code == 200, approved.text
+        assert approved.json()["payment_state"] == "DUE"
+        assert approved.json()["final_amount_paise"] == 15_000
+
+        declared = await client.post(
+            f"/api/v1/sessions/{session_id}/external-payments",
+            json={"amount_paise": 15_000, "method": "CASH", "masked_reference": "**cash"},
+            headers={**employer_hdr(), "Idempotency-Key": "hourly-ro-declare-0001"},
+        )
+        assert declared.status_code == 201, declared.text
+        declaration_id = declared.json()["id"]
+        # The declarer cannot confirm their own receipt.
+        assert (
+            await client.post(
+                f"/api/v1/external-payments/{declaration_id}/confirm",
+                json={},
+                headers={**employer_hdr(), "Idempotency-Key": "hourly-ro-self-confirm-01"},
+            )
+        ).status_code in {403, 409}
+        confirmed = await client.post(
+            f"/api/v1/external-payments/{declaration_id}/confirm",
+            json={},
+            headers={**worker_hdr(), "Idempotency-Key": "hourly-ro-receipt-confirm-1"},
+        )
+        assert confirmed.status_code == 200, confirmed.text
+        detail = await client.get(f"/api/v1/sessions/{session_id}", headers=worker_hdr())
+        assert detail.json()["status"] == "PAID"
+        assert detail.json()["payment_state"] == "SETTLED"
+        replay = await client.post(
+            f"/api/v1/external-payments/{declaration_id}/confirm",
+            json={},
+            headers={**worker_hdr(), "Idempotency-Key": "hourly-ro-receipt-confirm-1"},
+        )
+        assert replay.status_code == 200  # idempotent replay of the same key
+
+    async with UnitOfWork(sessionmaker) as uow:
+        job = await uow.session.scalar(
+            select(ExternalPaymentRecord).where(ExternalPaymentRecord.session_id == session_id)
+        )
+        assert job is not None
+        assert job.state == "SETTLED" and job.confirmed_total_paise == 15_000
+        assert job.balance_paise == 0
+        tranches = (
+            (
+                await uow.session.execute(
+                    select(EscrowTranche).where(EscrowTranche.session_id == session_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert tranches == []
