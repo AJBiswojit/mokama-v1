@@ -21,14 +21,29 @@ from app.db.models.disputes import Dispute, DisputeAllocation, DisputeEvidence
 from app.db.models.identity import AdminUser, AuthSession, File, User
 from app.db.models.jobs import BookingAssignment
 from app.db.models.payments import EscrowTranche, ExternalPaymentRecord, PaymentOperation
-from app.db.models.trust_ops import AuditLog, HonourEvent
+from app.db.models.trust_ops import (
+    AuditLog,
+    HonourEvent,
+    Notification,
+    OutboxEvent,
+    ScheduledAction,
+)
 from app.db.models.work import HourlySession, WorkDay
 from app.main import create_app
+from app.modules.admin_auth.credentials import HashSlots
+from app.modules.admin_auth.service import AdminAuth
 from app.modules.disputes import service as disputes
+from app.modules.disputes.handlers import dispute_overdue_digest
+from app.modules.notifications.catalogue import render_template
 from app.modules.payments import service as pay_service
 from app.modules.payments import settlement
 from app.modules.payments.schemas import ExternalDeclarationCreate
 from app.modules.reference.seed import run_seed
+from app.modules.scheduler import service as scheduler_service
+from app.modules.scheduler.handlers import production_registry
+from app.modules.scheduler.recurrence import BUSINESS_TZ, occurrence_entity_id
+from app.workers.outbox_publisher import OutboxPublisher
+from app.workers.scheduler_loop import SchedulerEngine
 from sqlalchemy import select, text
 
 from tests.integration.jobs_support import app_settings, client_for
@@ -48,8 +63,10 @@ from tests.integration.test_disputes import (
     daily_booking,
     hourly_booking,
 )
+from tests.integration.test_disputes_admin import _audit_rows, _run_handler
 from tests.integration.test_escrow_lifecycle import settings_for
 from tests.integration.test_honour_engine import add_assignment, add_workday
+from tests.integration.test_scheduler_runtime_permissions import _FakeRedis
 from tests.integration.test_work_hourly_cancellation_policy import (
     _clock_out,
     _record_of,
@@ -2505,3 +2522,401 @@ async def test_honour_decision_replay_never_double_applies(
     assert replay["fault_finding"] == "fault"
     assert await _scores(sessionmaker, ids["worker"], ids["employer"]) == (52, 45)
     assert len(await _honour_events(sessionmaker)) == 2
+
+
+# ---------------------------------------------------------------------------
+# §12 scheduler timers, durable admin alerts and outbox localization.
+# Direct-handler timer tests already exist in test_disputes_admin.py; here
+# the real SchedulerEngine drives the production registry under FrozenClock
+# at exact deadlines, the alerts endpoint is proven over HTTP, and dispute
+# outbox events are materialized localized through OutboxPublisher.
+# ---------------------------------------------------------------------------
+
+
+async def _scheduled_action(
+    sessionmaker: Any, action_type: str, entity_id: uuid.UUID
+) -> ScheduledAction:
+    async with UnitOfWork(sessionmaker) as uow:
+        rows = list(
+            (
+                await uow.session.execute(
+                    select(ScheduledAction).where(
+                        ScheduledAction.action_type == action_type,
+                        ScheduledAction.entity_id == entity_id,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert len(rows) == 1
+    row: ScheduledAction = rows[0]
+    return row
+
+
+async def _alert_kinds(sessionmaker: Any) -> dict[str, list[dict[str, Any]]]:
+    by_kind: dict[str, list[dict[str, Any]]] = {}
+    for row in await _audit_rows(sessionmaker, "dispute.admin_alert"):
+        after = dict(row.after or {})
+        by_kind.setdefault(str(after.get("kind")), []).append(after)
+    return by_kind
+
+
+def _dispute_engine(sessionmaker: Any, test_settings: Any, frozen_clock: Any) -> SchedulerEngine:
+    return SchedulerEngine(
+        sessionmaker,
+        test_settings,
+        frozen_clock,
+        _FakeRedis(),  # type: ignore[arg-type]
+        production_registry(),
+    )
+
+
+async def test_scheduler_engine_dispute_timers_at_exact_deadlines(
+    sessionmaker: Any, truncate_tables: None, test_settings: Any, frozen_clock: Any
+) -> None:
+    moderator = await _admin(sessionmaker)
+    super_admin = await _admin(sessionmaker, role="super_admin")
+    ids, _view, dispute_id = await _evidence_dispute(sessionmaker, frozen_clock)
+    async with UnitOfWork(sessionmaker) as uow:
+        await disputes.assign(
+            uow.session,
+            dispute_id,
+            admin_id=moderator,
+            actor_id=super_admin,
+            now=NOW + dt.timedelta(minutes=1),
+        )
+    engine = _dispute_engine(sessionmaker, test_settings, frozen_clock)
+    due = NOW + dt.timedelta(hours=24)
+
+    # Due minus one second: the engine must not fire the response timer.
+    frozen_clock.set(due - dt.timedelta(seconds=1))
+    await engine.tick()
+    dispute = await _dispute_row(sessionmaker, dispute_id)
+    assert dispute.status == "UNDER_REVIEW"
+    assert dispute.decided_at is None
+    assert (
+        await _scheduled_action(sessionmaker, "DISPUTE_RESPONSE_DUE", dispute_id)
+    ).status == "pending"
+    assert await _audit_rows(sessionmaker, "dispute.response_overdue") == []
+
+    # Exact deadline: response overdue is flagged and notified, never decided.
+    frozen_clock.set(due)
+    await engine.tick()
+    dispute = await _dispute_row(sessionmaker, dispute_id)
+    assert dispute.decided_at is None and dispute.decision is None
+    assert (
+        await _scheduled_action(sessionmaker, "DISPUTE_RESPONSE_DUE", dispute_id)
+    ).status == "done"
+    assert len(await _audit_rows(sessionmaker, "dispute.response_overdue")) == 1
+    async with UnitOfWork(sessionmaker) as uow:
+        outbox = list(
+            (
+                await uow.session.execute(
+                    select(OutboxEvent).where(OutboxEvent.event_type == "dispute.response_due")
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert [row.payload for row in outbox] == [{"user_id": str(ids["employer"])}]
+    kinds = await _alert_kinds(sessionmaker)
+    # Assigned moderator is the sole 24h reminder target.
+    assert {row["admin_id"] for row in kinds["sla_24h"]} == {str(moderator)}
+
+    # 48h reminder: still only an alert, still no decision.
+    frozen_clock.set(NOW + dt.timedelta(hours=48))
+    await engine.tick()
+    dispute = await _dispute_row(sessionmaker, dispute_id)
+    assert dispute.decided_at is None and dispute.status == "UNDER_REVIEW"
+    kinds = await _alert_kinds(sessionmaker)
+    assert {row["admin_id"] for row in kinds["sla_48h"]} == {str(moderator)}
+
+    # 72h: escalation alerts super_admins plus the assignee; silence decides nothing.
+    frozen_clock.set(NOW + dt.timedelta(hours=72))
+    await engine.tick()
+    dispute = await _dispute_row(sessionmaker, dispute_id)
+    assert dispute.status == "ESCALATED"
+    assert dispute.overdue_flagged_at == NOW + dt.timedelta(hours=72)
+    assert dispute.decided_at is None and dispute.decision is None
+    kinds = await _alert_kinds(sessionmaker)
+    assert {row["admin_id"] for row in kinds["sla_72h_overdue"]} == {
+        str(moderator),
+        str(super_admin),
+    }
+
+    # A later tick is a no-op for every dispute timer: no duplicate effects.
+    frozen_clock.set(NOW + dt.timedelta(hours=72, seconds=1))
+    await engine.tick()
+    assert len(await _audit_rows(sessionmaker, "dispute.response_overdue")) == 1
+    kinds = await _alert_kinds(sessionmaker)
+    assert len(kinds["sla_24h"]) == 1
+    assert len(kinds["sla_48h"]) == 1
+    assert len(kinds["sla_72h_overdue"]) == 2
+
+
+async def test_scheduler_engine_responded_dispute_skips_response_due(
+    sessionmaker: Any, truncate_tables: None, test_settings: Any, frozen_clock: Any
+) -> None:
+    ids, _view, dispute_id = await _evidence_dispute(sessionmaker, frozen_clock)
+    responded_at = NOW + dt.timedelta(hours=1)
+    async with UnitOfWork(sessionmaker) as uow:
+        await disputes.add_message(
+            uow.session,
+            dispute_id,
+            author_id=ids["employer"],
+            author_type="employer",
+            body="Timesheet attached for review.",
+            now=responded_at,
+        )
+    frozen_clock.set(NOW + dt.timedelta(hours=24))
+    await _dispute_engine(sessionmaker, test_settings, frozen_clock).tick()
+    dispute = await _dispute_row(sessionmaker, dispute_id)
+    assert dispute.responded_at == responded_at
+    assert dispute.status == "OPEN"
+    action = await _scheduled_action(sessionmaker, "DISPUTE_RESPONSE_DUE", dispute_id)
+    assert action.status == "done"
+    assert action.result == {"noop": "already_responded"}
+    assert await _audit_rows(sessionmaker, "dispute.response_overdue") == []
+    async with UnitOfWork(sessionmaker) as uow:
+        rows = list(
+            (
+                await uow.session.execute(
+                    select(OutboxEvent).where(OutboxEvent.event_type == "dispute.response_due")
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert rows == []
+
+
+async def test_dispute_overdue_digest_dedupes_by_business_date(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    moderator = await _admin(sessionmaker)
+    _ids, _view, dispute_id = await _evidence_dispute(sessionmaker, frozen_clock)
+
+    async def schedule_digest(run_at: dt.datetime) -> tuple[Any, dt.date, uuid.UUID]:
+        business_date = run_at.astimezone(BUSINESS_TZ).date()
+        entity_id = occurrence_entity_id("DISPUTE_OVERDUE_DIGEST", business_date)
+        async with UnitOfWork(sessionmaker) as uow:
+            result = await scheduler_service.schedule(
+                uow.session,
+                action_type="DISPUTE_OVERDUE_DIGEST",
+                entity_type="scheduler_occurrence",
+                entity_id=entity_id,
+                run_at=run_at,
+            )
+        return result, business_date, entity_id
+
+    first_at = NOW + dt.timedelta(hours=80)
+    first, first_date, first_entity = await schedule_digest(first_at)
+    frozen_clock.set(first_at)
+    await _run_handler(
+        sessionmaker,
+        frozen_clock,
+        action_type="DISPUTE_OVERDUE_DIGEST",
+        entity_id=first_entity,
+        handler=dispute_overdue_digest,
+    )
+    kinds = await _alert_kinds(sessionmaker)
+    assert [(row["admin_id"], row.get("date")) for row in kinds["overdue_digest"]] == [
+        (str(moderator), first_date.isoformat())
+    ]
+    # Same business date materializes the same durable action, never a second.
+    replay, replay_date, replay_entity = await schedule_digest(first_at)
+    assert replay_date == first_date and replay_entity == first_entity
+    assert replay.created is False
+    assert replay.action.id == first.action.id
+    assert replay.action.status == "done"
+
+    # The next business date gets exactly one new digest alert.
+    second_at = first_at + dt.timedelta(days=1)
+    _second, second_date, second_entity = await schedule_digest(second_at)
+    frozen_clock.set(second_at)
+    await _run_handler(
+        sessionmaker,
+        frozen_clock,
+        action_type="DISPUTE_OVERDUE_DIGEST",
+        entity_id=second_entity,
+        handler=dispute_overdue_digest,
+    )
+    kinds = await _alert_kinds(sessionmaker)
+    assert [row.get("date") for row in kinds["overdue_digest"]] == [
+        first_date.isoformat(),
+        second_date.isoformat(),
+    ]
+
+    # Once resolved, later digest occurrences include nothing.
+    admin = await _admin(sessionmaker, role="super_admin")
+    await _decide(sessionmaker, frozen_clock, dispute_id, admin, _decide_body())
+    third_at = second_at + dt.timedelta(days=1)
+    _third, _third_date, third_entity = await schedule_digest(third_at)
+    frozen_clock.set(third_at)
+    outcome = await _run_handler(
+        sessionmaker,
+        frozen_clock,
+        action_type="DISPUTE_OVERDUE_DIGEST",
+        entity_id=third_entity,
+        handler=dispute_overdue_digest,
+    )
+    assert outcome == {"noop": "no_overdue_disputes"}
+    assert len((await _alert_kinds(sessionmaker))["overdue_digest"]) == 2
+
+
+async def test_admin_alerts_endpoint_returns_only_actor_rows(
+    sessionmaker: Any, truncate_tables: None, test_settings: Any, frozen_clock: Any
+) -> None:
+    await run_seed(sessionmaker)
+    moderator = await _admin(sessionmaker)
+    super_admin = await _admin(sessionmaker, role="super_admin")
+    support = await _admin(sessionmaker, role="support")
+    _ids, _view, dispute_id = await _evidence_dispute(sessionmaker, frozen_clock)
+
+    settings = app_settings(test_settings)
+    auth = AdminAuth(sessionmaker, settings, frozen_clock, HashSlots())
+
+    async def headers_for(actor: uuid.UUID) -> dict[str, str]:
+        async with UnitOfWork(sessionmaker) as uow:
+            admin = await uow.session.raw.get(AdminUser, actor)
+            assert admin is not None
+            pair = await auth._issue(uow.session, admin, frozen_clock.now())
+            await uow.session.flush()
+        return {"Authorization": f"Bearer {pair['access_token']}"}
+
+    moderator_headers = await headers_for(moderator)
+    super_headers = await headers_for(super_admin)
+    support_headers = await headers_for(support)
+    app = create_app(settings, clock=frozen_clock)
+    async with app.router.lifespan_context(app), client_for(app) as client:
+        unauthenticated = await client.get("/api/v1/admin/disputes/alerts")
+        assert unauthenticated.status_code == 401
+
+        mine = await client.get("/api/v1/admin/disputes/alerts", headers=moderator_headers)
+        assert mine.status_code == 200, mine.text
+        assert mine.headers["cache-control"] == "no-store"
+        rows = mine.json()
+        assert len(rows) == 1
+        assert rows[0]["entity_id"] == str(dispute_id)
+        assert rows[0]["details"] == {
+            "admin_id": str(moderator),
+            "kind": "new_dispute",
+            "dispute_id": str(dispute_id),
+            "status": "OPEN",
+        }
+
+        theirs = await client.get("/api/v1/admin/disputes/alerts", headers=super_headers)
+        assert theirs.status_code == 200, theirs.text
+        their_rows = theirs.json()
+        assert len(their_rows) == 1
+        assert their_rows[0]["id"] != rows[0]["id"]
+        assert their_rows[0]["details"]["admin_id"] == str(super_admin)
+
+        # Support can read the surface but no alert row is ever targeted at it.
+        support_rows = await client.get("/api/v1/admin/disputes/alerts", headers=support_headers)
+        assert support_rows.status_code == 200, support_rows.text
+        assert support_rows.json() == []
+
+
+async def _set_user_language(sessionmaker: Any, user_id: uuid.UUID, language: str) -> None:
+    async with UnitOfWork(sessionmaker) as uow:
+        user = await uow.session.scalar(select(User).where(User.id == user_id).with_for_update())
+        assert user is not None
+        user.language = language
+
+
+async def test_outbox_publisher_localizes_dispute_events_per_recipient(
+    sessionmaker: Any, truncate_tables: None, test_settings: Any, frozen_clock: Any
+) -> None:
+    moderator = await _admin(sessionmaker)
+    ids, _view, dispute_id = await _evidence_dispute(sessionmaker, frozen_clock)
+    await _set_user_language(sessionmaker, ids["worker"], "hi")
+    await _set_user_language(sessionmaker, ids["employer"], "or")
+    async with UnitOfWork(sessionmaker) as uow:
+        await disputes.add_message(
+            uow.session,
+            dispute_id,
+            author_id=ids["employer"],
+            author_type="employer",
+            body="Attendance explanation SECRETBODY",
+            now=NOW + dt.timedelta(minutes=1),
+        )
+    await _decide(sessionmaker, frozen_clock, dispute_id, moderator, _decide_body())
+
+    # A second dispute covers the English rendering through the same publisher.
+    ids_en, _view_en, _dispute_en = await _evidence_dispute(sessionmaker, frozen_clock)
+    await _set_user_language(sessionmaker, ids_en["employer"], "en")
+    frozen_clock.set(NOW + dt.timedelta(minutes=2))
+
+    publisher = OutboxPublisher(
+        sessionmaker,
+        test_settings,
+        frozen_clock,
+        _FakeRedis(),  # type: ignore[arg-type]
+    )
+    result = await publisher.run_once(batch_size=50)
+    assert result["failed"] == 0
+    assert result["processed"] >= 5
+
+    async with UnitOfWork(sessionmaker) as uow:
+        events = list(
+            (
+                await uow.session.execute(
+                    select(OutboxEvent).where(OutboxEvent.event_type.like("dispute.%"))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        notices = list(
+            (
+                await uow.session.execute(
+                    select(Notification).where(
+                        Notification.notification_type.in_(
+                            ["dispute_raised", "dispute_message", "dispute_decided"]
+                        )
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert events and all(event.status == "processed" for event in events)
+    assert all(event.payload == {"user_id": event.payload["user_id"]} for event in events)
+    assert all("SECRETBODY" not in repr(event.payload) for event in events)
+    expected = {
+        (str(ids["employer"]), "dispute_raised", "or"),
+        (str(ids["worker"]), "dispute_message", "hi"),
+        (str(ids["worker"]), "dispute_decided", "hi"),
+        (str(ids["employer"]), "dispute_decided", "or"),
+        (str(ids_en["employer"]), "dispute_raised", "en"),
+    }
+    actual = {(str(note.user_id), note.notification_type, note.language) for note in notices}
+    assert actual == expected
+    for note in notices:
+        rendered = render_template(note.notification_type, note.language, {})
+        assert note.rendered_title == rendered.title
+        assert note.rendered_body == rendered.body
+        assert "SECRETBODY" not in (note.rendered_body or "")
+
+    # Processed outbox rows are not reclaimed: a second pass changes nothing.
+    again = await publisher.run_once(batch_size=50)
+    assert again["processed"] == 0
+    async with UnitOfWork(sessionmaker) as uow:
+        count = len(
+            list(
+                (
+                    await uow.session.execute(
+                        select(Notification).where(
+                            Notification.notification_type.in_(
+                                ["dispute_raised", "dispute_message", "dispute_decided"]
+                            )
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        )
+    assert count == len(expected)
