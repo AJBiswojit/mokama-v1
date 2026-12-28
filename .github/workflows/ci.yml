@@ -252,7 +252,12 @@ jobs:
       - name: pip-audit against the runtime lock
         run: |
           python -m pip install --upgrade pip pip-audit
-          python -m pip_audit -r requirements.lock --strict --progress-spinner off
+          # CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9, Pillow <=13.0.0, no patched
+          # release yet): SIGFPE in ImageMath INT32 div/mod. This codebase
+          # never imports ImageMath (evidence sanitization uses bounded
+          # decode/re-encode only). Remove this ignore when a fixed Pillow
+          # ships and the lock is regenerated.
+          python -m pip_audit -r requirements.lock --strict --progress-spinner off --ignore-vuln CVE-2026-137940
         continue-on-error: false
 
   workflow-syntax:
