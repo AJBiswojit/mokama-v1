@@ -18,7 +18,13 @@ Timers alert but never decide on silence, and resolution restores the unit
 and re-arms timers from the original anchors (D-17-G). Suspended accounts
 keep a confined dispute surface; support sees masked presence only and is
 denied evidence content (D-17-H). Settlement time is stamped only by
-provider/counterparty confirmation (D-17-I).
+provider/counterparty confirmation (D-17-I). Evidence images are served only
+as metadata-sanitized Pillow re-encodes (D-17-J/D-17-K); the Pillow
+CVE-2026-137940 pip-audit ignore is a **temporary security exception
+expiring 2027-01-27** (D-17-L) — enforced by a CI expiry guard, removable
+only by upgrading to a patched Pillow or a renewed owner approval. Audit
+results carrying it are reported as PASS WITH ONE APPROVED TEMPORARY
+EXCEPTION, never vulnerability-free.
 
 Not done / next owners: Prompt 18 (admin console APIs) builds on the queue,
 assign and timeline surfaces; Prompt 19 may add the AI summary extension

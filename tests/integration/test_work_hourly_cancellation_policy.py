@@ -1135,3 +1135,70 @@ async def test_record_only_cancel_after_partial_waiver_preserves_facts(
         int(after.confirmed_total_paise) + int(after.balance_paise) + int(after.waived_paise)
         == 30_000
     )
+
+
+async def test_record_only_adjudication_before_cancel_cannot_waive_below_guarantee(
+    sessionmaker: Any, frozen_clock: Any
+) -> None:
+    """Final-correction item 2: the prior-waiver precedence probe.
+
+    Owner hypothetical: obligation 10_000, waived 4_000, confirmed 0,
+    outstanding 6_000, later protected guarantee 20_000 — would a 10_000
+    supplement strand the worker at 16_000? Through supported services that
+    state is unreachable: approval creates the primary with
+    ``agreed == earned == 10_000`` (hourly_lifecycle), so the D-17-B earned
+    floor covers the whole balance and the adjudicable slice above it is
+    zero — a pre-cancellation adjudication waives exactly 0 (asserted on
+    persisted rows after a genuinely resolved dispute). The cancellation
+    supplement then preserves the guarantee in full:
+    confirmed 0 + balances (10_000 primary + 10_000 supplement) == 20_000.
+    A waiver can only exist where agreed > earned, which services produce
+    solely at the terminal cancellation transition itself (agreed ==
+    protected), after which no second cancellation can occur.
+    """
+    from tests.integration.test_disputes import _admin, _decide, _decide_body, _raise
+
+    employer, worker, job_id, session_id = await _approve_record_only_one_hour(sessionmaker)
+    before = await _record_of(sessionmaker, session_id)
+    assert before.agreed_due_paise == 10_000  # == earned; service-established identity
+    assert before.confirmed_total_paise == 0 and before.waived_paise == 0
+    assert before.balance_paise == 10_000
+
+    frozen_clock.set(START + dt.timedelta(minutes=90))
+    admin = await _admin(sessionmaker)
+    view = await _raise(
+        sessionmaker,
+        frozen_clock,
+        actor=worker,
+        unit_type="session",
+        unit_id=session_id,
+        category="other",
+    )
+    decided_view = await _decide(
+        sessionmaker,
+        frozen_clock,
+        uuid.UUID(view["id"]),
+        admin,
+        _decide_body(),
+    )
+    assert decided_view["status"] == "RESOLVED"  # adjudication genuinely ran
+
+    decided = await _record_of(sessionmaker, session_id)
+    assert decided.agreed_due_paise == 10_000
+    assert decided.waived_paise == 0  # earned floor: zero adjudicable slice
+    assert decided.confirmed_total_paise == 0 and decided.balance_paise == 10_000
+
+    await _cancel_job(sessionmaker, job_id, employer, START + dt.timedelta(hours=3))
+
+    records = await _records_of(sessionmaker, session_id)
+    assert len(records) == 2
+    primary, supplement = records
+    # Historical facts (here: the zero waiver) survive byte-identical; the
+    # waiver is neither reversed nor deducted a second time.
+    assert primary.agreed_due_paise == 10_000
+    assert primary.confirmed_total_paise == 0 and primary.waived_paise == 0
+    assert primary.balance_paise == 10_000
+    assert supplement.kind == "cancellation_supplement"
+    assert supplement.agreed_due_paise == 10_000 and supplement.balance_paise == 10_000
+    collectible = sum(int(r.confirmed_total_paise) + int(r.balance_paise) for r in records)
+    assert collectible == 20_000  # == protected guarantee; nothing stranded

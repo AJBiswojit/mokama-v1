@@ -165,6 +165,35 @@ def test_sanitizer_rejects_animated_gif() -> None:
         sanitize_evidence_image(buffer.getvalue())
 
 
+def test_sanitizer_rejects_tiff_at_format_allowlist() -> None:
+    """TIFF is outside the approved evidence formats and is refused from the
+    header alone (unsupported_format), before any pixel decoding."""
+    buffer = io.BytesIO()
+    Image.new("RGB", (10, 10), (1, 2, 3)).save(buffer, format="TIFF")
+    with pytest.raises(ImageRejectedError) as exc:
+        sanitize_evidence_image(buffer.getvalue())
+    assert exc.value.reason == "unsupported_format"
+
+
+def test_sanitizer_rejects_animated_webp_before_decode() -> None:
+    """WEBP is allowlisted, but animation is not: frame count is checked from
+    the header and multi-frame input never reaches pixel decoding."""
+    buffer = io.BytesIO()
+    Image.new("RGB", (10, 10), (255, 0, 0)).save(
+        buffer,
+        format="WEBP",
+        save_all=True,
+        append_images=[Image.new("RGB", (10, 10), (0, 0, 255))],
+        duration=100,
+        loop=0,
+    )
+    probe = Image.open(io.BytesIO(buffer.getvalue()))
+    assert getattr(probe, "n_frames", 1) == 2  # fixture really is animated
+    with pytest.raises(ImageRejectedError) as exc:
+        sanitize_evidence_image(buffer.getvalue())
+    assert exc.value.reason == "animated_image_rejected"
+
+
 def test_sanitizer_rejects_dimension_bomb_before_decode() -> None:
     with pytest.raises(ImageRejectedError) as exc:
         sanitize_evidence_image(_header_bomb_png())

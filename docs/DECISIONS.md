@@ -2580,3 +2580,45 @@ total the full protected amount, confirmation settles the unit only when
 every record's balance is zero, and disputes snapshot, allocate and waive
 per record. Partial unique indexes keep exactly one primary per unit and one
 record per occurrence; no ESCROW operation is fabricated for RECORD_ONLY.
+
+## D-17-L — TEMPORARY security exception: Pillow CVE-2026-137940 (expires 2027-01-27)
+
+Owner-approved temporary exception (2026-12-28), narrowing the open-ended
+pip-audit ignore noted in D-17-J. This exception must never be reported as an
+unconditional vulnerability-free audit: results are stated as
+**PASS WITH ONE APPROVED TEMPORARY EXCEPTION**.
+
+- **Package / affected version:** `pillow == 13.0.0` (locked from
+  `pillow>=13,<14` in both `requirements.lock` and `requirements-dev.lock`).
+- **Advisory:** CVE-2026-137940 / GHSA-rr9w-vmjp-9cg9 (CWE-190, medium,
+  published 2026-12-22), vulnerable range `<= 13.0.0`,
+  `first_patched_version: none`.
+- **Affected component / operation:** `PIL.ImageMath.eval` integer division
+  and modulo on 32-bit operands (`INT32_MIN / -1`) traps with SIGFPE. No other
+  Pillow subsystem is implicated.
+- **Why no patched dependency:** verified against PyPI on 2026-12-28 — 13.0.0
+  remains the latest stable release; no fixed version exists in the approved
+  major line, and older 12.x releases carry additional CVEs fixed in 13.0.0
+  (strictly worse). Upgrading within `>=13,<14` is impossible until upstream
+  publishes a patched release.
+- **Reachability assessment (static review, 2026-12-28):** the sole PIL import
+  in the application is `app/core/images.py` (`Image`, `ImageOps`); "ImageMath"
+  appears exactly once in app/scripts/tests — a docstring warning — and in no
+  installed package, including Pillow's own modules outside
+  `PIL/ImageMath.py` itself. No code path builds ImageMath expressions or
+  reaches the affected arithmetic.
+- **Existing mitigations:** sanitizer enforces allowlisted decoded formats
+  (JPEG/PNG/WEBP) and rejects TIFF/animated/unsupported input at header stage
+  before pixel decode; bounds are 10 MiB input, 8192 px/side, 25 MP, 12 MiB
+  output; `DecompressionBombWarning` is an error; decoding runs in a worker
+  thread; every output is re-opened and verified metadata-free.
+- **Exception scope:** CI `pip_audit` remains `--strict` and suppresses only
+  this exact CVE (`--ignore-vuln CVE-2026-137940`). Unsuppressed audits of
+  both lockfiles (2026-12-28) contain this sole finding (exit 1); any other
+  finding fails the audit job. Dependency auditing is not disabled.
+- **Review deadline:** 2027-01-27 (30 days from approval). An expiry-guard
+  step in the CI audit job fails the job after this date.
+- **Mandatory removal:** as soon as a compatible patched Pillow is verified
+  available, upgrade within the approved major version, regenerate both
+  lockfiles, and delete the ignore. Renewal past the deadline requires a
+  fresh owner approval recorded in a successor entry; silence is not renewal.
