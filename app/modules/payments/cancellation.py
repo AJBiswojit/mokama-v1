@@ -497,12 +497,16 @@ async def cancel_with_settlement(
                 session.raw.add(record)
                 await session.flush()
             elif protected > record.agreed_due_paise:
-                delta = protected - record.agreed_due_paise
-                record.agreed_due_paise = protected
-                record.balance_paise += delta
-                record.version += 1
-                if record.state == "SETTLED":
-                    record.state = "OUTSTANDING"
+                # The established obligation is a 0005 immutable identity: it
+                # can never grow here (the trigger refuses both the identity
+                # rewrite and a balance increase, and the runtime role has no
+                # UPDATE grant on the column). A pre-existing record means
+                # the session already completed approval, declaration or a
+                # dispute decision, so per D-16-O ("after completion: full
+                # earned wages, no guarantee") the established obligation —
+                # never exceeded — is the protected amount. Confirmed and
+                # waived facts are preserved exactly.
+                protected = record.agreed_due_paise
             if record.state in {"OUTSTANDING", "PARTIALLY_PAID"}:
                 unit.payment_state = "DUE" if record.state == "OUTSTANDING" else "PARTIALLY_PAID"
             obligation_key = f"hourly:{unit.id}:employer_cancel_compensation"

@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 from app.core.errors import Conflict
 from app.core.uow import UnitOfWork
+from app.db.models.jobs import BookingAssignment
 from app.db.models.payments import (
     EscrowTranche,
     ExternalPaymentRecord,
@@ -440,3 +441,269 @@ async def test_worker_cancellation_creates_no_employer_guarantee(sessionmaker: A
     assert await _ops(sessionmaker, session_id) == [("REFUND", BASE_AMOUNT)]
     assert len(await _honour_rows(sessionmaker, worker, "worker_cancel")) == 1
     assert await _honour_rows(sessionmaker, employer, "employer_late_cancel") == []
+
+
+async def _approve_record_only_one_hour(
+    sessionmaker: Any,
+) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
+    """Seed, arrive, work one hour and approve.
+
+    Approval establishes the immutable RECORD_ONLY obligation
+    ``agreed = earned = 10_000`` while the D-16-O arrival guarantee on the
+    40_000 base is 20_000 — strictly above the established obligation.
+    """
+    employer, worker, job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="RECORD_ONLY"
+    )
+    await _trusted_arrival(sessionmaker, session_id, at=START)
+    await _clock_out(sessionmaker, session_id, START + dt.timedelta(minutes=60))
+    async with UnitOfWork(sessionmaker) as uow:
+        await hourly_lifecycle.approve(
+            uow.session,
+            session_id=session_id,
+            actor_id=employer,
+            actor_type="employer",
+            now=START + dt.timedelta(minutes=61),
+            settings=_settings(),
+        )
+    return employer, worker, job_id, session_id
+
+
+async def _record_of(sessionmaker: Any, session_id: uuid.UUID) -> ExternalPaymentRecord:
+    async with UnitOfWork(sessionmaker) as uow:
+        record_id = await uow.session.scalar(
+            select(ExternalPaymentRecord.id).where(ExternalPaymentRecord.session_id == session_id)
+        )
+        assert record_id is not None
+        record = await uow.session.raw.get_one(ExternalPaymentRecord, record_id)
+    return record
+
+
+async def test_record_only_cancel_after_approval_never_rewrites_identity(
+    sessionmaker: Any,
+) -> None:
+    """§2: guarantee above an established obligation must not rewrite identity.
+
+    D-16-O: after completion the worker receives the full earned wage and no
+    guarantee. The established ``agreed_due_paise`` is a 0005 immutable
+    identity field; cancellation must leave it (and the balance) untouched.
+    """
+    employer, _worker, job_id, session_id = await _approve_record_only_one_hour(sessionmaker)
+    before = await _record_of(sessionmaker, session_id)
+    assert before.agreed_due_paise == 10_000
+    assert before.balance_paise == 10_000 and before.state == "OUTSTANDING"
+
+    result = await _cancel_job(sessionmaker, job_id, employer, START + dt.timedelta(minutes=62))
+
+    after = await _record_of(sessionmaker, session_id)
+    assert after.agreed_due_paise == 10_000  # identity never grows
+    assert after.balance_paise == 10_000
+    assert after.confirmed_total_paise == 0 and after.waived_paise == 0
+    assert after.state == "OUTSTANDING"
+    assert result["record_only_obligations"] == [str(after.id)]
+    assert await _ops(sessionmaker, session_id) == []  # no ESCROW artefact
+    events = await _rows(
+        sessionmaker,
+        select(HourlySessionEvent).where(
+            HourlySessionEvent.event_key == f"hourly:{session_id}:employer_cancel_compensation"
+        ),
+    )
+    assert len(events) == 1
+    assert events[0].evidence["obligation_paise"] == 10_000
+
+
+async def test_record_only_cancel_after_approval_preserves_partial_confirmation(
+    sessionmaker: Any,
+) -> None:
+    """§2: a partial external confirmation survives a later cancellation."""
+    employer, worker, job_id, session_id = await _approve_record_only_one_hour(sessionmaker)
+    async with UnitOfWork(sessionmaker) as uow:
+        declared = await pay_service.declare_external_payment(
+            uow.session,
+            actor_id=employer,
+            unit_id=session_id,
+            unit_type="session",
+            body=ExternalDeclarationCreate(
+                amount_paise=4_000, method="CASH", masked_reference="**cash"
+            ),
+            now=START + dt.timedelta(hours=2),
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        await pay_service.respond_external_payment(
+            uow.session,
+            actor_id=worker,
+            declaration_id=uuid.UUID(str(declared["id"])),
+            decision="confirm",
+            now=START + dt.timedelta(hours=3),
+            settings=_settings(),
+        )
+    before = await _record_of(sessionmaker, session_id)
+    assert before.confirmed_total_paise == 4_000 and before.balance_paise == 6_000
+
+    await _cancel_job(sessionmaker, job_id, employer, START + dt.timedelta(hours=4))
+
+    after = await _record_of(sessionmaker, session_id)
+    assert after.agreed_due_paise == 10_000
+    assert after.confirmed_total_paise == 4_000  # receipt never lost
+    assert after.balance_paise == 6_000
+    assert after.waived_paise == 0
+    assert after.state == "PARTIALLY_PAID"
+
+
+async def test_record_only_cancel_after_approval_runs_as_restricted_runtime(
+    sessionmaker: Any, test_database_url: str
+) -> None:
+    """§2/§14: the same cancellation succeeds under real ``mokama_app``."""
+    from app.modules.payments.cancellation import cancel_with_settlement
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from tests.integration.test_honour_merge_gate import _runtime_engine
+
+    employer, _worker, job_id, session_id = await _approve_record_only_one_hour(sessionmaker)
+    owner, runtime, password = await _runtime_engine(test_database_url)
+    runtime_sessions = async_sessionmaker(runtime, expire_on_commit=False, autoflush=False)
+    try:
+        async with UnitOfWork(runtime_sessions) as uow:
+            assert await uow.session.scalar(text("SELECT current_user")) == "mokama_app"
+            await cancel_with_settlement(
+                uow.session,
+                job_id=job_id,
+                actor=employer,
+                worker_cancel=False,
+                reason="Employer cancelled the hourly shift",
+                now=START + dt.timedelta(hours=2),
+                settings=_settings(),
+            )
+    finally:
+        async with owner.begin() as connection:
+            command = await connection.scalar(
+                text("SELECT format('ALTER ROLE mokama_app PASSWORD %L', CAST(:password AS text))"),
+                {"password": None},
+            )
+            await connection.execute(text(command))
+        await runtime.dispose()
+        await owner.dispose()
+        del password
+    after = await _record_of(sessionmaker, session_id)
+    assert after.agreed_due_paise == 10_000 and after.balance_paise == 10_000
+
+
+async def test_record_only_cancel_replay_never_duplicates_obligation_or_event(
+    sessionmaker: Any,
+) -> None:
+    """§2: replaying cancellation after the first commit is a clean refusal.
+
+    The assignment has left the cancellable statuses, so the replay raises
+    ``Conflict`` before touching money: exactly one obligation row and one
+    compensation evidence event exist, byte-identical to the first outcome.
+    """
+    employer, _worker, job_id, session_id = await _approve_record_only_one_hour(sessionmaker)
+    await _cancel_job(sessionmaker, job_id, employer, START + dt.timedelta(minutes=62))
+    first = await _record_of(sessionmaker, session_id)
+    snapshot = (
+        first.agreed_due_paise,
+        first.confirmed_total_paise,
+        first.balance_paise,
+        first.waived_paise,
+        first.state,
+        first.version,
+    )
+    with pytest.raises(Conflict):
+        await _cancel_job(sessionmaker, job_id, employer, START + dt.timedelta(minutes=63))
+    second = await _record_of(sessionmaker, session_id)
+    assert (
+        second.agreed_due_paise,
+        second.confirmed_total_paise,
+        second.balance_paise,
+        second.waived_paise,
+        second.state,
+        second.version,
+    ) == snapshot
+    events = await _rows(
+        sessionmaker,
+        select(HourlySessionEvent).where(
+            HourlySessionEvent.event_key == f"hourly:{session_id}:employer_cancel_compensation"
+        ),
+    )
+    assert len(events) == 1
+
+
+async def test_worker_cancel_after_approval_leaves_record_identity_untouched(
+    sessionmaker: Any,
+) -> None:
+    """§2: worker-initiated cancellation never creates or grows an obligation."""
+    _employer, worker, job_id, session_id = await _approve_record_only_one_hour(sessionmaker)
+    before = await _record_of(sessionmaker, session_id)
+    await _cancel_job(sessionmaker, job_id, worker, START + dt.timedelta(minutes=62), worker=True)
+    after = await _record_of(sessionmaker, session_id)
+    assert after.agreed_due_paise == before.agreed_due_paise == 10_000
+    assert after.balance_paise == before.balance_paise == 10_000
+    assert after.confirmed_total_paise == before.confirmed_total_paise == 0
+    assert after.waived_paise == before.waived_paise == 0
+    assert after.version == before.version
+    assert (
+        await _rows(
+            sessionmaker,
+            select(HourlySessionEvent).where(
+                HourlySessionEvent.event_key == f"hourly:{session_id}:employer_cancel_compensation"
+            ),
+        )
+        == []
+    )
+
+
+async def test_daily_record_only_cancel_after_dispute_decision_preserves_waiver(
+    sessionmaker: Any, frozen_clock: Any
+) -> None:
+    """§2.5/§2.8: daily RECORD_ONLY cancellation never rewrites decided facts.
+
+    Day 1 carries a dispute-decided obligation (agreed 60_000, waived 30_000
+    by a 50/50 split). The employer's later cancellation of the assignment
+    must leave the identity, the confirmed history and the waiver untouched.
+    """
+    from app.modules.payments.cancellation import cancel_with_settlement
+
+    from tests.integration.test_disputes import (
+        NOW,
+        _admin,
+        _decide,
+        _decide_body,
+        _raise,
+        daily_booking,
+    )
+    from tests.integration.test_disputes_admin import _record_obligation
+
+    ids = await daily_booking(sessionmaker, frozen_clock, mode="RECORD_ONLY", wage=60_000, days=2)
+    record_id = await _record_obligation(sessionmaker, ids, agreed=60_000)
+    frozen_clock.set(NOW)
+    admin = await _admin(sessionmaker)
+    view = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0])
+    await _decide(sessionmaker, frozen_clock, uuid.UUID(view["id"]), admin, _decide_body())
+    async with UnitOfWork(sessionmaker) as uow:
+        decided = await uow.session.raw.get_one(ExternalPaymentRecord, record_id)
+    assert decided.waived_paise == 30_000 and decided.balance_paise == 30_000
+
+    # The synthetic assignment sits in the unfunded state so the
+    # cancellation runs the supported no-Honour path (Honour's shift-window
+    # validation is orthogonal to the record-preservation contract here).
+    async with UnitOfWork(sessionmaker) as uow:
+        assignment = await uow.session.raw.get_one(BookingAssignment, ids["assignment"])
+        assignment.status = "accepted_awaiting_funding"
+    async with UnitOfWork(sessionmaker) as uow:
+        await cancel_with_settlement(
+            uow.session,
+            job_id=ids["job"],
+            actor=ids["employer"],
+            worker_cancel=False,
+            reason="Employer cancelled the remaining work",
+            now=NOW + dt.timedelta(hours=1),
+            settings=_settings(),
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        after = await uow.session.raw.get_one(ExternalPaymentRecord, record_id)
+    assert after.agreed_due_paise == 60_000
+    assert after.confirmed_total_paise == 0
+    assert after.waived_paise == 30_000
+    assert after.balance_paise == 30_000
+    assert after.state == "OUTSTANDING"
