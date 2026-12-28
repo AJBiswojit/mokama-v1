@@ -14,13 +14,14 @@ import uuid
 from typing import Any
 
 import pytest
-from app.core.errors import Conflict, Forbidden
+from app.core.errors import Conflict, Forbidden, ValidationFailed
 from app.core.errors import InvalidStateTransition as _InvalidStateTransition
 from app.core.uow import UnitOfWork
-from app.db.models.disputes import Dispute, DisputeAllocation
+from app.db.models.disputes import Dispute, DisputeAllocation, DisputeEvidence
 from app.db.models.identity import AdminUser, AuthSession, File, User
 from app.db.models.jobs import BookingAssignment
 from app.db.models.payments import EscrowTranche, ExternalPaymentRecord, PaymentOperation
+from app.db.models.trust_ops import AuditLog
 from app.db.models.work import HourlySession, WorkDay
 from app.main import create_app
 from app.modules.disputes import service as disputes
@@ -28,7 +29,7 @@ from app.modules.payments import service as pay_service
 from app.modules.payments import settlement
 from app.modules.payments.schemas import ExternalDeclarationCreate
 from app.modules.reference.seed import run_seed
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from tests.integration.jobs_support import app_settings, client_for
 from tests.integration.jobs_support import headers as auth_headers
@@ -40,6 +41,7 @@ from tests.integration.test_disputes import (
     _decide,
     _decide_body,
     _dispute_row,
+    _file_row,
     _funded_tranche,
     _raise,
     daily_booking,
@@ -2102,3 +2104,247 @@ async def test_http_suspended_without_phone_verification_cannot_refresh(
         )
         mine = await client.get("/api/v1/me/disputes", headers=unverified_headers)
         assert mine.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# §10 evidence security. The five-per-party cap under 8-way concurrency is
+# already proven by test_evidence_cap_five_per_party_atomic_under_concurrency
+# (test_disputes.py); here: the uniform rejection matrix, sequential cap +
+# per-party independence, audit/projection non-exposure, runtime-role probes.
+# ---------------------------------------------------------------------------
+
+
+async def _evidence_dispute(sessionmaker: Any, frozen_clock: Any) -> tuple[Any, Any, uuid.UUID]:
+    ids = await daily_booking(sessionmaker, frozen_clock)
+    view = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0])
+    return ids, view, uuid.UUID(view["id"])
+
+
+async def test_evidence_attach_rejection_matrix_is_uniform(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids, _view, dispute_id = await _evidence_dispute(sessionmaker, frozen_clock)
+    worker = ids["worker"]
+    digest = hashlib.sha256(b"matrix").hexdigest()
+
+    def variant(label: str, **overrides: Any) -> File:
+        fields: dict[str, Any] = {
+            "id": uuid.uuid4(),
+            "owner_user_id": worker,
+            "purpose": "dispute_evidence",
+            "storage_key": "final/" + hashlib.sha256(label.encode()).hexdigest(),
+            "content_type": "image/png",
+            "size_bytes": 10,
+            "sha256": digest,
+            "scanned_status": "clean",
+            "scan_sha256": digest,
+            "is_private": True,
+        }
+        fields.update(overrides)
+        return File(**fields)
+
+    now = frozen_clock.now()
+    bad_files = [
+        variant("purpose", purpose="profile_photo"),
+        variant("owner", owner_user_id=ids["employer"]),
+        variant("pdf", content_type="application/pdf"),
+        variant("text", content_type="text/plain"),
+        variant("pending", scanned_status="pending"),
+        variant("rejected", scanned_status="rejected"),
+        variant("shamismatch", scan_sha256="0" * 64),
+        variant("deleted", deleted_at=now),
+    ]
+    skipped = variant("skipped", scanned_status="skipped", scan_sha256=digest)
+    async with UnitOfWork(sessionmaker) as uow:
+        for row in [*bad_files, skipped]:
+            uow.session.raw.add(row)
+
+    async def attach(file_id: uuid.UUID, *, production: bool = False) -> Any:
+        async with UnitOfWork(sessionmaker) as uow:
+            return await disputes.attach_evidence(
+                uow.session,
+                dispute_id,
+                actor_id=worker,
+                file_id=file_id,
+                note="attempt",
+                now=now,
+                production=production,
+            )
+
+    # Every defect class collapses to one non-oracle reason.
+    for row in bad_files:
+        with pytest.raises(ValidationFailed) as excinfo:
+            await attach(row.id)
+        assert excinfo.value.details == {"reason": "evidence_file_invalid"}
+    with pytest.raises(ValidationFailed) as excinfo:
+        await attach(uuid.uuid4())
+    assert excinfo.value.details == {"reason": "evidence_file_invalid"}
+    # OD-10: a skipped scan is acceptable only outside production.
+    with pytest.raises(ValidationFailed):
+        await attach(skipped.id, production=True)
+    assert (await attach(skipped.id))["file_id"] == str(skipped.id)
+    async with UnitOfWork(sessionmaker) as uow:
+        rows = list(
+            (
+                await uow.session.execute(
+                    select(DisputeEvidence).where(DisputeEvidence.dispute_id == dispute_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(rows) == 1  # only the skipped-scan attach landed
+
+
+async def test_evidence_sequential_cap_and_per_party_budgets(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids, _view, dispute_id = await _evidence_dispute(sessionmaker, frozen_clock)
+    now = frozen_clock.now()
+    worker_files = [_file_row(ids["worker"], f"seq-w-{i}") for i in range(6)]
+    employer_file = _file_row(ids["employer"], "seq-e-0")
+    async with UnitOfWork(sessionmaker) as uow:
+        for row in [*worker_files, employer_file]:
+            uow.session.raw.add(row)
+
+    async def attach(actor: Any, file_id: uuid.UUID) -> Any:
+        async with UnitOfWork(sessionmaker) as uow:
+            return await disputes.attach_evidence(
+                uow.session,
+                dispute_id,
+                actor_id=actor,
+                file_id=file_id,
+                note="n",
+                now=now,
+                production=False,
+            )
+
+    for row in worker_files[:5]:
+        await attach(ids["worker"], row.id)
+    with pytest.raises(Conflict) as excinfo:
+        await attach(ids["worker"], worker_files[5].id)
+    assert excinfo.value.details == {"reason": "evidence_limit_reached"}
+    # The counterparty budget is independent, and duplicates are refused.
+    await attach(ids["employer"], employer_file.id)
+    with pytest.raises(Conflict) as excinfo:
+        await attach(ids["employer"], employer_file.id)
+    assert excinfo.value.details == {"reason": "evidence_duplicate"}
+
+
+async def test_evidence_audit_and_projections_do_not_expose_internals(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids, _view, dispute_id = await _evidence_dispute(sessionmaker, frozen_clock)
+    now = frozen_clock.now()
+    file_row = _file_row(ids["worker"], "exposure-0")
+    async with UnitOfWork(sessionmaker) as uow:
+        uow.session.raw.add(file_row)
+    async with UnitOfWork(sessionmaker) as uow:
+        attached = await disputes.attach_evidence(
+            uow.session,
+            dispute_id,
+            actor_id=ids["worker"],
+            file_id=file_row.id,
+            note="SECRETNOTE-12345",
+            now=now,
+            production=False,
+        )
+    evidence_id = uuid.UUID(attached["id"])
+    admin_id = await _admin(sessionmaker, role="moderator")
+    async with UnitOfWork(sessionmaker) as uow:
+        target = await disputes.resolve_evidence_download(
+            uow.session,
+            dispute_id,
+            evidence_id,
+            actor_id=admin_id,
+            admin_role="moderator",
+            production=False,
+            storage_backend="local",
+        )
+        disputes.audit_evidence_access(uow.session, target, now=now)
+    async with UnitOfWork(sessionmaker) as uow:
+        audits = list(
+            (
+                await uow.session.execute(
+                    select(AuditLog).where(
+                        AuditLog.action.in_(["dispute.evidence_added", "dispute.evidence_accessed"])
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        by_action = {row.action: row for row in audits}
+        assert by_action["dispute.evidence_added"].after == {"evidence_id": str(evidence_id)}
+        assert by_action["dispute.evidence_accessed"].after == {
+            "evidence_id": str(evidence_id),
+            "file_id": str(file_row.id),
+        }
+        for row in audits:
+            blob = repr(row.after) + repr(row.before)
+            assert "SECRETNOTE-12345" not in blob
+            assert file_row.storage_key not in blob
+            assert file_row.sha256 not in blob
+        party_view = await disputes.get_for_party(uow.session, dispute_id, user_id=ids["employer"])
+        entries = party_view["evidence"]
+        assert len(entries) == 1
+        assert set(entries[0]) == {"id", "file_id", "submitted_by", "note", "created_at"}
+        assert file_row.storage_key not in repr(entries)
+        assert file_row.sha256 not in repr(entries)
+        support_view = await disputes.admin_detail(uow.session, dispute_id, actor_role="support")
+        assert "evidence" not in support_view
+        assert support_view["evidence_count"] == 1
+
+
+async def test_evidence_runtime_role_cannot_mutate_or_truncate(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_database_url: str
+) -> None:
+    """§10 probes: real ``mokama_app`` cannot UPDATE/DELETE/TRUNCATE the
+    dispute-evidence surface (0009 revoked grants + immutability guards)."""
+    from tests.integration.test_honour_merge_gate import _runtime_engine
+
+    ids, _view, dispute_id = await _evidence_dispute(sessionmaker, frozen_clock)
+    now = frozen_clock.now()
+    file_row = _file_row(ids["worker"], "probe-0")
+    async with UnitOfWork(sessionmaker) as uow:
+        uow.session.raw.add(file_row)
+    async with UnitOfWork(sessionmaker) as uow:
+        await disputes.attach_evidence(
+            uow.session,
+            dispute_id,
+            actor_id=ids["worker"],
+            file_id=file_row.id,
+            note="probe",
+            now=now,
+            production=False,
+        )
+    owner, runtime, password = await _runtime_engine(test_database_url)
+    probes = [
+        "UPDATE public.dispute_evidence SET note = 'tampered'",
+        "DELETE FROM public.dispute_evidence",
+        "TRUNCATE public.dispute_evidence",
+        "DELETE FROM public.files",
+        "TRUNCATE public.files",
+        "TRUNCATE public.disputes",
+    ]
+    try:
+        async with runtime.begin() as connection:
+            assert await connection.scalar(text("SELECT current_user")) == "mokama_app"
+            for statement in probes:
+                with pytest.raises(Exception):  # noqa: B017 - any DB refusal is the point
+                    await connection.execute(text(statement))
+    finally:
+        async with owner.begin() as connection:
+            command = await connection.scalar(
+                text("SELECT format('ALTER ROLE mokama_app PASSWORD %L', CAST(:password AS text))"),
+                {"password": None},
+            )
+            await connection.execute(text(command))
+        await runtime.dispose()
+        await owner.dispose()
+        del password
+    async with UnitOfWork(sessionmaker) as uow:
+        note = await uow.session.scalar(
+            select(DisputeEvidence.note).where(DisputeEvidence.dispute_id == dispute_id)
+        )
+        assert note == "probe"
