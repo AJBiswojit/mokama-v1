@@ -92,6 +92,10 @@ EVENT_NOTIFICATION_TYPES: dict[str, str] = {
     "work.no_show_decided": "no_show_declared",
     "work.wage_proposal_received": "wage_proposal_received",
     "work.wage_proposal_decided": "wage_proposal_decided",
+    # Prompt 16 O5'/O8A: the canonical hourly clock-out reminder is a durable,
+    # localized notification. The deprecated HOURLY_CLOCK_OUT_REMINDER alias
+    # never gets an event type of its own.
+    "work.clock_out_reminder": "clock_out_reminder",
     "work.early_finish_requested": "early_finish_requested",
     "work.early_finish_decided": "early_finish_decided",
     "external_payment.due": "external_payment_update",
@@ -152,6 +156,7 @@ EVENT_FIELDS: dict[str, frozenset[str]] = {
             "work.no_show_decided",
             "work.wage_proposal_received",
             "work.wage_proposal_decided",
+            "work.clock_out_reminder",
         )
     },
     "external_payment.due": frozenset({"user_id", "update_kind"}),

@@ -1,5 +1,123 @@
 # Implementation progress
 
+## Prompt 16 — Hourly work execution (active branch, replacement PR for #20)
+
+Branch `arena/2572ab00-mokama-v1` (replacement PR for #20, which stays open for
+the owner; the two branches were built in parallel from the same base, so neither
+is an ancestor of the other and the content reconciliation is file-by-file), based
+on `main` at `833dce1de5df2f92dc797e532ebb2924b54341a7` (merged PR #19, Prompt 15).
+Migration `0008_hourly_work_execution` is the sole head: `hourly_sessions`
+`clock_in_confirmed_by` / `no_show_declared_at` / O3A `payable_minutes` / O7A
+`approved_additional_minutes` with `worked_requires_clock_out`,
+`payable_within_worked` and `approved_within_bounds` CHECKs,
+`hourly_session_events.evidence` (JSONB, strict allowlist), and the
+`hourly_additional_work_authorizations` + `hourly_attendance_corrections` ledgers
+(runtime SELECT/INSERT/UPDATE, never DELETE). 71 ORM-registered tables; both
+downgrades refuse while their facts exist. Decisions D-16-A..D-16-N.
+
+The Prompt 16 **final policy and delivery alignment** added the owner-approved
+hourly employer-cancellation guarantee (D-16-O): the frozen 25 %/50 % percentages
+applied to the immutable original contracted base session value, protecting
+`max(earned_base_wage, guarantee)`, carved only from the base principal, never
+beyond captured capacity, never re-paying an already released amount, with the
+12 h boundary paying the guarantee but no late-cancellation Honour penalty, the
+unresolved-attendance hold preserved as recorded evidence, and RECORD_ONLY
+obligations without ESCROW operations. Production wage-policy and regulatory
+review of that guarantee is recorded as an external launch dependency.
+
+The Prompt 16 final acceptance gate (§1–§9) added executed HTTP, RECORD_ONLY and
+concurrency evidence and corrected four demonstrated defects (D-16-I daily
+self-cancel, D-16-K double bonus payment, D-16-L approval after cancellation,
+D-16-N non-party read disclosure) plus the never-armed hourly no-show reminder
+(D-16-M). See the gate report and `docs/CHANGELOG.md`.
+
+The Prompt 16 review of PR #20 found 18 defects; all are corrected:
+D-1 immutable funding anchor (clock-out writes `worked_minutes`/`payable_minutes`
+only); D-2 approval performs settlement (ESCROW release + refund of the unearned
+remainder, RECORD_ONLY obligation with 24h/72h timers); D-3 ESCROW clock-in
+requires a funded base principal; D-4 bonuses funded via `topup:bonus:{session}`;
+D-5 an accepted reduction is a minute ceiling applied once (never also deducted);
+D-6/O7A approval can never exceed `min(payable, contracted_max)`; D-7 no-show
+refunds principal, records `worker_no_show`, arms the decision timer and notifies
+both parties; D-8 the clock-out reminder is a durable localized notification;
+D-9 the fixtures now detect all of the above; D-10 `schedule_activation` arms the
+hourly timers (no-show reminder/declare, `SESSION_REMINDER`, 24h overdue; clock-out
+arms 12h/22h reminders + auto-approval); D-11 hourly audit rows use
+`hourly_session`; D-12 accept/reject re-check the worker role + live role row;
+D-13 one proposal namespace dispatching on the persisted owner; D-14 TTL from
+`WAGE_PROPOSAL_TTL_SECONDS`; D-15 the durable timer is the single expiry writer and
+the HTTP path refuses without mutating; D-16 a zero-rounded session is routed to
+support review (flagged, never silently paid or forfeited); D-17 the party read
+view never takes `FOR UPDATE`; D-18 one constant per policy value
+(`CLOCK_OUT_OVERDUE_HOURS`).
+
+Owner decisions: O5′ `SESSION_REMINDER` is the only hourly clock-out reminder and
+its handler is activated while `HOURLY_CLOCK_OUT_REMINDER` stays a permanently
+non-executable alias (owner field left at Prompt 12 provenance; the semantic
+conflict is recorded in `docs/DECISIONS.md` D-16-H and `docs/SCHEDULER.md` §16);
+O2A strict allowlisted structured provenance on every monetary event; O1A typed
+`WAGE_FLOOR_PER_HOUR_PAISE` (never derived from the daily floor, consulted only for
+reductions, fails closed, never blocks full-wage approval, synthetic test
+fixtures); O3A `payable_minutes` from `max(scheduled_start, clock_in)` with early
+presence preserved; O4A append-only attendance corrections; O6 durable
+occurrence-specific additional-hours authorizations with
+`topup:overage:{session}:{authorization}` identity; O7A bounded base minutes with
+separately identified additional minutes and preserved overage; O8A one minimal
+localized reminder template (en/hi/or) reusing existing templates elsewhere.
+
+Evidence: `tests/unit/test_hourly_state.py` (23), `tests/integration/test_work_hourly.py`
+(3, invalid D-1/D-5 assertions corrected), `tests/integration/test_work_hourly_execution.py`
+(24, one or more per audit finding, including a real `mokama_app` restricted-role
+run plus denied UPDATE/DELETE/TRUNCATE, a real claim/fence/complete auto-approval
+cycle, and the zero-due closure of a fully reduced ESCROW session),
+`tests/integration/test_work_hourly_cancellation_policy.py` (12: the seven-row §3
+matrix plus additional-work principal protection, existing-payout non-duplication,
+replay, unresolved clock-out evidence, RECORD_ONLY obligation/declaration and
+worker cancellation), `tests/integration/test_work_hourly_handlers.py` (6: hourly
+no-show reminder/declare, hourly no-show decision expiry, approval reminder,
+proposal expiry, clock-out timer deadlines and the stale-claim fence), and **six** hourly concurrency cases on
+independent PostgreSQL transactions (`test_work_hourly_concurrency.py`: manual
+vs auto approval, clock-out vs cancellation, settlement confirmation, employer vs
+employer cancellation, worker vs employer cancellation, approval vs cancellation).
+Daily suites are never cited as hourly lifecycle evidence.
+
+Local gates on the final tree: `ruff check` and `ruff format --check` clean,
+strict `mypy` clean (284 source files), `scripts/check_docs.py` (9/9),
+docker-config validation, CI-workflow structure validation and `pip-audit` (no
+known vulnerabilities) pass; `alembic heads` (`0008_hourly_work_execution`) and
+`alembic check` report no autogenerate drift on a schema recreated from scratch.
+`make ci-tests` on the committed tree: gate 1 integration **800 passed**, gate 2
+unit **609 passed**, gate 3 full suite+coverage **1,409 passed, 0 failed, 0
+skipped**, coverage **85.49%** combined line+branch — **89.19%** statement
+coverage — over 18,507 measured statements (85% floor retained; repeated runs of
+this identical code tree report 85.49–85.51% because greenlet tracing of
+post-`await` lines varies by a few lines between runs).
+
+**Coverage reconciliation (the earlier "88.39% → 85.09%" comparison was a metric
+mismatch).** The two headline numbers were not the same measurement: 88.39% was
+PR #20's *statement* percentage, while 85.09% was this branch's *combined
+line+branch* percentage (the number the 85% floor and `--cov-fail-under` use).
+Re-measured apples-to-apples on this host with the same command, toolchain and
+configuration (`coverage` 7.18.1, `source=["app"]`, `branch=true`,
+`concurrency=["thread","greenlet"]`), PR #20 at `11f608e` (its own suite, 1,359
+tests) reports **84.62% combined / 88.38% statements over 18,307 statements**,
+while this branch reports **85.49% combined / 89.19% statements over 18,507
+statements**. Both metrics are higher here and the missed-statement count fell
+from 2,127 to 2,001 despite +200 measured statements. Per module (combined
+line+branch, PR #20 → this branch): `work/hourly_lifecycle.py` 79.1% → 84.9%,
+`work/handlers.py` 62.4% → 78.9%, `payments/cancellation.py` 84.6% → 90.2%,
+`work/lifecycle.py` 90.0% → 89.9% (the one module that absorbed new code faster
+than tests), `payments/service.py` 78.8% → 80.5%, `payments/settlement.py`
+unchanged at 78.3%. Remaining gaps are concentrated in the daily handlers shared
+with Prompt 15 and in provider-dispatch failure paths that Prompt 21 owns; the
+85% floor, the exclusions and every threshold are unchanged.
+
+These numbers were measured on commit `bed7cc7`; the following head adds exactly
+one focused regression for the previously un-evidenced hourly no-show decision
+window and changes no application code, and the CI gates re-run in full on it.
+No merge, no Prompt 17 work and no real-money movement was enabled; PR #20 stays
+open for the owner and is superseded by this branch's single replacement PR.
+
 ## Prompt 15 — Per-day work execution (active branch)
 
 Branch `arena/aae02a25-mokama-v1`, based on `924b67bccd30f6524eca58721cee6f8fe97e915a` (merged PR #18, Prompt 14). Migration `0007_work_execution` (sole head) adds `work_days.no_show_declared_at`, due-nonnegative CHECKs, one-pending-wage-proposal partial unique indexes, allowlist-protected nullable job site coordinates with pair/range CHECKs, and (targeted corrections) the `work_finish_requests` mutual early-finish ledger; downgrade refuses while Prompt 15 facts exist. 69 ORM-registered tables. See `docs/WORK_EXECUTION.md` and decisions D-15-01..D-15-08.
@@ -639,7 +757,7 @@ Status options: PLANNED / IN_PROGRESS / IMPLEMENTED / SANDBOX_VERIFIED / CI_VERI
 | 13 | Payments core (ledger, provider interface, mock provider, webhooks) | MERGED | PR #17 merged into `main` (base of Prompt 14). Payment API, signed webhook inbox, column-scoped integrity migration, RECORD_ONLY declaration lifecycle. No live ESCROW or real-money movement. |
 | 14 | Escrow flows (fund, release, refund, compensation, top-up, reconciliation) | MERGED | PR #18 merged into `main` at `924b67bc`. Migration `0006_escrow_lifecycle`; see Prompt 14 section. |
 | 15 | Per-day work execution | IMPLEMENTED | Branch `arena/aae02a25-mokama-v1` (PR pending). Migration `0007_work_execution`; see Prompt 15 section and `docs/WORK_EXECUTION.md`. |
-| 16 | Hourly work execution | PLANNED | — |
+| 16 | Hourly work execution | IMPLEMENTED | Branch `arena/568ec0a0-mokama-v1` (PR #20). Migration `0008_hourly_work_execution`; see the Prompt 16 section, `docs/WORK_EXECUTION.md` and decisions D-16-A..H. |
 | 17 | Disputes | PLANNED | — |
 | 18 | Admin console APIs | PLANNED | — |
 | 19 | AI module | PLANNED | — |

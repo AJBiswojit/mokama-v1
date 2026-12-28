@@ -31,6 +31,8 @@ from app.db.models.payments import EscrowTranche, ExternalPaymentRecord, Payment
 from app.db.models.trust_ops import AuditLog, OutboxEvent
 from app.db.models.work import (
     ArrivalCheck,
+    HourlySession,
+    HourlySessionEvent,
     WageProposal,
     WorkDay,
     WorkDayEvent,
@@ -47,6 +49,7 @@ from app.modules.payments.settlement import release_tranche
 from app.modules.reference.settings_registry import BY_KEY
 from app.modules.requests.state import assignment_transition_for
 from app.modules.scheduler import service as scheduler
+from app.modules.work.hourly import CLOCK_OUT_OVERDUE_HOURS, TERMINAL_SESSION_STATES
 from app.modules.work.state import (
     PRE_FINISH_DAY_STATES,
     TERMINAL_DAY_STATES,
@@ -172,9 +175,22 @@ async def _notify(
 
 
 async def _cancel_timers(
-    session: TransactionSession, day_id: uuid.UUID, now: dt.datetime, types: tuple[str, ...]
+    session: TransactionSession,
+    day_id: uuid.UUID,
+    now: dt.datetime,
+    types: tuple[str, ...],
+    *,
+    skip: str | None = None,
 ) -> None:
+    """Cancel timers for one work unit, never the action executing right now.
+
+    D-16-I: a transition must not cancel its own claimed action. The action is
+    completed through the scheduler's fence/complete path, and cancelling it
+    first would leave ``done`` with a cancel reason.
+    """
     for action_type in types:
+        if skip is not None and action_type == skip:
+            continue
         await cancel_action(session, action_type, day_id, now)
 
 
@@ -343,6 +359,83 @@ async def schedule_activation(
             entity_type="work_unit",
             entity_id=day.id,
             run_at=day.scheduled_end_at + dt.timedelta(seconds=escalation_seconds),
+        )
+    await _schedule_hourly_activation(
+        session,
+        assignment,
+        now=now,
+        declare_seconds=declare_seconds,
+        reminder_seconds=reminder_seconds,
+    )
+
+
+async def _schedule_hourly_activation(
+    session: TransactionSession,
+    assignment: BookingAssignment,
+    *,
+    now: dt.datetime,
+    declare_seconds: int,
+    reminder_seconds: int = 0,
+) -> None:
+    """Prompt 16 D-10/O5': make the hourly timers actually reachable.
+
+    Without this, the hourly reminder/overdue/no-show handlers exist but nothing
+    ever schedules them. Three canonical action types are used:
+
+    * ``NO_SHOW_DECLARE`` (``work_unit``) — an hourly session is a work unit, so
+      the same canonical timer declares its no-show at the frozen cutoff.
+    * ``SESSION_REMINDER`` (``hourly_session``) — the *only* clock-out reminder
+      (owner decision O5'); the deprecated ``HOURLY_CLOCK_OUT_REMINDER`` alias is
+      never scheduled.
+    * ``HOURLY_CLOCK_OUT_OVERDUE`` (``hourly_session``) — 24h escalation.
+    """
+    sessions = (
+        (
+            await session.execute(
+                select(HourlySession)
+                .where(HourlySession.assignment_id == assignment.id)
+                .order_by(HourlySession.scheduled_start_at)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for hourly in sessions:
+        if hourly.status != "SCHEDULED":
+            continue
+        cutoff = no_show_cutoff(hourly.scheduled_start_at, hourly.scheduled_end_at, declare_seconds)
+        # §7: the Part M "shift start + 2h" reminder applies to an hourly session
+        # exactly as it does to a daily work day — an hourly session is a work
+        # unit. Without this the handler exists but nothing ever arms it.
+        reminder_at = no_show_reminder_at(hourly.scheduled_start_at, cutoff, reminder_seconds)
+        if reminder_at > now:
+            await scheduler.schedule(
+                session,
+                action_type="NO_SHOW_REMINDER",
+                entity_type="work_unit",
+                entity_id=hourly.id,
+                run_at=reminder_at,
+            )
+        await scheduler.schedule(
+            session,
+            action_type="NO_SHOW_DECLARE",
+            entity_type="work_unit",
+            entity_id=hourly.id,
+            run_at=cutoff,
+        )
+        await scheduler.schedule(
+            session,
+            action_type="SESSION_REMINDER",
+            entity_type="hourly_session",
+            entity_id=hourly.id,
+            run_at=max(hourly.scheduled_end_at, now),
+        )
+        await scheduler.schedule(
+            session,
+            action_type="HOURLY_CLOCK_OUT_OVERDUE",
+            entity_type="hourly_session",
+            entity_id=hourly.id,
+            run_at=hourly.scheduled_end_at + dt.timedelta(hours=CLOCK_OUT_OVERDUE_HOURS),
         )
 
 
@@ -1254,7 +1347,12 @@ async def on_topup_funded(
 ) -> None:
     """Capture hook: a bonus top-up funded after approval releases at once."""
     if tranche.work_day_id is None:
-        return  # hourly top-ups are Prompt 16
+        # Prompt 16: hourly bonus/overage occurrences release on their own
+        # identity, once, from the funded occurrence's own principal.
+        from app.modules.work.hourly_lifecycle import on_hourly_topup_funded
+
+        await on_hourly_topup_funded(session, tranche, now=now)
+        return
     day = await session.scalar(
         select(WorkDay).where(WorkDay.id == tranche.work_day_id).with_for_update()
     )
@@ -1282,6 +1380,7 @@ async def approve_day(
     now: dt.datetime,
     settings: Any = None,
     bonus_paise: int = 0,
+    running_action_type: str | None = None,
 ) -> dict[str, Any]:
     """Approve a finished day and initiate settlement (never marks PAID).
 
@@ -1333,7 +1432,11 @@ async def approve_day(
         now=now,
     )
     await _cancel_timers(
-        session, day.id, now, ("APPROVAL_REMINDER_12H", "APPROVAL_REMINDER_22H", "AUTO_APPROVE")
+        session,
+        day.id,
+        now,
+        ("APPROVAL_REMINDER_12H", "APPROVAL_REMINDER_22H", "AUTO_APPROVE"),
+        skip=running_action_type,
     )
     topup_result: dict[str, Any] | None = None
     if assignment.payment_mode == "ESCROW":
@@ -1459,7 +1562,14 @@ async def approve_day(
     result: dict[str, Any] = {"status": day.status, "due_paise": due_total}
     if topup_result is not None:
         result["bonus_topup"] = topup_result
-    await maybe_complete_job(session, job, assignment, now=now, settings=settings)
+    await maybe_complete_job(
+        session,
+        job,
+        assignment,
+        now=now,
+        settings=settings,
+        running_action_type=running_action_type,
+    )
     return result
 
 
@@ -2113,6 +2223,138 @@ async def _employer_on_time_ok(
     return True
 
 
+async def _pending_no_show_sessions(
+    session: TransactionSession, assignment_id: uuid.UUID
+) -> list[HourlySession]:
+    """Hourly NO_SHOW sessions whose 24h employer decision is still open."""
+    rows = (
+        (
+            await session.execute(
+                select(HourlySession)
+                .where(
+                    HourlySession.assignment_id == assignment_id,
+                    HourlySession.status == "NO_SHOW",
+                )
+                .order_by(HourlySession.scheduled_start_at)
+                .with_for_update()
+            )
+        )
+        .scalars()
+        .all()
+    )
+    result: list[HourlySession] = []
+    for row in rows:
+        decided = await session.scalar(
+            select(HourlySessionEvent.id).where(
+                HourlySessionEvent.session_id == row.id,
+                HourlySessionEvent.event_key.like(f"hourly:{row.id}:no_show_decision:%"),
+            )
+        )
+        if decided is None:
+            result.append(row)
+    return result
+
+
+async def _hourly_completion_honour(
+    session: TransactionSession,
+    *,
+    assignment: BookingAssignment,
+    sessions: list[HourlySession],
+    now: dt.datetime,
+    settings: Any,
+) -> None:
+    """Completion rewards for an hourly job (Prompt 16 item 7 / Part M M6).
+
+    Only actually paid work qualifies: a PAID session that earned nothing (an
+    independent zero-due outcome) must not mint a completed-work reward, and
+    the employer's on-time reward additionally requires its own timely approval
+    plus confirmed funding/payment.
+    """
+    earning = [row for row in sessions if (row.final_amount_paise or 0) > 0]
+    if not earning:
+        return
+    first = earning[0]
+    base = await _base_tranche(session, assignment.id, first.id)
+    # Honour evidence is a shared, strict contract (extra fields forbidden), so
+    # the hourly unit identity rides in ``payment_reference``.
+    evidence: dict[str, Any] = {
+        "assignment_id": str(assignment.id),
+        "completed_at": now.isoformat(),
+        "payment_confirmed": True,
+        "payment_mode": assignment.payment_mode,
+        "payment_reference": str(base.id) if base is not None else str(first.id),
+    }
+    if assignment.payment_mode == "RECORD_ONLY":
+        evidence["external_payment_confirmed"] = True
+    for user_id, role in ((assignment.worker_id, "worker"), (assignment.employer_id, "employer")):
+        await _honour(
+            session,
+            user_id=user_id,
+            role=role,
+            event_type="completed_work",
+            scope_type="assignment",
+            scope_id=str(assignment.id),
+            reason="completed_work",
+            actor_type="system",
+            actor_id=None,
+            now=now,
+            settings=settings,
+            evidence=evidence,
+        )
+    if all(row.approved_by == "employer" for row in sessions) and await _hourly_funding_on_time(
+        session, assignment, sessions
+    ):
+        await _honour(
+            session,
+            user_id=assignment.employer_id,
+            role="employer",
+            event_type="employer_on_time",
+            scope_type="assignment",
+            scope_id=str(assignment.id),
+            reason="employer_on_time",
+            actor_type="system",
+            actor_id=None,
+            now=now,
+            settings=settings,
+            evidence={
+                "assignment_id": str(assignment.id),
+                "payment_mode": assignment.payment_mode,
+                "funding_on_time": True if assignment.payment_mode == "ESCROW" else None,
+                "approval_on_time": True,
+                "payment_on_time": True,
+            },
+        )
+
+
+async def _hourly_funding_on_time(
+    session: TransactionSession,
+    assignment: BookingAssignment,
+    sessions: list[HourlySession],
+) -> bool:
+    if assignment.payment_mode != "ESCROW":
+        return True
+    tranches = (
+        (
+            await session.execute(
+                select(EscrowTranche).where(
+                    EscrowTranche.assignment_id == assignment.id,
+                    EscrowTranche.kind == "hourly",
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not tranches:
+        return False
+    for tranche in tranches:
+        if tranche.funded_at is None:
+            return False
+        if tranche.funding_deadline is not None and tranche.funded_at > tranche.funding_deadline:
+            return False
+    return True
+
+
 async def maybe_complete_job(
     session: TransactionSession,
     job: Job,
@@ -2120,6 +2362,7 @@ async def maybe_complete_job(
     *,
     now: dt.datetime,
     settings: Any = None,
+    running_action_type: str | None = None,
 ) -> bool:
     """Derive job COMPLETED exactly once when every unit is terminal.
 
@@ -2144,9 +2387,22 @@ async def maybe_complete_job(
         .scalars()
         .all()
     )
-    if not days:
+    sessions = (
+        (
+            await session.execute(
+                select(HourlySession)
+                .where(HourlySession.assignment_id == assignment.id)
+                .order_by(HourlySession.scheduled_start_at)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not days and not sessions:
         return False
-    if any(day.status == "DISPUTED" for day in days):
+    if any(day.status == "DISPUTED" for day in days) or any(
+        row.status == "DISPUTED" for row in sessions
+    ):
         return False
     # A NO_SHOW with no employer decision yet is unresolved (Prompt 15 item
     # 6: job outcomes derive when every day is PAID/ABSENT/NO_SHOW
@@ -2157,9 +2413,17 @@ async def maybe_complete_job(
         session, assignment.id
     ):
         return False
+    if any(row.status == "NO_SHOW" for row in sessions) and await _pending_no_show_sessions(
+        session, assignment.id
+    ):
+        return False
     if not all(day.status in TERMINAL_DAY_STATES for day in days):
         return False
+    if not all(row.status in TERMINAL_SESSION_STATES for row in sessions):
+        return False
     if any(day.status == "PAID" and day.payment_state != "SETTLED" for day in days):
+        return False
+    if any(row.status == "PAID" and row.payment_state != "SETTLED" for row in sessions):
         return False
     assignment_transition_for(assignment.status, "completed")
     edge = edge_for(Transition.WORK_COMPLETE, job.status)
@@ -2183,8 +2447,18 @@ async def maybe_complete_job(
         )
     )
     for day in days:
-        await _cancel_timers(session, day.id, now, _DAY_TIMERS)
+        await _cancel_timers(session, day.id, now, _DAY_TIMERS, skip=running_action_type)
     await _audit(session, "work.job_completed", "job", job.id)
+    paid_sessions = [row for row in sessions if row.status == "PAID"]
+    if not days and paid_sessions:
+        await _hourly_completion_honour(
+            session,
+            assignment=assignment,
+            sessions=paid_sessions,
+            now=now,
+            settings=settings,
+        )
+        return True
     paid_days = [day for day in days if day.status == "PAID"]
     if paid_days:
         first_paid = paid_days[0]

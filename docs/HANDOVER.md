@@ -1,6 +1,49 @@
 # Session handover
 
-## Current task — Prompt 15: Per-day work execution
+## Current task — Prompt 16: Hourly work execution (final policy alignment)
+
+Prompt 16 is delivered on branch `arena/2572ab00-mokama-v1`, based on `main` at
+`833dce1de5df2f92dc797e532ebb2924b54341a7` (merged PR #19, Prompt 15). It
+supersedes PR **#20** (head `arena/568ec0a0-mokama-v1`, left open for the owner):
+the two branches were built in parallel from the same base, so this branch cannot
+be fast-forwarded onto #20 and #20 cannot be fast-forwarded onto this one. The
+content reconciliation is recorded in the replacement PR description: every
+public function and every test name that #20 adds exists here, all 19 differing
+files are present on both sides, and the only textual "losses" are refactors
+(migration grants are *stricter* here — column-level `UPDATE` instead of
+table-wide) plus this branch's own newer documentation.
+
+State: `0008_hourly_work_execution` is the sole head (71 ORM-registered tables).
+The hourly machine is `app/modules/work/hourly.py` (pure policy) plus
+`hourly_lifecycle.py` (durable transitions); it reuses the Prompt 15 session row,
+the append-only `hourly_session_events` ledger, the Prompt 14 settlement verbs and
+the Prompt 09 scheduler. `computed_amount_paise` is the immutable funding anchor;
+O3A payable minutes, O7A approved base/additional minutes and the outstanding
+overage stay separately identifiable; approval settles, and `PAID` comes only from
+provider/counterparty confirmation. See `docs/WORK_EXECUTION.md` (hourly section),
+`docs/DECISIONS.md` D-16-A..O, `docs/SCHEDULER.md` §16 and
+`docs/SCHEMA_INVENTORY.md`.
+
+Delivered in this final alignment:
+D-16-A..N (audit corrections, executed HTTP/RECORD_ONLY/concurrency evidence,
+contested-obligation and ledger conservation proofs, cancellation-then-approval
+convergence, executed timer inventory) and **D-16-O**, the owner-approved hourly
+employer-cancellation guarantee (12h window, frozen 25 %/50 % percentages, the
+immutable base session value as reference, `max(earned, guarantee)` protection,
+carve only from the base principal, never beyond captured capacity, never a
+re-payment, worker cancellations unchanged, RECORD_ONLY obligations without ESCROW
+operations). `tests/integration/test_work_hourly_cancellation_policy.py` is the
+numeric §3 matrix and `tests/integration/test_work_hourly_handlers.py` the §4
+focused handler/fence coverage.
+
+Not done / next owners: Prompt 17 adjudicates contested attendance corrections,
+claimed no-shows and unfunded overage obligations (preserved, never silently paid
+or dropped). Production **wage-policy and regulatory review of the D-16-O
+percentage guarantee** must complete before ESCROW runs live (recorded as an
+external launch dependency in D-16-O and `docs/WORK_EXECUTION.md`). Real provider
+execution is Prompt 21.
+
+## Previous task — Prompt 15: Per-day work execution
 
 Branch `arena/aae02a25-mokama-v1`, based on `main` at
 `924b67bccd30f6524eca58721cee6f8fe97e915a` (merged PR #18, Prompt 14).

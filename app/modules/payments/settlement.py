@@ -196,6 +196,12 @@ async def sync_work_payment(
                     now=now,
                     settings=settings,
                 )
+            elif not was_settled and isinstance(unit, HourlySession):
+                # Prompt 16 §5: the hourly PAID callback is the mirror of the
+                # daily one and runs only on provider-confirmed settlement.
+                from app.modules.work.hourly_lifecycle import on_hourly_settled
+
+                await on_hourly_settled(session, unit, now=now, settings=settings)
             return
     if any(row.kind == "RELEASE" and row.capture_id in base_captures for row in confirmed):
         unit.payment_state = "PARTIALLY_PAID"

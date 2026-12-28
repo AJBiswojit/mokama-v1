@@ -1,5 +1,126 @@
 # Changelog
 
+## Prompt 16 final policy alignment — hourly cancellation guarantee (2026-12-27)
+
+Owner-approved policy D-16-O replaces the undefined hourly compensation basis of
+D-16-J (the hold itself is kept).
+
+- **Employer-cancellation guarantee (D-16-O)** — one engine
+  (`payments/cancellation.py`) now protects `max(earned_base_wage, guarantee)` for
+  an employer-cancelled hourly session, using the frozen booking percentages and
+  the immutable original contracted base session value
+  (`computed_amount_paise`) as reference: nothing beyond 12 h before the start,
+  25 % exactly at 12 h *without* the late-cancellation Honour penalty, 25 % plus
+  the existing penalty inside 12 h, 50 % after a trusted arrival. The guarantee is
+  carved only from the session's own base principal, never from an
+  additional-hour tranche, never beyond captured-and-available capacity, and never
+  re-pays an amount an earlier settlement already released. Earned wages are
+  never refunded or reduced; worker cancellations are unchanged; `ON_THE_WAY` is
+  not a trusted arrival.
+- **Unresolved attendance still holds (D-16-J, amended)** — a clocked-in session
+  without a clock-out keeps its principal and records the applicable guarantee as
+  append-only `hourly_session_events` evidence
+  (`employer_cancel_compensation_hold`, one row per held tranche) instead of
+  issuing an irreversible percentage refund that could destroy a larger earned
+  wage.
+- **RECORD_ONLY obligations** — the same numbers become an authorized
+  `external_payment_records` obligation (session `DUE`, both parties notified,
+  zero ESCROW operations, no claim that money moved). `declare_external_payment`
+  accepts that amount only when the append-only evidence authorizes it and the
+  record matches it exactly; a later approval accepts the wage/obligation
+  mismatch only against the same evidence.
+- **Evidence** — `tests/integration/test_work_hourly_cancellation_policy.py`
+  implements the seven-row §3 matrix (12 h + 1 s, exactly 12 h, 12 h − 1 s,
+  trusted arrival, 1 h / 3 h / 4 h earned) plus additional-work principal
+  protection, existing-payout non-duplication, replay, unresolved clock-out
+  preservation, RECORD_ONLY obligations/declaration and worker cancellation;
+  `tests/integration/test_work_hourly_handlers.py` adds focused hourly handler and
+  stale-claim fence coverage (§4), and `test_work_hourly_concurrency.py` now runs
+  six hourly races on independent PostgreSQL transactions (employer vs employer
+  and worker vs employer cancellation and approval vs cancellation join the three
+  original cases), so every hourly monetary path has direct concurrency evidence.
+- **Evidence-gap closure** — the hourly branch of the 24h employer no-show
+  decision window (`resolve_no_show_decision`) had no executed evidence; it now
+  has one focused regression asserting the window is enforced, the resolution is
+  recorded exactly once with `replacement_shift_created = false`, and the
+  declaration's principal refund is never repeated. No application code changed.
+- **External launch dependency** — production wage-policy review (labour-law and
+  tax treatment of percentage cancellation compensation) and regulatory review
+  are recorded as blocking ESCROW go-live, not code-completable.
+
+
+## Prompt 16 acceptance gate — executed evidence and four corrections (2026-12-27)
+
+The final targeted gate re-used the delivered evidence, reproduced the two
+outstanding risks and fixed the defects it demonstrated. Decisions D-16-I..D-16-N.
+
+- **§2 daily self-cancel reproduced and fixed (D-16-I)** — a real scheduler-claimed
+  `AUTO_APPROVE` completed by `approve_day` hit
+  `ck_scheduled_actions_cancelled_state_coherent`; the shared scheduler call now
+  completes the executing row and work timers cancel with `skip=`. Daily suite 47
+  passed; hourly behaviour unchanged.
+- **§5 double bonus payment fixed (D-16-K)** — acceptance no longer writes money;
+  `approve` is the single writer of `wage_adjustment_paise`. A 240 + 30 minute
+  session with a 5 000 bonus now settles 50 000, releasing the bonus tranche and
+  the overage tranche once each.
+- **§8 approval after cancellation fixed (D-16-L)** — approval following a
+  post-clock-out cancellation previously raised `capture_capacity_exceeded` and
+  left the session `CLOCKED_OUT` with money already paid. It now records the
+  approval from the released capacity (`SETTLED`, no second release).
+- **§7 confidentiality fixed (D-16-N)** — `GET /sessions/{id}` answers `404` to a
+  non-party instead of disclosing existence with `403`.
+- **§7 inventory fixed (D-16-M)** — `NO_SHOW_REMINDER` is now armed for hourly
+  sessions, matching `docs/SCHEDULER.md` §16.
+- **New executed evidence** — `test_work_hourly_api.py` (3 ASGI tests),
+  `test_work_hourly_record_only.py` (4 RECORD_ONLY end-to-end scenarios),
+  `test_work_hourly_concurrency.py` (3 independent-transaction races), plus
+  §5 contested-obligation/ledger-conservation, cancellation-then-approval and
+  timer-inventory tests in `test_work_hourly_execution.py`.
+- **§3 privileges** — the runtime role's column-level `UPDATE` grants and the
+  `42501` denials are recorded in `docs/WORK_EXECUTION.md` (append-only ledgers,
+  no `DELETE`/`TRUNCATE`).
+
+## Prompt 16 — hourly work execution: audit corrections and completion (2026-12-27)
+
+PR #20 review found 18 defects (D-1…D-18) in the hourly slice; this entry records
+the corrections. Decisions D-16-A..D-16-H. The legacy Prompt 16 instructions and
+the binding V3 contracts (Part M) are unchanged.
+
+- **Money never rewrites its own anchor (D-1)** — `computed_amount_paise` stays
+  the immutable funding anchor; clock-out records `clock_out_at`,
+  `worked_minutes` (ROUND_HALF_UP) and O3A `payable_minutes`.
+- **Approval settles (D-2/D-4)** — ESCROW is released from the anchor and each
+  funded additional occurrence (`work-hourly-overage:{session}:{authorization}`),
+  unearned remainder refunded, bonuses funded through `topup:bonus:{session}`;
+  RECORD_ONLY creates the obligation and arms 24h/72h timers. `PAID` only from
+  provider/counterparty confirmation.
+- **Funded work only (D-3)** — an ESCROW session cannot clock in before its base
+  principal is funded.
+- **No double deduction (D-5), no over-approval (D-6), O7A bounds** — an accepted
+  reduction sets the approved-minute ceiling once; approval can never exceed
+  `min(payable, contracted_max)`; additional minutes are separately identified and
+  only payable when funded, with the rest preserved as an outstanding obligation.
+- **No-show and missing clock-out (D-7/D-8)** — principal refund, `worker_no_show`,
+  decision timer and both notifications; the clock-out reminder is a durable
+  localized notification.
+- **Scheduler reachable (D-10, O5′)** — `schedule_activation` arms the hourly
+  no-show reminder/declare, `SESSION_REMINDER` (the only clock-out reminder; the
+  `HOURLY_CLOCK_OUT_REMINDER` alias stays non-executable) and the 24h overdue
+  escalation; clock-out arms the 12h/22h reminders and auto-approval.
+- **Audit identity (D-11), authorization (D-12/D-13), TTL (D-14), expiry writer
+  (D-15), zero-rounded review (D-16), lock-free reads (D-17), one constant per
+  policy value (D-18).**
+- **O2A/O1A** — strict allowlisted `hourly_session_events.evidence`; a typed
+  `WAGE_FLOOR_PER_HOUR_PAISE` that is never derived from the daily floor, fails
+  closed only for reductions and never blocks a full-wage approval.
+- **O4A/O6/O8A** — append-only worker attendance corrections, durable
+  occurrence-specific additional-hours authorizations, and minimal localized
+  notifications (`clock_out_reminder` in en/hi/or).
+- Migration `0008_hourly_work_execution` (amended in place, 71 tables): the two
+  new ledgers, the hourly provenance columns/CHECKs and the JSONB evidence column;
+  guarded downgrade; append-only runtime protections re-asserted and tested with
+  real `mokama_app` credentials.
+
 ## Prompt 15 targeted corrections — mutual early finish, snapshot no-show policy, timer reconciliation (2026-12-27)
 
 Owner-directed corrections after the Prompt 15 acceptance review (PR #19);

@@ -35,16 +35,24 @@ class PaymentProvider(Protocol):
 
     # Worker payout onboarding (vendor / linked account)
     async def create_vendor(self, req: CreateVendorRequest) -> VendorResult: ...
-    async def get_vendor(self, vendor_id: str) -> VendorStatus: ...          # kyc status
+    async def get_vendor(self, vendor_id: str) -> VendorStatus: ...  # kyc status
 
     # Employer funding
-    async def create_order(self, req: CreateOrderRequest) -> OrderResult: ...  # amount, vendor split, hold_until, ref, expiry
+    async def create_order(
+        self, req: CreateOrderRequest
+    ) -> OrderResult: ...  # amount, vendor split, hold_until, ref, expiry
     async def get_payment(self, provider_payment_id: str) -> PaymentInfo: ...
 
     # Holding and releasing
-    async def set_hold(self, req: SetHoldRequest) -> HoldResult: ...           # extend or set settlement eligibility date
-    async def release(self, req: ReleaseRequest) -> ReleaseResult: ...         # make vendor share eligible now (or transfer)
-    async def refund(self, req: RefundRequest) -> RefundResult: ...            # full or partial, idempotent ref
+    async def set_hold(
+        self, req: SetHoldRequest
+    ) -> HoldResult: ...  # extend or set settlement eligibility date
+    async def release(
+        self, req: ReleaseRequest
+    ) -> ReleaseResult: ...  # make vendor share eligible now (or transfer)
+    async def refund(
+        self, req: RefundRequest
+    ) -> RefundResult: ...  # full or partial, idempotent ref
 
     # Events and reconciliation
     def verify_webhook(self, headers: dict, raw_body: bytes) -> ProviderEvent: ...

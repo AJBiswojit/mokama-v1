@@ -193,7 +193,7 @@ All POSTs are idempotency-keyed; parties are rechecked under lock and the
 acting role is revalidated live (suspended roles lose new-work actions but
 retain wage-proposal response access).
 
-## Schema (migration `0007_work_execution`)
+## Schema (migrations `0007_work_execution`, `0008_hourly_work_execution`)
 
 Adds `work_days.no_show_declared_at`; nonnegative due/adjustment CHECKs;
 partial unique indexes guaranteeing at most one pending wage proposal per
@@ -202,8 +202,17 @@ with pair and range CHECKs. The targeted corrections add the
 `work_finish_requests` ledger (one mutual early-finish request per ask:
 `PENDING → ACCEPTED | REJECTED | SUPERSEDED`, at most one pending per day via
 partial unique index, composite FK to the work day, runtime grants
-SELECT/INSERT/UPDATE with no DELETE) — 69 application tables in total.
-Downgrade refuses while Prompt 15 facts exist (including finish requests).
+SELECT/INSERT/UPDATE with no DELETE). Migration `0008_hourly_work_execution`
+adds the hourly provenance above — `clock_in_confirmed_by`,
+`no_show_declared_at`, O3A `payable_minutes`, O7A `approved_additional_minutes`
+with `worked_requires_clock_out` / `payable_within_worked` /
+`approved_within_bounds` CHECKs, `hourly_session_events.evidence` (JSONB,
+strict allowlist) and the `hourly_additional_work_authorizations` /
+`hourly_attendance_corrections` ledgers (runtime SELECT/INSERT/UPDATE, never
+DELETE) — 71 application tables in total. The append-only SELECT/INSERT-only
+protection on `hourly_session_events` and `audit_log` is re-asserted and tested
+with real `mokama_app` credentials. Both downgrades refuse while their facts
+exist.
 
 ## Tests
 
@@ -231,11 +240,218 @@ Downgrade refuses while Prompt 15 facts exist (including finish requests).
   report-no-show evidence-only; mark-absent; decision cancel over HTTP;
   mutual early finish over HTTP (early tap refused, idempotent request,
   pending request on the day view, accept finishes the day).
+- `tests/unit/test_hourly_state.py` — hourly policy: transition table, exact
+  elapsed seconds, ROUND_HALF_UP minute rounding (D-16-A), O3A payable
+  commencement/early-arrival split, O7A approval bounds, cumulative base /
+  additional split without rounding drift (1 min = 167, 3 min = 500), the
+  zero-rounded review predicate and the frozen accounting projection.
+- `tests/integration/test_work_hourly_execution.py` — real-PostgreSQL matrix for
+  the audit findings: D-1 immutable anchor + O2A event evidence, O3A early
+  arrival, D-3 unfunded clock-in, D-2 ESCROW release/refund, D-5 accepted
+  reduction applied once, D-6 over-approval refused, unilateral reduction
+  refused, D-7 no-show refund/Honour/decision timer/notifications, D-8 reminder
+  notifications + overdue escalation without inventing a clock-out, D-11 hourly
+  audit entity type, D-12/D-13/D-14/D-15 proposal authorization, settings TTL,
+  durable expiry writer, O1A typed floor failing closed, O6 additional-hours
+  authorization/funding/release, unfunded overage preserved as an obligation,
+  O4A append-only corrections, D-16 zero-rounded review, D-17 lock-free reads
+  (proved while another transaction holds the row lock), RECORD_ONLY
+  obligations without ESCROW rows, PAID only from confirmed settlement, D-10
+  activation timers, the prompt-16 item 6 approval window driven through a real
+  claim/fence/complete cycle, and the restricted `mokama_app` role exercising
+  the whole path plus refused UPDATE/DELETE/TRUNCATE on the append-only
+  ledgers.
+
+- `tests/integration/test_work_hourly_cancellation_policy.py` — the D-16-O §3
+  numeric matrix on a 4h/10 000-per-hour session (12 h + 1 s ⇒ 0, exactly 12 h ⇒
+  10 000 with no Honour penalty, 12 h − 1 s ⇒ 10 000 + late penalty, trusted
+  arrival ⇒ 20 000, 1 h ⇒ 20 000, 3 h ⇒ 30 000, 4 h ⇒ 40 000), plus
+  additional-work principal protection, existing-payout non-duplication, replay
+  refusal, unresolved clock-out evidence, RECORD_ONLY obligation/declaration and
+  unchanged worker-cancellation protections.
+- `tests/integration/test_work_hourly_handlers.py` — the hourly timer handlers
+  reached directly (no-show reminder and system declaration with their
+  `deadline_not_reached`/`state_moved_on`/`arrival_recorded` guards, hourly
+  approval reminder, hourly proposal expiry, both clock-out timer deadlines, the
+  24h hourly no-show decision expiry resolving once without a second refund) and
+  the stale-claim fence aborting an `AUTO_APPROVE` handler with no state change,
+  no notification and no payment operation.
+- `tests/integration/test_work_hourly_concurrency.py` — six hourly races on
+  independent PostgreSQL transactions: manual vs auto approval, clock-out vs
+  cancellation, settlement confirmation, employer vs employer cancellation,
+  worker vs employer cancellation and approval vs cancellation. Daily
+  concurrency tests are never presented as hourly lifecycle evidence.
+
+## Hourly execution (Prompt 16)
+
+The hourly machine lives in `app/modules/work/hourly.py` (pure policy) and
+`app/modules/work/hourly_lifecycle.py` (durable transitions). It reuses the
+Prompt 15 bootstrap-created `HourlySession`, the `hourly_session_events`
+append-only ledger, `ArrivalCheck`, `WageProposal`, the canonical row-lock order
+(`job → assignment → hourly_session → proposal`), the Prompt 14 settlement verbs
+and the Prompt 09 scheduler. No second state machine, engine or table family was
+introduced.
+
+### Quantities that stay separately identifiable (§4)
+
+| Quantity | Where | Meaning |
+| --- | --- | --- |
+| `recorded_seconds` | derived | exact clock-in → clock-out duration (Decimal) |
+| `early_arrival_seconds` | derived | presence before the scheduled start: preserved evidence, not auto-paid (O3A) |
+| `worked_minutes` | `hourly_sessions.worked_minutes` | ROUND_HALF_UP attendance minutes (D-16-A) |
+| `payable_minutes` | `hourly_sessions.payable_minutes` | O3A ordinary payable minutes: `max(scheduled_start, clock_in) → clock_out` |
+| `max_minutes` / `computed_amount_paise` | bootstrap | contracted capacity and the **immutable funding anchor** (D-1) |
+| `approved_minutes` | `hourly_sessions.approved_minutes` | approved **base** minutes, `0 ≤ x ≤ min(worked, contracted_max)` (O7A) |
+| `approved_additional_minutes` | `hourly_sessions.approved_additional_minutes` | additional legitimate minutes, only when a funded occurrence covers them (O6/O7A) |
+| `outstanding_overage_minutes` | projection | payable minutes neither approved nor funded: a preserved obligation, never truncated |
+| `wage_adjustment_paise` | `hourly_sessions.wage_adjustment_paise` | accepted bonus money only; a minute-reduction is **never** also deducted here (D-5) |
+| `final_amount_paise` | approval | earned total actually owed |
+
+Money is integer paise: `hourly_amount(rate, minutes)` rounds HALF_UP once, and
+base/additional splits use cumulative differences so `base + additional` always
+equals the same total (1 min = 167 paise, 3 min = 500 paise, never 501).
+
+### Transitions
+
+`on-the-way → clock-in → (employer/system confirm) → clock-out → approve →
+PAID`, with `NO_SHOW`, `DISPUTED` and `CANCELLED` as specified by E5.
+`clock_in` refuses an unfunded ESCROW session (D-3: `accepted_awaiting_funding`
+is never permission to work). Approval bounds are enforced against the persisted
+record, not the request: over-approval is refused (D-6) and a reduction requires
+an accepted proposal (no unilateral reduction). `PAID` is written only by the
+provider/external confirmation hooks (`on_hourly_settled`,
+`on_hourly_external_settled`), never by approval.
+
+### Settlement
+
+* ESCROW approval releases `hourly_amount(rate, approved_base)` from the base
+  tranche (refunding the unearned remainder) and releases each approved
+  additional occurrence from **its own** funded top-up, with the stable reason
+  `work-hourly-overage:{session_id}:{authorization_id}` so a replay or a late
+  capture cannot duplicate a release.
+* Bonus money is funded through `topup:bonus:{session_id}`; additional hours use
+  `topup:overage:{session_id}:{authorization_id}` (a static per-session key would
+  let a second increment reuse the first tranche).
+* RECORD_ONLY approval creates the `external_payment_records` obligation (no
+  ESCROW call), arms the 24h reminder and 72h escalation, and notifies both
+  parties; the hourly PAID callback runs from the counterparty-confirmed receipt.
+* A zero-earned RECORD_ONLY session settles to `PAID` through the same
+  zero-due path as Prompt 15.
+
+### Employer cancellation (D-16-O)
+
+The single settlement loop in `payments/cancellation.py` implements the
+owner-approved hourly guarantee. The reference value is the immutable original
+contracted base session amount (`computed_amount_paise` = accepted rate ×
+contracted minutes, `ROUND_HALF_UP`), never bonuses or additional-hour top-ups.
+
+| Cancelled by the employer | Worker receives | Honour |
+| --- | --- | --- |
+| > 12 h before start | 0 (full refund) | none |
+| exactly 12 h before start | 25 % (10 000 of 40 000) | none |
+| < 12 h before start | 25 % | existing late-cancel rule |
+| after trusted arrival | `max(earned, 50 %)` | existing rules |
+| 1 h earned of 4 h | 20 000 (10 000 earned + 10 000 guarantee) | — |
+| 3 h earned of 4 h | 30 000, refund 10 000 | — |
+| 4 h earned of 4 h | 40 000, refund 0 | — |
+
+Rules enforced by the engine: never more than captured-and-available capacity,
+never a re-payment of an already released amount, never a refund of earned wages,
+never a carve from an additional-work tranche, and never a fabricated minute.
+`ON_THE_WAY` is not a trusted arrival.
+
+When attendance is unresolved (clocked in, not clocked out) D-16-J still holds
+the principal, because an immediate percentage refund could destroy a larger
+earned wage; the applicable guarantee is recorded as append-only evidence
+(`employer_cancel_compensation_hold`) for review and the session settles through
+its later clock-out. Worker cancellations are unchanged.
+
+RECORD_ONLY applies the same numbers as an authorized
+`external_payment_records` obligation (session marked `DUE`, both parties
+notified, zero ESCROW operations, no claim that money moved); the declaration
+path accepts it only when the append-only evidence authorizes exactly that
+amount.
+
+**External launch dependencies.** Production wage-policy review (labour-law and
+tax treatment of percentage cancellation compensation, including its interaction
+with statutory notice pay) and regulatory review must complete before ESCROW is
+enabled live; see D-16-O.
+
+Regression evidence: `tests/integration/test_work_hourly_cancellation_policy.py`
+(boundary, arrival, earned-vs-guarantee, on-the-way, unresolved clock-out,
+partial payout, additional-work principal, replay, RECORD_ONLY, worker cancel).
+
+### Absence, review and support
+
+`declare_no_show` (employer or the system timer) refunds the captured base
+principal, records `worker_no_show`, arms `NO_SHOW_DECISION_EXPIRE` and notifies
+both parties (D-7). A missing clock-out is never invented: `SESSION_REMINDER`
+notifies the worker and employer (D-8) and `HOURLY_CLOCK_OUT_OVERDUE` flags
+`response_overdue` for support. A materially positive session that rounds to
+zero minutes is routed to support review instead of being paid or forfeited
+silently (D-16). Worker-reported clock corrections are append-only
+`hourly_attendance_corrections` rows that never rewrite the authoritative
+timestamp (O4A); contested adjudication is Prompt 17.
+
+### Endpoints (hourly)
+
+`POST /work/sessions/{id}/on-the-way|clock-in|confirm-clock-in|clock-out|approve`,
+`POST /work/sessions/{id}/wage-proposals`,
+`POST /work/sessions/{id}/additional-work` (employer authorization),
+`POST /work/sessions/{id}/attendance-corrections` (worker report),
+`GET /work/sessions/{id}`.
+`POST /work/wage-proposals/{id}/accept|reject` is a **single** proposal namespace
+for both unit kinds; the lifecycle resolves the kind from the persisted proposal
+(D-13), so an hourly proposal is never reported as `not found`. All POSTs are
+idempotency-keyed, parties are rechecked under lock, and the acting role is
+revalidated live (D-12). The GET never takes `FOR UPDATE` (D-17).
+
+### Acceptance-gate corrections (2026-12-27)
+
+The final targeted gate added executed evidence and fixed three demonstrated
+defects inside the hourly slice. Decisions D-16-I … D-16-N record the reasoning.
+
+* **Bonus money has one writer** (D-16-K). Accepting a `bonus` proposal records the
+  decision; `approve` adds the accepted total to `wage_adjustment_paise` once.
+  Before the fix, acceptance *and* approval each added it (55 000 paid for a
+  50 000 obligation).
+* **Cancellation then approval converges** (D-16-L). A cancellation after
+  clock-out settles the earned minutes and refunds the remainder; the later
+  approval records that outcome from what is already released instead of raising
+  `capture_capacity_exceeded`. The session reaches `APPROVED` with
+  `payment_state = "SETTLED"` and no second release, so the record is truthful
+  and `AUTO_APPROVE` stops retrying.
+* **Hourly reads hide existence** (D-16-N). `GET /work/sessions/{id}` answers
+  `404` to a non-party, matching the daily read; write paths keep their explicit
+  `403` role denials (D-12).
+* **The hourly no-show reminder is armed** (D-16-M), so the documented "start + 2h
+  remind both" timer is reachable for hourly units too (§7 inventory).
+
+Executed evidence added by the gate: `test_work_hourly_api.py` (real ASGI routes
+with real tokens: lifecycle, replay and conflicting idempotency, role and
+ownership denial, suspension, proposal authorization and accepted-reduction
+approval, additional-work authorization, attendance correction, confidentiality),
+`test_work_hourly_record_only.py` (RECORD_ONLY end to end, split into a settled
+scenario, a reminder/escalation-then-settlement scenario, an unanswered-declaration
+expiry scenario and a contested scenario), `test_work_hourly_concurrency.py`
+(approval vs auto-approval, clock-out vs cancellation, duplicate settlement
+confirmation on independent PostgreSQL connections), plus
+`test_contested_additional_work_holds_settlement_and_conserves_the_ledger`,
+`test_approval_after_cancellation_records_the_wage_without_repaying` and
+`test_hourly_timer_inventory_matches_the_documented_contract`.
+
+### Runtime privileges (§3)
+
+`mokama_app` holds `SELECT`/`INSERT` on `hourly_session_events` and `audit_log`,
+`SELECT`/`INSERT` plus a **column-level** `UPDATE` only on the transition columns
+(`hourly_sessions`: `status, tranche_id, updated_at`; `wage_proposals`:
+`status, resolved_at, updated_at`), and no `DELETE`/`TRUNCATE`. Denied operations
+raise SQLSTATE `42501`. Append-only hourly ledgers stay append-only at runtime
+while the lifecycle columns remain writable.
 
 ## Boundaries still owned later
 
-Hourly execution (Prompt 16, including hourly timers and session proposals),
-dispute resolution that unfreezes `DISPUTED` days and human support review
-of contested early finishes (Prompt 17), real provider execution
-(Prompt 21). Disputed days block approval/auto-approval/completion
-here without freezing unrelated days.
+Dispute resolution that unfreezes `DISPUTED` units and human support adjudication
+of contested attendance corrections, claimed no-shows and overage obligations
+(Prompt 17), real provider execution (Prompt 21). Disputed units block
+approval/auto-approval/completion here without freezing unrelated units.

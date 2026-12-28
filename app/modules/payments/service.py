@@ -457,6 +457,15 @@ async def declare_external_payment(
     if record is not None and record.state == "CONTESTED":
         raise Conflict(details={"reason": "external_payment_record_contested"})
     due = _eligible_obligation(unit)
+    if record is not None and isinstance(unit, HourlySession):
+        # D-16-O: a cancellation may authorize an obligation above the earned
+        # wage. Only the append-only evidence written inside that transition can
+        # back it, and the record must match it exactly.
+        from app.modules.work.hourly_lifecycle import cancellation_obligation_paise
+
+        authorized = await cancellation_obligation_paise(session, unit.id)
+        if authorized and record.agreed_due_paise == authorized and authorized >= due:
+            due = authorized
     if due <= 0 and isinstance(unit, WorkDay) and record is not None:
         due = _record_backed_due(unit, record)
     if due <= 0:
@@ -629,10 +638,19 @@ async def respond_external_payment(
         else:
             unit.payment_state = "CONTESTED"
         unit.updated_at = now
-        if decision == "confirm" and record.state == "SETTLED" and isinstance(unit, WorkDay):
-            from app.modules.work.lifecycle import on_external_settled
+        if decision == "confirm" and record.state == "SETTLED":
+            if isinstance(unit, WorkDay):
+                from app.modules.work.lifecycle import on_external_settled
 
-            await on_external_settled(session, assignment, unit, now=now, settings=settings)
+                await on_external_settled(session, assignment, unit, now=now, settings=settings)
+            else:
+                # Prompt 16: RECORD_ONLY hourly obligations settle through the
+                # same counterparty-confirmed receipt path as daily units.
+                from app.modules.work.hourly_lifecycle import on_hourly_external_settled
+
+                await on_hourly_external_settled(
+                    session, assignment, unit, now=now, settings=settings
+                )
     await scheduler.cancel(
         session,
         action_type="EXTERNAL_DECLARATION_EXPIRE",

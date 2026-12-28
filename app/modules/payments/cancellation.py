@@ -6,12 +6,12 @@ import datetime as dt
 import uuid
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.core.errors import Conflict, NotFound
 from app.core.uow import TransactionSession
 from app.db.models.jobs import BookingAssignment, Job, JobStatusEvent
-from app.db.models.payments import EscrowTranche
+from app.db.models.payments import EscrowTranche, ExternalPaymentRecord, PaymentOperation
 from app.db.models.work import (
     ArrivalCheck,
     HourlySession,
@@ -25,6 +25,8 @@ from app.modules.payments.handlers import _release_reservations
 from app.modules.payments.policy import hourly_amount, split
 from app.modules.payments.settlement import capacity, reserve
 from app.modules.work.bootstrap import units
+from app.modules.work.hourly import approved_base_minutes, payable_seconds, round_minutes
+from app.modules.work.hourly_lifecycle import cancellation_evidence
 
 
 async def _honour(
@@ -103,11 +105,25 @@ def _earned(unit: WorkDay | HourlySession) -> int:
         return 0
     if unit.final_amount_paise is not None and unit.status in {"APPROVED", "AUTO_APPROVED", "PAID"}:
         return unit.final_amount_paise
+    # Prompt 16 §4: every hourly quantity derives from the same authoritative
+    # ROUND_HALF_UP attendance/payable minutes the work machine persists. The
+    # old ``// 60`` integer floor is gone: it was unreachable while
+    # ``worked_minutes`` was always written, and it would have disagreed with
+    # clock-out by one minute at :30 boundaries.
     if unit.worked_minutes is not None:
-        return hourly_amount(unit.rate_per_hour_paise, min(unit.worked_minutes, unit.max_minutes))
+        payable = unit.payable_minutes if unit.payable_minutes is not None else unit.worked_minutes
+        return hourly_amount(
+            unit.rate_per_hour_paise,
+            approved_base_minutes(payable_minutes=payable, contracted_max_minutes=unit.max_minutes),
+        )
     if unit.clock_out_at is not None and unit.clock_in_at is not None:
-        minutes = max(0, int((unit.clock_out_at - unit.clock_in_at).total_seconds() // 60))
-        return hourly_amount(unit.rate_per_hour_paise, min(minutes, unit.max_minutes))
+        payable = round_minutes(
+            payable_seconds(unit.scheduled_start_at, unit.clock_in_at, unit.clock_out_at)
+        )
+        return hourly_amount(
+            unit.rate_per_hour_paise,
+            approved_base_minutes(payable_minutes=payable, contracted_max_minutes=unit.max_minutes),
+        )
     return 0
 
 
@@ -160,6 +176,53 @@ async def _arrived(
     return location is not None
 
 
+def _hourly_base_value(unit: HourlySession) -> int:
+    """The immutable original contracted base session value (§2 reference).
+
+    ``computed_amount_paise`` is written once at bootstrap from the accepted
+    rate and contracted minutes; it never moves with attendance. Optional
+    bonuses and additional-hour top-ups are deliberately excluded.
+    """
+    # ``computed_amount_paise`` is NOT NULL on every hourly session: bootstrap
+    # writes it from the accepted rate and contracted minutes.
+    return max(0, int(unit.computed_amount_paise))
+
+
+def _guarantee_percent(
+    assignment: BookingAssignment,
+    *,
+    now: dt.datetime,
+    start: dt.datetime,
+    arrived: bool,
+    free_hours: int,
+) -> int:
+    """Frozen cancellation percentages: trusted arrival 50%, late 25%, else 0."""
+    if arrived:
+        return int(assignment.terms_snapshot.get("cancel_after_arrival_pct", 50))
+    if now >= start - dt.timedelta(hours=free_hours):
+        return int(assignment.terms_snapshot.get("cancel_late_comp_pct", 25))
+    return 0
+
+
+async def _event_exists(session: TransactionSession, event_key: str) -> bool:
+    return (
+        await session.scalar(
+            select(HourlySessionEvent.id).where(HourlySessionEvent.event_key == event_key)
+        )
+    ) is not None
+
+
+async def _already_released(session: TransactionSession, tranche_id: uuid.UUID) -> int:
+    """Paise already released from this tranche by an earlier settlement."""
+    total = await session.scalar(
+        select(func.coalesce(func.sum(PaymentOperation.requested_amount_paise), 0)).where(
+            PaymentOperation.tranche_id == tranche_id,
+            PaymentOperation.kind == "RELEASE",
+        )
+    )
+    return int(total or 0)
+
+
 async def cancel_with_settlement(
     session: TransactionSession,
     *,
@@ -181,7 +244,7 @@ async def cancel_with_settlement(
         )
         .with_for_update()
     )
-    if assignment is None or assignment.payment_mode != "ESCROW":
+    if assignment is None or assignment.payment_mode not in {"ESCROW", "RECORD_ONLY"}:
         raise Conflict(details={"reason": "escrow_assignment_required"})
     if actor not in ({assignment.worker_id} if worker_cancel else {assignment.employer_id}):
         raise NotFound()
@@ -214,6 +277,7 @@ async def cancel_with_settlement(
         .all()
     )
     operations: list[uuid.UUID] = []
+    held: list[str] = []
     for tranche in tranches:
         if tranche.kind == "compensation":
             continue
@@ -230,6 +294,68 @@ async def cancel_with_settlement(
             continue
         if unit.status in {"PAID", "CANCELLED"}:
             continue
+        if (
+            isinstance(unit, HourlySession)
+            and tranche.kind in {"hourly", "topup"}
+            and unit.clock_in_at is not None
+            and unit.clock_out_at is None
+            and unit.status not in {"APPROVED", "AUTO_APPROVED", "DISPUTED"}
+        ):
+            # Prompt 16 D-16-J: work is in progress. Its principal (and any
+            # authorized overage) stays reserved for the earned obligation
+            # instead of being refunded or replaced by a compensation
+            # percentage of the funding cap, because the worker's actual worked
+            # minutes are only fixed at clock-out. The session stays resolvable
+            # after cancellation: clock-out + approval pay the earned minutes
+            # from this principal and refund the remainder. No end time and no
+            # wage is invented here.
+            # D-16-O: the guarantee for unresolved attendance is *recorded*, not
+            # paid. An immediate percentage refund could destroy a larger earned
+            # wage, so the principal and this evidence stay for review.
+            hold_pct = _guarantee_percent(
+                assignment,
+                now=now,
+                start=start,
+                arrived=arrived is not None and unit.id == arrived.id,
+                free_hours=free_hours,
+            )
+            base_value = _hourly_base_value(unit)
+            hold_guarantee = min(split(base_value, hold_pct)[0], base_value) if hold_pct else 0
+            hold_earned = _earned(unit)
+            hold_protected = max(hold_earned, hold_guarantee)
+            hold_key = f"hourly:{unit.id}:employer_cancel_compensation_hold:{tranche.id}"
+            if not await _event_exists(session, hold_key):
+                session.raw.add(
+                    HourlySessionEvent(
+                        session_id=unit.id,
+                        assignment_id=assignment.id,
+                        event_key=hold_key,
+                        before_status=unit.status,
+                        after_status=unit.status,
+                        actor_type="employer",
+                        actor_id=actor,
+                        reason="employer_cancel_compensation_hold",
+                        evidence=cancellation_evidence(
+                            session_id=str(unit.id),
+                            assignment_id=str(assignment.id),
+                            job_id=str(job.id),
+                            payment_mode=assignment.payment_mode,
+                            reason_code="employer_cancel",
+                            policy_source=f"cancel_after_arrival_pct:{hold_pct}",
+                            original_minutes=unit.max_minutes,
+                            rate_per_hour_paise=unit.rate_per_hour_paise,
+                            original_wage_paise=base_value,
+                            total_earned_paise=hold_earned,
+                            base_release_paise=hold_guarantee,
+                            obligation_paise=hold_protected,
+                            kind="employer_cancel_compensation_hold",
+                            status=unit.status,
+                        ),
+                        created_at=now,
+                    )
+                )
+            held.append(str(tranche.id))
+            continue
         if tranche.kind == "topup" and _completed(unit):
             # Completed work cannot be refunded by a later cancellation; its
             # optional bonus, if any, remains owned by the work approval flow.
@@ -241,8 +367,36 @@ async def cancel_with_settlement(
         if available <= 0:
             continue
         earned = _earned(unit) if tranche.kind in {"day", "hourly"} else 0
-        if earned:
-            worker = min(earned, available)
+        guarantee = 0
+        guarantee_pct = 0
+        if (
+            isinstance(unit, HourlySession)
+            and tranche.kind == "hourly"
+            and not worker_cancel
+            and prior != "accepted_awaiting_funding"
+        ):
+            # D-16-O: the base cancellation guarantee is carved only from this
+            # session's own base principal, never from additional-work top-ups.
+            guarantee_pct = _guarantee_percent(
+                assignment,
+                now=now,
+                start=start,
+                arrived=arrived is not None and unit.id == arrived.id,
+                free_hours=free_hours,
+            )
+            if guarantee_pct > 0:
+                base_value = _hourly_base_value(unit)
+                guarantee = min(split(base_value, guarantee_pct)[0], base_value)
+        earned_part = 0
+        compensation_part = 0
+        if earned or guarantee:
+            # Protect the greater of the established earned base wage and the
+            # applicable guarantee, never re-paying what is already released.
+            already = await _already_released(session, tranche.id)
+            protected = max(earned, guarantee)
+            worker = min(max(0, protected - already), available)
+            earned_part = min(worker, max(0, earned - already))
+            compensation_part = worker - earned_part
         elif (
             not worker_cancel
             and tranche.kind in {"day", "hourly"}
@@ -259,31 +413,38 @@ async def cancel_with_settlement(
                 )
             )
             worker = min(split(tranche.amount_paise, pct)[0], available)
+            earned_part = worker
         else:
             worker = 0
-        if worker:
+        if earned_part:
             rows = await reserve(
                 session,
                 tranche_id=tranche.id,
                 kind="RELEASE",
-                amount_paise=worker,
-                occurrence=(
-                    f"compensation:cancel:{assignment.id}:{tranche.id}"
-                    if not earned
-                    else f"cancel:worker:{assignment.id}:{tranche.id}"
-                ),
+                amount_paise=earned_part,
+                occurrence=f"cancel:worker:{assignment.id}:{tranche.id}",
                 actor_id=actor,
                 now=now,
             )
             operations.extend(row.id for row in rows)
-            if not earned:
-                await notify(
-                    session,
-                    "payment.cancellation_compensation",
-                    tranche.id,
-                    assignment.worker_id,
-                    now=now,
-                )
+        if compensation_part:
+            rows = await reserve(
+                session,
+                tranche_id=tranche.id,
+                kind="RELEASE",
+                amount_paise=compensation_part,
+                occurrence=f"compensation:cancel:{assignment.id}:{tranche.id}",
+                actor_id=actor,
+                now=now,
+            )
+            operations.extend(row.id for row in rows)
+            await notify(
+                session,
+                "payment.cancellation_compensation",
+                tranche.id,
+                assignment.worker_id,
+                now=now,
+            )
         refund = available - worker
         if refund:
             rows = await reserve(
@@ -296,6 +457,91 @@ async def cancel_with_settlement(
                 now=now,
             )
             operations.extend(row.id for row in rows)
+    # §2: RECORD_ONLY carries the same authorized obligation without any ESCROW
+    # operation or any claim that money already moved.
+    obligations: list[str] = []
+    if assignment.payment_mode == "RECORD_ONLY" and not worker_cancel:
+        for unit in work:
+            if not isinstance(unit, HourlySession) or unit.status in {"PAID", "CANCELLED"}:
+                continue
+            earned = _earned(unit)
+            guarantee_pct = _guarantee_percent(
+                assignment,
+                now=now,
+                start=start,
+                arrived=arrived is not None and unit.id == arrived.id,
+                free_hours=free_hours,
+            )
+            base_value = _hourly_base_value(unit)
+            guarantee = min(split(base_value, guarantee_pct)[0], base_value) if guarantee_pct else 0
+            protected = max(earned, guarantee)
+            if protected <= 0:
+                continue
+            record = await session.scalar(
+                select(ExternalPaymentRecord)
+                .where(ExternalPaymentRecord.session_id == unit.id)
+                .with_for_update()
+            )
+            if record is None:
+                record = ExternalPaymentRecord(
+                    assignment_id=assignment.id,
+                    payment_mode="RECORD_ONLY",
+                    work_day_id=None,
+                    session_id=unit.id,
+                    agreed_due_paise=protected,
+                    confirmed_total_paise=0,
+                    balance_paise=protected,
+                    state="OUTSTANDING",
+                    version=1,
+                )
+                session.raw.add(record)
+                await session.flush()
+            elif protected > record.agreed_due_paise:
+                delta = protected - record.agreed_due_paise
+                record.agreed_due_paise = protected
+                record.balance_paise += delta
+                record.version += 1
+                if record.state == "SETTLED":
+                    record.state = "OUTSTANDING"
+            if record.state in {"OUTSTANDING", "PARTIALLY_PAID"}:
+                unit.payment_state = "DUE" if record.state == "OUTSTANDING" else "PARTIALLY_PAID"
+            obligation_key = f"hourly:{unit.id}:employer_cancel_compensation"
+            if await _event_exists(session, obligation_key):
+                obligations.append(str(record.id))
+                continue
+            session.raw.add(
+                HourlySessionEvent(
+                    session_id=unit.id,
+                    assignment_id=assignment.id,
+                    event_key=obligation_key,
+                    before_status=unit.status,
+                    after_status=unit.status,
+                    actor_type="employer",
+                    actor_id=actor,
+                    reason="employer_cancel_compensation",
+                    evidence=cancellation_evidence(
+                        session_id=str(unit.id),
+                        assignment_id=str(assignment.id),
+                        job_id=str(job.id),
+                        payment_mode="RECORD_ONLY",
+                        reason_code="employer_cancel",
+                        policy_source=f"cancel_after_arrival_pct:{guarantee_pct}",
+                        original_minutes=unit.max_minutes,
+                        rate_per_hour_paise=unit.rate_per_hour_paise,
+                        original_wage_paise=base_value,
+                        total_earned_paise=earned,
+                        base_release_paise=guarantee,
+                        obligation_paise=protected,
+                        kind="employer_cancel_compensation",
+                        status=record.state,
+                    ),
+                    created_at=now,
+                )
+            )
+            obligations.append(str(record.id))
+            for user_id in (assignment.worker_id, assignment.employer_id):
+                await notify(session, "external_payment.due", record.id, user_id, now=now)
+
     for unit in work:
         if (
             unit.status not in {"SCHEDULED", "UNFUNDED", "ON_THE_WAY"}
@@ -386,6 +632,8 @@ async def cancel_with_settlement(
         actor_id=actor,
         after={
             "operations": [str(row) for row in operations],
+            "held_for_work_in_progress": held,
+            "record_only_obligations": obligations,
             "actor": "worker" if worker_cancel else "employer",
         },
     )
@@ -393,4 +641,6 @@ async def cancel_with_settlement(
         "job": job,
         "assignment_id": assignment.id,
         "operations": [str(row) for row in operations],
+        "held_for_work_in_progress": held,
+        "record_only_obligations": obligations,
     }
