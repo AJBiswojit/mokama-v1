@@ -21,7 +21,7 @@ from app.db.models.disputes import Dispute, DisputeAllocation, DisputeEvidence
 from app.db.models.identity import AdminUser, AuthSession, File, User
 from app.db.models.jobs import BookingAssignment
 from app.db.models.payments import EscrowTranche, ExternalPaymentRecord, PaymentOperation
-from app.db.models.trust_ops import AuditLog
+from app.db.models.trust_ops import AuditLog, HonourEvent
 from app.db.models.work import HourlySession, WorkDay
 from app.main import create_app
 from app.modules.disputes import service as disputes
@@ -44,6 +44,7 @@ from tests.integration.test_disputes import (
     _file_row,
     _funded_tranche,
     _raise,
+    _scores,
     daily_booking,
     hourly_booking,
 )
@@ -2348,3 +2349,159 @@ async def test_evidence_runtime_role_cannot_mutate_or_truncate(
             select(DisputeEvidence.note).where(DisputeEvidence.dispute_id == dispute_id)
         )
         assert note == "probe"
+
+
+# ---------------------------------------------------------------------------
+# §11 Honour fairness matrix (OD-2). Already proven in test_disputes.py:
+# FAVOUR_* + fault -> won+2/lost-5; FAVOUR_* no-fault -> (50,50); SPLIT with
+# raiser fault -> audit-only (50,50); frivolous never stacks on a lost -5;
+# complaint fault applies the same deltas. Here: raise-alone zero, SPLIT
+# with counterparty fault, NEUTRAL with fault, frivolous-only -3, the
+# frivolous-but-favoured raiser corner, and replay non-duplication.
+# ---------------------------------------------------------------------------
+
+
+async def _honour_events(sessionmaker: Any) -> list[Any]:
+    async with UnitOfWork(sessionmaker) as uow:
+        events = list((await uow.session.execute(select(HonourEvent))).scalars().all())
+    return events
+
+
+async def test_honour_raise_message_evidence_alone_score_zero(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids, _view, dispute_id = await _evidence_dispute(sessionmaker, frozen_clock)
+    now = frozen_clock.now()
+    file_row = _file_row(ids["worker"], "honour-raise-0")
+    async with UnitOfWork(sessionmaker) as uow:
+        uow.session.raw.add(file_row)
+    async with UnitOfWork(sessionmaker) as uow:
+        await disputes.add_message(
+            uow.session,
+            dispute_id,
+            author_id=ids["employer"],
+            author_type="employer",
+            body="Statement from the employer.",
+            now=now,
+        )
+        await disputes.attach_evidence(
+            uow.session,
+            dispute_id,
+            actor_id=ids["worker"],
+            file_id=file_row.id,
+            note="timesheet",
+            now=now,
+            production=False,
+        )
+    assert await _scores(sessionmaker, ids["worker"], ids["employer"]) == (50, 50)
+    assert await _honour_events(sessionmaker) == []
+
+
+async def test_honour_split_with_counterparty_fault_scores_nobody(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids, _view, dispute_id = await _evidence_dispute(sessionmaker, frozen_clock)
+    admin = await _admin(sessionmaker)
+    result = await _decide(
+        sessionmaker,
+        frozen_clock,
+        dispute_id,
+        admin,
+        _decide_body(
+            decision="SPLIT",
+            split_worker_pct=70,
+            fault_attributed_to_user_id=ids["employer"],
+        ),
+    )
+    # Fault is recorded, but a SPLIT has no winner and no loser (OD-2).
+    assert result["fault_finding"] == "fault"
+    assert await _scores(sessionmaker, ids["worker"], ids["employer"]) == (50, 50)
+    assert await _honour_events(sessionmaker) == []
+
+
+async def test_honour_neutral_cannot_attribute_fault(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids, _view, dispute_id = await _evidence_dispute(sessionmaker, frozen_clock)
+    admin = await _admin(sessionmaker)
+    # NEUTRAL structurally cannot carry a fault finding (coherence matrix),
+    # so no Honour win/loss path exists for it at all.
+    with pytest.raises(ValidationFailed) as excinfo:
+        await _decide(
+            sessionmaker,
+            frozen_clock,
+            dispute_id,
+            admin,
+            _decide_body(
+                decision="NEUTRAL",
+                split_worker_pct=None,
+                neutral_worker_pct=50,
+                fault_attributed_to_user_id=ids["employer"],
+            ),
+        )
+    assert excinfo.value.details == {"reason": "neutral_cannot_attribute_fault"}
+    assert await _scores(sessionmaker, ids["worker"], ids["employer"]) == (50, 50)
+    assert await _honour_events(sessionmaker) == []
+
+
+async def test_honour_frivolous_without_fault_applies_minus3_only(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids, _view, dispute_id = await _evidence_dispute(sessionmaker, frozen_clock)
+    admin = await _admin(sessionmaker)
+    await _decide(
+        sessionmaker,
+        frozen_clock,
+        dispute_id,
+        admin,
+        _decide_body(frivolous=True),
+    )
+    assert await _scores(sessionmaker, ids["worker"], ids["employer"]) == (47, 50)
+    events = await _honour_events(sessionmaker)
+    assert [(e.event_type, e.user_id) for e in events] == [("dispute_frivolous", ids["worker"])]
+
+
+async def test_honour_frivolous_favoured_raiser_gets_no_won_credit(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids, _view, dispute_id = await _evidence_dispute(sessionmaker, frozen_clock)
+    admin = await _admin(sessionmaker)
+    await _decide(
+        sessionmaker,
+        frozen_clock,
+        dispute_id,
+        admin,
+        _decide_body(
+            decision="FAVOUR_WORKER",
+            split_worker_pct=None,
+            fault_attributed_to_user_id=ids["employer"],
+            frivolous=True,
+        ),
+    )
+    # OD-2 corner: the money favours the raiser, but the explicit frivolous
+    # finding suppresses DISPUTE_WON (+2) and applies FRIVOLOUS (-3); the
+    # fault party still carries DISPUTE_LOST (-5). No stacking on the raiser.
+    assert await _scores(sessionmaker, ids["worker"], ids["employer"]) == (47, 45)
+    events = await _honour_events(sessionmaker)
+    assert sorted((e.event_type, e.user_id) for e in events) == [
+        ("dispute_frivolous", ids["worker"]),
+        ("dispute_lost", ids["employer"]),
+    ]
+
+
+async def test_honour_decision_replay_never_double_applies(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids, _view, dispute_id = await _evidence_dispute(sessionmaker, frozen_clock)
+    admin = await _admin(sessionmaker)
+    body = _decide_body(
+        decision="FAVOUR_WORKER",
+        split_worker_pct=None,
+        fault_attributed_to_user_id=ids["employer"],
+    )
+    await _decide(sessionmaker, frozen_clock, dispute_id, admin, body)
+    assert await _scores(sessionmaker, ids["worker"], ids["employer"]) == (52, 45)
+    replay = await _decide(sessionmaker, frozen_clock, dispute_id, admin, body)
+    assert replay["fault_finding"] == "fault"
+    assert await _scores(sessionmaker, ids["worker"], ids["employer"]) == (52, 45)
+    assert len(await _honour_events(sessionmaker)) == 2
