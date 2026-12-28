@@ -3466,3 +3466,47 @@ async def _prompt14_guarded_downgrade(database_url: str, ids: dict[str, uuid.UUI
         refused()
     finally:
         await engine.dispose()
+
+
+# ===========================================================================
+# Prompt 17 (migration 0009): the guarded downgrade refuses to destroy
+# populated adjudication facts, while the empty-schema downgrade is covered
+# by test_downgrade_to_base_removes_everything above.
+# ===========================================================================
+
+
+async def test_0009_downgrade_refuses_populated_adjudication_facts(
+    fresh_alembic_target: str,
+) -> None:
+    upgraded = _alembic("upgrade", "head", database_url=fresh_alembic_target)
+    assert upgraded.returncode == 0, _output(upgraded)
+    engine = _engine(fresh_alembic_target)
+    try:
+        async with engine.begin() as connection:
+            data = await _seed_ledger_prerequisites(connection)
+            await connection.execute(
+                text("""
+                    INSERT INTO disputes (
+                        kind, scope_type, job_id, raised_by, raised_by_role,
+                        against_user_id, category, description, decision_hash
+                    ) VALUES (
+                        'FINANCIAL', 'job', :job, :raised_by, 'employer',
+                        :against_user, 'other', 'downgrade guard fixture', :decision_hash
+                    )
+                    """),
+                {
+                    "job": data["job_id"],
+                    "raised_by": data["employer_user"],
+                    "against_user": data["worker_user"],
+                    "decision_hash": "a" * 64,
+                },
+            )
+    finally:
+        await engine.dispose()
+    downgraded = _alembic(
+        "downgrade",
+        "0008_hourly_work_execution",
+        database_url=fresh_alembic_target,
+    )
+    assert downgraded.returncode != 0
+    assert "refusing to remove dispute adjudication protections" in _output(downgraded)
