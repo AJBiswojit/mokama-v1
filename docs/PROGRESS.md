@@ -86,10 +86,10 @@ strict `mypy` clean (284 source files), `scripts/check_docs.py` (9/9),
 docker-config validation, CI-workflow structure validation and `pip-audit` (no
 known vulnerabilities) pass; `alembic heads` (`0008_hourly_work_execution`) and
 `alembic check` report no autogenerate drift on a schema recreated from scratch.
-`make ci-tests`: gate 1 integration **797 passed**, gate 2 unit **609 passed**,
-gate 3 full suite+coverage **1,406 passed, 0 failed, 0 skipped**, coverage
-**85.49%** combined line+branch — **89.19%** statement coverage — over 18,507
-measured statements (85% floor retained).
+`make ci-tests` on the committed tree: gate 1 integration **800 passed**, gate 2
+unit **609 passed**, gate 3 full suite+coverage **1,409 passed, 0 failed, 0
+skipped**, coverage **85.51%** combined line+branch — **89.20%** statement
+coverage — over 18,507 measured statements (85% floor retained).
 
 **Coverage reconciliation (the earlier "88.39% → 85.09%" comparison was a metric
 mismatch).** The two headline numbers were not the same measurement: 88.39% was
@@ -99,9 +99,9 @@ Re-measured apples-to-apples on this host with the same command, toolchain and
 configuration (`coverage` 7.18.1, `source=["app"]`, `branch=true`,
 `concurrency=["thread","greenlet"]`), PR #20 at `11f608e` (its own suite, 1,359
 tests) reports **84.62% combined / 88.38% statements over 18,307 statements**,
-while this branch reports **85.49% combined / 89.19% statements over 18,507
+while this branch reports **85.51% combined / 89.20% statements over 18,507
 statements**. Both metrics are higher here and the missed-statement count fell
-from 2,127 to 2,001 despite +200 measured statements. Per module (combined
+from 2,127 to 1,999 despite +200 measured statements. Per module (combined
 line+branch, PR #20 → this branch): `work/hourly_lifecycle.py` 79.1% → 84.9%,
 `work/handlers.py` 62.4% → 78.9%, `payments/cancellation.py` 84.6% → 90.2%,
 `work/lifecycle.py` 90.0% → 89.9% (the one module that absorbed new code faster
