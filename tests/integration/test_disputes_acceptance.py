@@ -14,9 +14,11 @@ from typing import Any
 import pytest
 from app.core.errors import Conflict
 from app.core.uow import UnitOfWork
-from app.db.models.disputes import DisputeAllocation
+from app.db.models.disputes import Dispute, DisputeAllocation
+from app.db.models.jobs import BookingAssignment
 from app.db.models.payments import EscrowTranche, ExternalPaymentRecord, PaymentOperation
 from app.db.models.work import HourlySession, WorkDay
+from app.modules.disputes import service as disputes
 from app.modules.payments import service as pay_service
 from app.modules.payments import settlement
 from app.modules.payments.schemas import ExternalDeclarationCreate
@@ -678,3 +680,232 @@ async def test_record_only_eligibility_boundary_and_contested_bypass(
         day.payment_state = "CONTESTED"
     view = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0])
     assert view["status"] == "OPEN"
+
+
+# ---------------------------------------------------------------------------
+# §5 ESCROW settlement conservation: prior refunds, failed/UNKNOWN legs,
+# entitlement above captured principal.
+# ---------------------------------------------------------------------------
+
+
+async def test_prior_partial_refund_reduces_available_without_double_counting(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, tmp_path: Any, test_settings: Any
+) -> None:
+    ids = await _od4_booking(sessionmaker, frozen_clock)
+    settings = settings_for(test_settings, tmp_path)
+    async with UnitOfWork(sessionmaker) as uow:
+        await settlement.reserve(
+            uow.session,
+            tranche_id=ids["tranches"][0],
+            kind="REFUND",
+            amount_paise=10_000,
+            occurrence="pre-dispute-partial-refund",
+            actor_id=ids["employer"],
+            now=NOW,
+        )
+    await _confirm_all(sessionmaker, settings, frozen_clock)
+    admin = await _admin(sessionmaker)
+    view = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0])
+    result = await _decide(sessionmaker, frozen_clock, uuid.UUID(view["id"]), admin, _decide_body())
+    # Captured 100000 - prior refund 10000 = 90000 available; floor 60000,
+    # eligible 30000; SPLIT 50 -> worker new 75000, employer new 15000.
+    assert result["worker_allocation_paise"] == 75_000
+    assert result["employer_allocation_paise"] == 15_000
+    async with UnitOfWork(sessionmaker) as uow:
+        rows = list(
+            (
+                await uow.session.execute(
+                    select(DisputeAllocation).where(
+                        DisputeAllocation.dispute_id == uuid.UUID(view["id"])
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert rows[0].captured_paise == 100_000
+        assert rows[0].confirmed_employer_paise == 10_000
+        assert rows[0].available_paise == 90_000
+        # Conservation: 10000 prior + 75000 + 15000 = 100000 captured.
+        assert (
+            rows[0].confirmed_employer_paise
+            + rows[0].worker_new_paise
+            + rows[0].employer_refund_paise
+            == 100_000
+        )
+
+
+async def _sync_dispute(sessionmaker: Any, operation_id: uuid.UUID) -> None:
+    """Run the production settlement sync for one operation's dispute."""
+    from app.db.models.payments import ProviderCall
+    from app.modules.payments.settlement import _sync_dispute_settlement
+
+    async with UnitOfWork(sessionmaker) as uow:
+        operation = await uow.session.raw.get_one(PaymentOperation, operation_id)
+        call = (
+            await uow.session.execute(
+                select(ProviderCall).where(ProviderCall.idempotency_ref == operation.operation_key)
+            )
+        ).scalar_one()
+        await _sync_dispute_settlement(uow.session, call, operation)
+
+
+async def test_failed_and_unknown_legs_never_report_settled(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, tmp_path: Any, test_settings: Any
+) -> None:
+    from tests.integration.test_disputes import _dispute_row
+    from tests.integration.test_escrow_lifecycle import event, publish
+
+    ids = await _od4_booking(sessionmaker, frozen_clock)
+    admin = await _admin(sessionmaker)
+    settings = settings_for(test_settings, tmp_path)
+    view = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0])
+    await _decide(sessionmaker, frozen_clock, uuid.UUID(view["id"]), admin, _decide_body())
+    dispute_id = uuid.UUID(view["id"])
+    await publish(sessionmaker, settings, frozen_clock)
+    async with UnitOfWork(sessionmaker) as uow:
+        ops = list(
+            (
+                await uow.session.execute(
+                    select(PaymentOperation).where(
+                        PaymentOperation.tranche_id == ids["tranches"][0],
+                        PaymentOperation.status == "SUBMITTED",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        release_op = next(o for o in ops if o.kind == "RELEASE")
+        refund_op = next(o for o in ops if o.kind == "REFUND")
+        assert (release_op.requested_amount_paise, refund_op.requested_amount_paise) == (
+            80_000,
+            20_000,
+        )
+    # Confirm only the RELEASE leg through the real provider-event path.
+    await event(
+        sessionmaker,
+        settings,
+        frozen_clock,
+        kind="release.settled",
+        operation_key=release_op.operation_key,
+        provider_reference=release_op.provider_reference,
+        amount_paise=80_000,
+    )
+    await publish(sessionmaker, settings, frozen_clock)
+    dispute = await _dispute_row(sessionmaker, dispute_id)
+    assert dispute.settlement_status == "PARTIALLY_SETTLED"
+
+    # UNKNOWN: still reserved, still not settled.
+    async with UnitOfWork(sessionmaker) as uow:
+        op = await uow.session.raw.get_one(PaymentOperation, refund_op.id)
+        op.status = "UNKNOWN"
+    await _sync_dispute(sessionmaker, refund_op.id)
+    dispute = await _dispute_row(sessionmaker, dispute_id)
+    assert dispute.settlement_status == "PARTIALLY_SETTLED"
+    async with UnitOfWork(sessionmaker) as uow:
+        snapshot = await disputes.compute_snapshot(
+            uow.session,
+            await uow.session.raw.get_one(BookingAssignment, ids["assignment"]),
+            await uow.session.raw.get_one(WorkDay, ids["days"][0]),
+            "work_day",
+            _settings(),
+        )
+        assert snapshot.available_total == 0  # UNKNOWN leg remains reserved
+
+    # Definitive failure of the refund leg: never SETTLED, still retrievable.
+    async with UnitOfWork(sessionmaker) as uow:
+        op = await uow.session.raw.get_one(PaymentOperation, refund_op.id)
+        op.status = "FAILED"
+        op.last_error = "provider definitively rejected: no economic effect"
+    await _sync_dispute(sessionmaker, refund_op.id)
+    dispute = await _dispute_row(sessionmaker, dispute_id)
+    assert dispute.settlement_status == "PARTIALLY_SETTLED"  # never silently SETTLED
+    async with UnitOfWork(sessionmaker) as uow:
+        day = await uow.session.raw.get_one(WorkDay, ids["days"][0])
+        assert day.payment_state != "SETTLED"
+        assert day.payment_settled_at is None
+        detail = await disputes.admin_detail(uow.session, dispute_id, actor_role="moderator")
+    failed = [o for o in detail["payment_operations"] if o["kind"] == "REFUND"]
+    assert failed and failed[0]["requested_amount_paise"] == 20_000
+    assert failed[0]["status"] == "FAILED"
+
+
+async def test_all_legs_failed_reports_outstanding_not_settled(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, tmp_path: Any, test_settings: Any
+) -> None:
+    from tests.integration.test_disputes import _dispute_row
+    from tests.integration.test_escrow_lifecycle import publish
+
+    ids = await _od4_booking(sessionmaker, frozen_clock)
+    admin = await _admin(sessionmaker)
+    settings = settings_for(test_settings, tmp_path)
+    view = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0])
+    await _decide(sessionmaker, frozen_clock, uuid.UUID(view["id"]), admin, _decide_body())
+    dispute_id = uuid.UUID(view["id"])
+    await publish(sessionmaker, settings, frozen_clock)
+    async with UnitOfWork(sessionmaker) as uow:
+        ops = list(
+            (
+                await uow.session.execute(
+                    select(PaymentOperation).where(
+                        PaymentOperation.tranche_id == ids["tranches"][0],
+                        PaymentOperation.status == "SUBMITTED",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(ops) == 2
+        for op in ops:
+            op.status = "FAILED"
+            op.last_error = "provider definitively rejected: no economic effect"
+    await _sync_dispute(sessionmaker, ops[0].id)
+    dispute = await _dispute_row(sessionmaker, dispute_id)
+    assert dispute.settlement_status == "OUTSTANDING"
+    async with UnitOfWork(sessionmaker) as uow:
+        day = await uow.session.raw.get_one(WorkDay, ids["days"][0])
+        assert day.payment_state != "SETTLED"
+
+
+async def test_entitlement_above_captured_records_retrievable_shortfall(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """§§4-5: entitlement 100000 over captured 60000 leaves a 40000 shortfall."""
+    ids = await daily_booking(
+        sessionmaker,
+        frozen_clock,
+        wage=100_000,
+        capture=60_000,
+        day_status="WORK_FINISHED",
+        payment_state="DUE",
+    )
+    admin = await _admin(sessionmaker)
+    view = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0])
+    result = await _decide(
+        sessionmaker,
+        frozen_clock,
+        uuid.UUID(view["id"]),
+        admin,
+        _decide_body(decision="FAVOUR_WORKER", split_worker_pct=None),
+    )
+    assert result["worker_allocation_paise"] == 60_000  # only captured principal
+    assert result["outstanding_paise"] == 40_000  # shortfall, never invented money
+    async with UnitOfWork(sessionmaker) as uow:
+        dispute = await uow.session.raw.get_one(Dispute, uuid.UUID(view["id"]))
+        assert dispute.outstanding_paise == 40_000
+        detail = await disputes.admin_detail(uow.session, dispute.id, actor_role="moderator")
+        assert detail["outstanding_paise"] == 40_000
+        ops = list(
+            (
+                await uow.session.execute(
+                    select(PaymentOperation).where(
+                        PaymentOperation.tranche_id == ids["tranches"][0]
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert [(o.kind, o.requested_amount_paise) for o in ops] == [("RELEASE", 60_000)]
