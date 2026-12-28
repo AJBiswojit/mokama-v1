@@ -272,7 +272,8 @@ exist.
 - `tests/integration/test_work_hourly_handlers.py` — the hourly timer handlers
   reached directly (no-show reminder and system declaration with their
   `deadline_not_reached`/`state_moved_on`/`arrival_recorded` guards, hourly
-  approval reminder, hourly proposal expiry, both clock-out timer deadlines) and
+  approval reminder, hourly proposal expiry, both clock-out timer deadlines, the
+  24h hourly no-show decision expiry resolving once without a second refund) and
   the stale-claim fence aborting an `AUTO_APPROVE` handler with no state change,
   no notification and no payment operation.
 - `tests/integration/test_work_hourly_concurrency.py` — six hourly races on

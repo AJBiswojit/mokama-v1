@@ -18,7 +18,7 @@ from typing import Any, cast
 import pytest
 from app.core.uow import UnitOfWork
 from app.db.models.trust_ops import OutboxEvent, ScheduledAction
-from app.db.models.work import HourlySession, WageProposal
+from app.db.models.work import HourlySession, HourlySessionEvent, WageProposal
 from app.modules.honour.events import no_show_cutoff, no_show_policy_seconds, no_show_reminder_at
 from app.modules.scheduler import repository as scheduler_repository
 from app.modules.scheduler.contracts import (
@@ -347,3 +347,85 @@ async def test_hourly_clock_out_timers_guard_their_deadlines(sessionmaker: Any) 
     )
     assert moved_on.noop and moved_on.result == {"noop": "state_moved_on"}
     assert await _tranche_operations(sessionmaker, session_id) == []  # no money moved
+
+
+async def test_hourly_no_show_decision_expiry_resolves_once_without_repaying(
+    sessionmaker: Any,
+) -> None:
+    """The 24h employer decision window closes a declared hourly no-show once.
+
+    This is the losing branch of "clock-in versus no-show declaration": the
+    declaration already refunded the principal, so the resolution may only record
+    the fact — never a second refund, never a replacement shift, and never an
+    invented attendance.
+    """
+    _employer, _worker, _job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="ESCROW", fund=True
+    )
+    terms = await _terms(sessionmaker, session_id)
+    declare_seconds, _reminder_seconds = no_show_policy_seconds(terms)
+    cutoff = no_show_cutoff(START, START + dt.timedelta(hours=4), declare_seconds)
+    declared = await _run(
+        sessionmaker, cutoff, work_handlers.no_show_declare, session_id, "NO_SHOW_DECLARE"
+    )
+    assert declared.noop is False
+    row = await _session_row(sessionmaker, session_id)
+    assert row.status == "NO_SHOW" and row.no_show_declared_at is not None
+    declared_at = row.no_show_declared_at
+    refunds = [
+        op for op in await _tranche_operations(sessionmaker, session_id) if op.kind == "REFUND"
+    ]
+    assert [op.requested_amount_paise for op in refunds] == [40_000]
+
+    window = dt.timedelta(seconds=86_400)  # NO_SHOW_EMPLOYER_DECISION_SECONDS default
+    early = await _run(
+        sessionmaker,
+        declared_at + window - dt.timedelta(minutes=1),
+        work_handlers.no_show_decision_expire,
+        session_id,
+        "NO_SHOW_DECISION_EXPIRE",
+    )
+    assert early.noop and early.result == {"noop": "deadline_not_reached"}
+
+    closed = await _run(
+        sessionmaker,
+        declared_at + window,
+        work_handlers.no_show_decision_expire,
+        session_id,
+        "NO_SHOW_DECISION_EXPIRE",
+    )
+    assert closed.noop is False and closed.result == {"status": "NO_SHOW"}
+
+    decisions = await _rows(
+        sessionmaker,
+        select(HourlySessionEvent).where(
+            HourlySessionEvent.session_id == session_id,
+            HourlySessionEvent.reason == "no_show_decision_expire",
+        ),
+    )
+    assert len(decisions) == 1
+    assert decisions[0].evidence["replacement_shift_created"] is False
+    assert decisions[0].evidence["payment_mode"] == "ESCROW"
+    assert (await _session_row(sessionmaker, session_id)).status == "NO_SHOW"
+
+    # Replay: the resolution is a recorded fact, not a repeating side effect.
+    replay = await _run(
+        sessionmaker,
+        declared_at + window + dt.timedelta(hours=1),
+        work_handlers.no_show_decision_expire,
+        session_id,
+        "NO_SHOW_DECISION_EXPIRE",
+    )
+    assert replay.noop is False
+    again = await _rows(
+        sessionmaker,
+        select(HourlySessionEvent).where(
+            HourlySessionEvent.session_id == session_id,
+            HourlySessionEvent.reason == "no_show_decision_expire",
+        ),
+    )
+    assert len(again) == 1
+    refunds = [
+        op for op in await _tranche_operations(sessionmaker, session_id) if op.kind == "REFUND"
+    ]
+    assert [op.requested_amount_paise for op in refunds] == [40_000]  # never refunded twice

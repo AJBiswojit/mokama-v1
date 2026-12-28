@@ -39,6 +39,11 @@ D-16-J (the hold itself is kept).
   six hourly races on independent PostgreSQL transactions (employer vs employer
   and worker vs employer cancellation and approval vs cancellation join the three
   original cases), so every hourly monetary path has direct concurrency evidence.
+- **Evidence-gap closure** — the hourly branch of the 24h employer no-show
+  decision window (`resolve_no_show_decision`) had no executed evidence; it now
+  has one focused regression asserting the window is enforced, the resolution is
+  recorded exactly once with `replacement_shift_created = false`, and the
+  declaration's principal refund is never repeated. No application code changed.
 - **External launch dependency** — production wage-policy review (labour-law and
   tax treatment of percentage cancellation compensation) and regulatory review
   are recorded as blocking ESCROW go-live, not code-completable.

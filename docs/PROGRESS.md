@@ -73,9 +73,9 @@ cycle, and the zero-due closure of a fully reduced ESCROW session),
 `tests/integration/test_work_hourly_cancellation_policy.py` (12: the seven-row §3
 matrix plus additional-work principal protection, existing-payout non-duplication,
 replay, unresolved clock-out evidence, RECORD_ONLY obligation/declaration and
-worker cancellation), `tests/integration/test_work_hourly_handlers.py` (5: hourly
-no-show reminder/declare, approval reminder, proposal expiry, clock-out timer
-deadlines and the stale-claim fence), and **six** hourly concurrency cases on
+worker cancellation), `tests/integration/test_work_hourly_handlers.py` (6: hourly
+no-show reminder/declare, hourly no-show decision expiry, approval reminder,
+proposal expiry, clock-out timer deadlines and the stale-claim fence), and **six** hourly concurrency cases on
 independent PostgreSQL transactions (`test_work_hourly_concurrency.py`: manual
 vs auto approval, clock-out vs cancellation, settlement confirmation, employer vs
 employer cancellation, worker vs employer cancellation, approval vs cancellation).
@@ -112,6 +112,9 @@ unchanged at 78.3%. Remaining gaps are concentrated in the daily handlers shared
 with Prompt 15 and in provider-dispatch failure paths that Prompt 21 owns; the
 85% floor, the exclusions and every threshold are unchanged.
 
+These numbers were measured on commit `bed7cc7`; the following head adds exactly
+one focused regression for the previously un-evidenced hourly no-show decision
+window and changes no application code, and the CI gates re-run in full on it.
 No merge, no Prompt 17 work and no real-money movement was enabled; PR #20 stays
 open for the owner and is superseded by this branch's single replacement PR.
 
