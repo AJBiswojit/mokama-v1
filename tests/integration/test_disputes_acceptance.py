@@ -18,7 +18,7 @@ from app.core.errors import Conflict, Forbidden, ValidationFailed
 from app.core.errors import InvalidStateTransition as _InvalidStateTransition
 from app.core.uow import UnitOfWork
 from app.db.models.disputes import Dispute, DisputeAllocation, DisputeEvidence
-from app.db.models.identity import AdminUser, AuthSession, File, User
+from app.db.models.identity import AdminActionApproval, AdminUser, AuthSession, File, User
 from app.db.models.jobs import BookingAssignment
 from app.db.models.payments import EscrowTranche, ExternalPaymentRecord, PaymentOperation
 from app.db.models.trust_ops import (
@@ -3466,3 +3466,301 @@ async def test_dispute_lifecycle_runs_as_restricted_runtime_role(
         assert day.payment_state == "SETTLED"
         assert day.payment_settled_at is not None
     assert await _scores(sessionmaker, ids["worker"], ids["employer"]) == (52, 45)
+
+
+# ---------------------------------------------------------------------------
+# Prompt 17 final correction §3: maker/checker material-facts binding.
+# The proposal payload binds the evidence inventory by stable identity
+# (evidence row + immutable file reference) and the party-message identity
+# set — not merely a count. Append-only storage makes both sets grow-only;
+# system events (assignments, audits, timers) are not bound.
+# ---------------------------------------------------------------------------
+
+
+async def _propose_large(
+    sessionmaker: Any, frozen_clock: Any
+) -> tuple[dict[str, Any], uuid.UUID, uuid.UUID, uuid.UUID]:
+    ids = await _large_booking(sessionmaker, frozen_clock, capture=500_000)
+    maker = await _admin(sessionmaker, role="super_admin")
+    checker = await _admin(sessionmaker, role="super_admin")
+    view = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0])
+    dispute_id = uuid.UUID(view["id"])
+    proposed = await _decide(sessionmaker, frozen_clock, dispute_id, maker, _decide_body())
+    assert proposed["state"] == "pending_checker"
+    return ids, dispute_id, maker, checker
+
+
+async def _assert_no_financial_effects(
+    sessionmaker: Any, ids: dict[str, Any], dispute_id: uuid.UUID
+) -> None:
+    dispute = await _dispute_row(sessionmaker, dispute_id)
+    assert dispute.decision is None
+    assert dispute.decided_at is None
+    assert dispute.status == "OPEN"
+    async with UnitOfWork(sessionmaker) as uow:
+        assert (
+            await uow.session.scalar(
+                select(PaymentOperation.id).where(PaymentOperation.tranche_id == ids["tranches"][0])
+            )
+            is None
+        )
+        assert (
+            await uow.session.scalar(
+                select(DisputeAllocation.id).where(DisputeAllocation.dispute_id == dispute_id)
+            )
+            is None
+        )
+
+
+async def test_party_message_after_proposal_makes_execution_stale(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """§3: a material party message after proposal binds the maker stale."""
+    ids, dispute_id, maker, checker = await _propose_large(sessionmaker, frozen_clock)
+    proposed = await _dispute_row(sessionmaker, dispute_id)
+    assert proposed.decision is None
+    async with UnitOfWork(sessionmaker) as uow:
+        approval = await uow.session.scalar(
+            select(AdminActionApproval).where(AdminActionApproval.target_id == dispute_id)
+        )
+        assert approval is not None
+        assert approval.approved_payload["message_ids"] == []
+    approval_id = approval.id
+    async with UnitOfWork(sessionmaker) as uow:
+        message = await disputes.add_message(
+            uow.session,
+            dispute_id,
+            author_id=ids["worker"],
+            author_type="worker",
+            body="I have a signed attendance sheet for the full day.",
+            now=frozen_clock.now(),
+        )
+    assert message["id"]
+    async with UnitOfWork(sessionmaker) as uow:
+        await disputes.check_decision(
+            uow.session,
+            dispute_id,
+            approval_id,
+            actor_id=checker,
+            accept=True,
+            now=frozen_clock.now(),
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        with pytest.raises(Conflict) as exc:
+            await disputes.execute_decision(
+                uow.session,
+                dispute_id,
+                approval_id,
+                actor_id=checker,
+                now=frozen_clock.now(),
+                settings=_settings(),
+            )
+    assert exc.value.details["reason"] == "decision_facts_changed"
+    await _assert_no_financial_effects(sessionmaker, ids, dispute_id)
+    # Continuable: a fresh proposal binds the current message set and executes.
+    checker2 = await _admin(sessionmaker, role="super_admin")
+    proposed2 = await _decide(sessionmaker, frozen_clock, dispute_id, maker, _decide_body())
+    approval2 = uuid.UUID(proposed2["approval_id"])
+    executed = await _check_and_execute(sessionmaker, frozen_clock, dispute_id, approval2, checker2)
+    assert executed["state"] == "executed"
+
+
+async def test_counterparty_evidence_after_proposal_makes_execution_stale(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """§3: evidence appended by the other party after proposal binds stale."""
+    ids, dispute_id, _maker, checker = await _propose_large(sessionmaker, frozen_clock)
+    digest = hashlib.sha256(b"counterparty-after-proposal").hexdigest()
+    file_row = File(
+        id=uuid.uuid4(),
+        owner_user_id=ids["employer"],
+        purpose="dispute_evidence",
+        storage_key="final/" + hashlib.sha256(b"counterparty-file").hexdigest(),
+        content_type="image/png",
+        size_bytes=10,
+        sha256=digest,
+        scanned_status="clean",
+        scan_sha256=digest,
+        is_private=True,
+    )
+    async with UnitOfWork(sessionmaker) as uow:
+        uow.session.raw.add(file_row)
+    async with UnitOfWork(sessionmaker) as uow:
+        attached = await disputes.attach_evidence(
+            uow.session,
+            dispute_id,
+            actor_id=ids["employer"],
+            file_id=file_row.id,
+            note="counterparty timesheet",
+            now=frozen_clock.now(),
+            production=False,
+        )
+    assert attached["file_id"] == str(file_row.id)
+    async with UnitOfWork(sessionmaker) as uow:
+        approval = await uow.session.scalar(
+            select(AdminActionApproval).where(AdminActionApproval.target_id == dispute_id)
+        )
+        assert approval is not None
+        assert approval.approved_payload["evidence_ids"] == []
+        approval_id = approval.id
+    async with UnitOfWork(sessionmaker) as uow:
+        await disputes.check_decision(
+            uow.session,
+            dispute_id,
+            approval_id,
+            actor_id=checker,
+            accept=True,
+            now=frozen_clock.now(),
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        with pytest.raises(Conflict) as exc:
+            await disputes.execute_decision(
+                uow.session,
+                dispute_id,
+                approval_id,
+                actor_id=checker,
+                now=frozen_clock.now(),
+                settings=_settings(),
+            )
+    assert exc.value.details["reason"] == "decision_facts_changed"
+    await _assert_no_financial_effects(sessionmaker, ids, dispute_id)
+
+
+async def test_wage_fact_change_after_proposal_makes_execution_stale(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """§3: a mutated wage fact (snapshot input) binds the proposal stale."""
+    ids, dispute_id, _maker, checker = await _propose_large(sessionmaker, frozen_clock)
+    async with UnitOfWork(sessionmaker) as uow:
+        approval = await uow.session.scalar(
+            select(AdminActionApproval).where(AdminActionApproval.target_id == dispute_id)
+        )
+        assert approval is not None
+        approval_id = approval.id
+    async with UnitOfWork(sessionmaker) as uow:
+        await disputes.check_decision(
+            uow.session,
+            dispute_id,
+            approval_id,
+            actor_id=checker,
+            accept=True,
+            now=frozen_clock.now(),
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        day = await uow.session.raw.get_one(WorkDay, ids["days"][0])
+        day.agreed_wage_paise = 61_000  # material factual change after approval
+    async with UnitOfWork(sessionmaker) as uow:
+        with pytest.raises(Conflict) as exc:
+            await disputes.execute_decision(
+                uow.session,
+                dispute_id,
+                approval_id,
+                actor_id=checker,
+                now=frozen_clock.now(),
+                settings=_settings(),
+            )
+    assert exc.value.details["reason"] == "decision_facts_changed"
+    await _assert_no_financial_effects(sessionmaker, ids, dispute_id)
+
+
+async def test_nonmaterial_assignment_after_proposal_still_executes(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """§3: non-material system events never invalidate a valid approval."""
+    _ids, dispute_id, maker, checker = await _propose_large(sessionmaker, frozen_clock)
+    assignee = await _admin(sessionmaker)
+    async with UnitOfWork(sessionmaker) as uow:
+        approval = await uow.session.scalar(
+            select(AdminActionApproval).where(AdminActionApproval.target_id == dispute_id)
+        )
+        assert approval is not None
+        approval_id = approval.id
+    async with UnitOfWork(sessionmaker) as uow:
+        await disputes.assign(
+            uow.session,
+            dispute_id,
+            admin_id=assignee,
+            actor_id=maker,
+            now=frozen_clock.now(),
+        )
+    executed = await _check_and_execute(
+        sessionmaker, frozen_clock, dispute_id, approval_id, checker
+    )
+    assert executed["state"] == "executed"
+    dispute = await _dispute_row(sessionmaker, dispute_id)
+    assert dispute.status == "RESOLVED"
+    assert dispute.assigned_admin_id == assignee
+
+
+async def test_evidence_rows_are_immutable_for_restricted_runtime(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, test_database_url: str
+) -> None:
+    """§3 storage proof: evidence identity cannot be swapped under mokama_app.
+
+    The count-plus-append-only argument rests on the database denying the
+    runtime role any UPDATE/DELETE on dispute_evidence (0009 grants +
+    immutability trigger), so the bound identity set can only grow.
+    """
+    from sqlalchemy.exc import DBAPIError
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from tests.integration.test_honour_merge_gate import _runtime_engine
+
+    ids, _view, dispute_id = await _evidence_dispute(sessionmaker, frozen_clock)
+    digest = hashlib.sha256(b"immutable-evidence").hexdigest()
+    file_row = File(
+        id=uuid.uuid4(),
+        owner_user_id=ids["worker"],
+        purpose="dispute_evidence",
+        storage_key="final/" + hashlib.sha256(b"immutable-file").hexdigest(),
+        content_type="image/png",
+        size_bytes=10,
+        sha256=digest,
+        scanned_status="clean",
+        scan_sha256=digest,
+        is_private=True,
+    )
+    async with UnitOfWork(sessionmaker) as uow:
+        uow.session.raw.add(file_row)
+    async with UnitOfWork(sessionmaker) as uow:
+        await disputes.attach_evidence(
+            uow.session,
+            dispute_id,
+            actor_id=ids["worker"],
+            file_id=file_row.id,
+            note="original note",
+            now=frozen_clock.now(),
+            production=False,
+        )
+    owner, runtime, password = await _runtime_engine(test_database_url)
+    runtime_sessions = async_sessionmaker(runtime, expire_on_commit=False, autoflush=False)
+    try:
+        async with UnitOfWork(runtime_sessions) as uow:
+            assert await uow.session.scalar(text("SELECT current_user")) == "mokama_app"
+        with pytest.raises(DBAPIError):
+            async with UnitOfWork(runtime_sessions) as uow:
+                await uow.session.execute(
+                    text("UPDATE dispute_evidence SET note = 'tampered' WHERE dispute_id = :d"),
+                    {"d": dispute_id},
+                )
+        with pytest.raises(DBAPIError):
+            async with UnitOfWork(runtime_sessions) as uow:
+                await uow.session.execute(
+                    text("DELETE FROM dispute_evidence WHERE dispute_id = :d"),
+                    {"d": dispute_id},
+                )
+    finally:
+        async with owner.begin() as connection:
+            command = await connection.scalar(
+                text("SELECT format('ALTER ROLE mokama_app PASSWORD %L', CAST(:password AS text))"),
+                {"password": None},
+            )
+            await connection.execute(text(command))
+        await runtime.dispose()
+        await owner.dispose()
+        del password
+    async with UnitOfWork(sessionmaker) as uow:
+        row = await uow.session.scalar(
+            select(DisputeEvidence).where(DisputeEvidence.dispute_id == dispute_id)
+        )
+        assert row is not None and row.note == "original note"

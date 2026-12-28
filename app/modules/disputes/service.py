@@ -2058,6 +2058,8 @@ def _decision_payload(
     aggregates: dict[str, int],
     exposure: int,
     evidence_count: int | None = None,
+    evidence_ids: list[dict[str, str]] | None = None,
+    message_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     return {
         "decision": body.decision,
@@ -2075,10 +2077,16 @@ def _decision_payload(
         "employer_paise": aggregates["employer"],
         "outstanding_paise": aggregates["outstanding"],
         "exposure_paise": exposure,
-        # The checker approves this exact evidence inventory; a material
-        # evidence change after proposal makes execution stale, exactly like
-        # a financial-fact change (decision_facts_changed).
+        # The checker approves these exact material facts: the evidence
+        # inventory by stable identity (evidence row + immutable file
+        # reference) and the party-message identity set. Append-only storage
+        # makes both sets grow-only, so any post-proposal party evidence or
+        # message makes execution stale (decision_facts_changed), exactly
+        # like a financial-fact change. System events (audits, timers,
+        # assignments) are not in either set and never invalidate approval.
         "evidence_count": evidence_count,
+        "evidence_ids": evidence_ids,
+        "message_ids": message_ids,
         "allocations": [
             {
                 "external_record_id": (
@@ -2096,13 +2104,40 @@ def _decision_payload(
     }
 
 
-async def _evidence_count(session: TransactionSession, dispute_id: uuid.UUID) -> int:
-    total = await session.scalar(
-        select(func.count())
-        .select_from(DisputeEvidence)
-        .where(DisputeEvidence.dispute_id == dispute_id)
+async def _material_facts(
+    session: TransactionSession, dispute_id: uuid.UUID
+) -> tuple[int, list[dict[str, str]], list[str]]:
+    """(evidence count, evidence identities, party-message identities).
+
+    Identities only — never raw content — so the approval payload/audit
+    trail carries no sensitive evidence material. Both sets are append-only
+    (runtime grants + immutability triggers), hence growth is the only
+    possible change and any growth invalidates a stale proposal.
+    """
+    evidence_rows = list(
+        (
+            await session.execute(
+                select(DisputeEvidence.id, DisputeEvidence.file_id).where(
+                    DisputeEvidence.dispute_id == dispute_id
+                )
+            )
+        ).all()
     )
-    return int(total or 0)
+    evidence_ids = sorted(
+        ({"evidence_id": str(row.id), "file_id": str(row.file_id)} for row in evidence_rows),
+        key=lambda item: item["evidence_id"],
+    )
+    message_rows = list(
+        (
+            await session.execute(
+                select(DisputeMessage.id).where(DisputeMessage.dispute_id == dispute_id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    message_ids = sorted(str(row) for row in message_rows)
+    return len(evidence_ids), evidence_ids, message_ids
 
 
 def _coi_blocked(admin: AdminUser | None, dispute: Dispute) -> bool:
@@ -2182,13 +2217,16 @@ async def decide(
         rows, aggregates, exposure = compute_allocations(
             snapshot, decision_worker_pct(body.decision, body)
         )
+    evidence_count, evidence_ids, message_ids = await _material_facts(session, dispute.id)
     payload = _decision_payload(
         body,
         fault_finding,
         rows,
         aggregates,
         exposure,
-        evidence_count=await _evidence_count(session, dispute.id),
+        evidence_count=evidence_count,
+        evidence_ids=evidence_ids,
+        message_ids=message_ids,
     )
     threshold = await _setting_int(settings, "MANUAL_RELEASE_APPROVAL_THRESHOLD_PAISE", 500000)
     cumulative = await _cumulative_exposure(session, assignment.id, now)
@@ -2415,16 +2453,21 @@ async def execute_decision(
         rows, aggregates, _exposure = compute_allocations(
             snapshot, decision_worker_pct(body.decision, body)
         )
+    fresh_count, fresh_evidence_ids, fresh_message_ids = await _material_facts(session, dispute.id)
     fresh = _decision_payload(
         body,
         fault_finding,
         rows,
         aggregates,
         cast(int, payload.get("exposure_paise", 0)),
-        evidence_count=await _evidence_count(session, dispute.id),
+        evidence_count=fresh_count,
+        evidence_ids=fresh_evidence_ids,
+        message_ids=fresh_message_ids,
     )
     if (
         fresh["evidence_count"] != payload.get("evidence_count")
+        or fresh["evidence_ids"] != payload.get("evidence_ids")
+        or fresh["message_ids"] != payload.get("message_ids")
         or fresh["allocations"] != payload.get("allocations")
     ) or (
         fresh["eligible_paise"],
