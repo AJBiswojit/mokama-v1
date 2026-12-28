@@ -99,6 +99,13 @@ EVENT_NOTIFICATION_TYPES: dict[str, str] = {
     "work.early_finish_requested": "early_finish_requested",
     "work.early_finish_decided": "early_finish_decided",
     "external_payment.due": "external_payment_update",
+    # Prompt 17 disputes: each occurrence is a distinct durable outbox
+    # identity; admin SLA alerts travel the AuditLog alert surface, not
+    # user notifications.
+    "dispute.raised": "dispute_raised",
+    "dispute.response_due": "dispute_response_due",
+    "dispute.decided": "dispute_decided",
+    "dispute.message": "dispute_message",
 }
 EVENT_FIELDS: dict[str, frozenset[str]] = {
     "account_approved": frozenset({"user_id", "role", "state", "language"}),
@@ -157,6 +164,10 @@ EVENT_FIELDS: dict[str, frozenset[str]] = {
             "work.wage_proposal_received",
             "work.wage_proposal_decided",
             "work.clock_out_reminder",
+            "dispute.raised",
+            "dispute.response_due",
+            "dispute.decided",
+            "dispute.message",
         )
     },
     "external_payment.due": frozenset({"user_id", "update_kind"}),

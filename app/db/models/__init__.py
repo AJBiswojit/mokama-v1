@@ -7,7 +7,7 @@ allowed.
 
 from __future__ import annotations
 
-from app.db.models.disputes import Dispute, DisputeEvidence, DisputeMessage
+from app.db.models.disputes import Dispute, DisputeAllocation, DisputeEvidence, DisputeMessage
 from app.db.models.idempotency import IdempotencyKey
 from app.db.models.identity import (
     AdminActionApproval,
@@ -95,6 +95,7 @@ __all__ = [
     "Consent",
     "DataRequest",
     "Dispute",
+    "DisputeAllocation",
     "DisputeEvidence",
     "DisputeMessage",
     "District",

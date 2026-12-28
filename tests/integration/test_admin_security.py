@@ -1052,7 +1052,13 @@ async def test_every_protected_route_checks_current_permission(admin_env: Enviro
         "support": {"auth"},
         # "workers" is the Prompt 11 matching debug mirror (review.standard):
         # reviewers see it, support never does.
-        "moderator": {"auth", "honour", "workers", *(set(QUEUES) - {"phone-recoveries"})},
+        "moderator": {
+            "auth",
+            "honour",
+            "workers",
+            "disputes",
+            *(set(QUEUES) - {"phone-recoveries"}),
+        },
         "super_admin": {
             "auth",
             "admin-users",
@@ -1060,6 +1066,7 @@ async def test_every_protected_route_checks_current_permission(admin_env: Enviro
             "honour",
             "workers",
             "payments",
+            "disputes",
             *QUEUES,
         },
     }
@@ -1091,8 +1098,17 @@ async def test_every_protected_route_checks_current_permission(admin_env: Enviro
                     auth = await env.direct_session(actor)
                 response = await client.request(method, path, headers=auth, json={})
                 assert response.status_code != 401, (role, method, path, response.text)
-                permitted = section in allowed or (
-                    section == "payments" and method == "get" and role in {"support", "moderator"}
+                permitted = (
+                    section in allowed
+                    or (
+                        section == "payments"
+                        and method == "get"
+                        and role in {"support", "moderator"}
+                    )
+                    # Prompt 17: support holds the read-only disputes
+                    # permission (masked queue/detail/alerts) but never the
+                    # management permission behind mutations.
+                    or (section == "disputes" and method == "get" and role == "support")
                 )
                 assert (response.status_code != 403) == permitted, (
                     role,

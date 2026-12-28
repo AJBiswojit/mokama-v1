@@ -449,9 +449,22 @@ confirmation on independent PostgreSQL connections), plus
 raise SQLSTATE `42501`. Append-only hourly ledgers stay append-only at runtime
 while the lifecycle columns remain writable.
 
+## Prompt 17 — dispute freeze and restoration
+
+A financial dispute moves its unit to `DISPUTED` (daily and hourly alike),
+freezes the unit's uncommitted tranches and cancels the pending
+`AUTO_APPROVE`/approval reminders; disputed units block
+approval/auto-approval/completion without affecting unrelated units.
+Adjudication restores the unit to its exact pre-dispute status (the frozen
+`pre_dispute_state`) and re-arms the approval timers from the original
+finish/clock-out anchors — no fresh approval window is granted (D-17-G).
+`payment_settled_at` is stamped only on authoritative settlement (provider
+confirmation or RECORD_ONLY counterparty confirmation), which also anchors
+the 72 h post-settlement complaint window.
+
 ## Boundaries still owned later
 
-Dispute resolution that unfreezes `DISPUTED` units and human support adjudication
-of contested attendance corrections, claimed no-shows and overage obligations
-(Prompt 17), real provider execution (Prompt 21). Disputed units block
-approval/auto-approval/completion here without freezing unrelated units.
+Real provider execution (Prompt 21). Human support adjudication of contested
+attendance corrections, claimed no-shows and overage obligations runs through
+the Prompt 17 dispute surface (queue, assign, decide); the AI summary is a
+Prompt 19 extension point and is deliberately not implemented.

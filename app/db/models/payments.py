@@ -508,8 +508,6 @@ class ReconciliationItem(UUIDPrimaryKey, CreatedAt, Base):
 class ExternalPaymentRecord(UUIDPrimaryKey, Timestamped, Base):
     __tablename__ = "external_payment_records"
     __table_args__ = (
-        UniqueConstraint("work_day_id"),
-        UniqueConstraint("session_id"),
         UniqueConstraint("id", "assignment_id"),
         ForeignKeyConstraint(
             ["assignment_id", "payment_mode"],
@@ -533,20 +531,49 @@ class ExternalPaymentRecord(UUIDPrimaryKey, Timestamped, Base):
         CheckConstraint("num_nonnulls(work_day_id, session_id) = 1", name="exactly_one_work_unit"),
         CheckConstraint("agreed_due_paise >= 0", name="agreed_due_nonnegative"),
         CheckConstraint(
-            "confirmed_total_paise >= 0 AND balance_paise >= 0", name="totals_nonnegative"
+            "confirmed_total_paise >= 0 AND balance_paise >= 0 AND waived_paise >= 0",
+            name="totals_nonnegative",
         ),
         CheckConstraint(
-            "confirmed_total_paise + balance_paise = agreed_due_paise",
-            name="due_is_confirmed_plus_balance",
+            "confirmed_total_paise + balance_paise + waived_paise = agreed_due_paise",
+            name="due_is_confirmed_balance_waived",
         ),
         CheckConstraint("version > 0", name="version_positive"),
+        CheckConstraint("kind IN ('primary', 'cancellation_supplement')", name="kind_valid"),
+        CheckConstraint(
+            "(kind = 'primary' AND occurrence_key IS NULL) "
+            "OR (kind = 'cancellation_supplement' AND occurrence_key IS NOT NULL)",
+            name="kind_occurrence_coherent",
+        ),
         enum_check(PaymentMode, column="payment_mode", name="payment_mode_valid"),
         enum_check(WorkPaymentState, column="state", name="state_valid"),
         Index("ix_external_payment_records_assignment", "assignment_id"),
         Index("ix_external_payment_records_state", "state"),
+        # Exactly one primary obligation per work unit; cancellation
+        # supplements are additional rows keyed by their occurrence.
+        Index(
+            "uq_epr_primary_work_day",
+            "work_day_id",
+            unique=True,
+            postgresql_where=text("kind = 'primary'"),
+        ),
+        Index(
+            "uq_epr_primary_session",
+            "session_id",
+            unique=True,
+            postgresql_where=text("kind = 'primary'"),
+        ),
+        Index(
+            "uq_epr_occurrence_key",
+            "occurrence_key",
+            unique=True,
+            postgresql_where=text("occurrence_key IS NOT NULL"),
+        ),
     )
 
     assignment_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    kind: Mapped[str] = mapped_column(String(24), nullable=False, server_default="primary")
+    occurrence_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     payment_mode: Mapped[str] = mapped_column(
         String(16), nullable=False, server_default="RECORD_ONLY"
     )
@@ -557,6 +584,7 @@ class ExternalPaymentRecord(UUIDPrimaryKey, Timestamped, Base):
         BigInteger, nullable=False, server_default="0"
     )
     balance_paise: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    waived_paise: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
     state: Mapped[str] = mapped_column(String(32), nullable=False, server_default="OUTSTANDING")
     version: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
     updated_at: Mapped[dt.datetime] = mapped_column(

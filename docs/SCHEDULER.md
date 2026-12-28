@@ -386,10 +386,10 @@ equivalence exactly one name is authoritative.
 | `INTEREST_PAYOUT` | 11 | same | same | `INTEREST_PAYOUT:interest_accrual_run:{id}:v1` | manifest-only |
 | `DAILY_SUMMARY` | 12 | — (none) | distinct | `DAILY_SUMMARY:user_daily_summary:{id}:v1` | manifest-only |
 | `PAYMENT_ESCALATION` | 13 | `EXTERNAL_PAYMENT_ESCALATE` is a different entity (`external_payment_record`) | UNRESOLVED | `PAYMENT_ESCALATION:payment:{id}:v1` | manifest-only |
-| `DISPUTE_DUE_REMINDER` | 17 | `DISPUTE_RESPONSE_DUE` (17) | UNRESOLVED (possibly two phases of one dispute timer) | `DISPUTE_DUE_REMINDER:dispute:{id}:v1` | manifest-only |
-| `DISPUTE_SLA_24H` | 13 | `DISPUTE_SLA_24H` (17) | same | `DISPUTE_SLA_24H:dispute:{id}:v1` | manifest-only |
-| `DISPUTE_SLA_48H` | 13 | `DISPUTE_SLA_48H` (17) | same | `DISPUTE_SLA_48H:dispute:{id}:v1` | manifest-only |
-| `DISPUTE_OVERDUE_DIGEST` | 13 | same (17) | same | `DISPUTE_OVERDUE_DIGEST:daily:{date}:v1` | manifest-only |
+| `DISPUTE_DUE_REMINDER` | 17 | `DISPUTE_RESPONSE_DUE` (17) | retired alias of `DISPUTE_RESPONSE_DUE` (never executed) | `DISPUTE_DUE_REMINDER:dispute:{id}:v1` | alias-retired (Prompt 17) |
+| `DISPUTE_SLA_24H` | 13 | `DISPUTE_SLA_24H` (17) | same | `DISPUTE_SLA_24H:dispute:{id}:v1` | implemented (Prompt 17) |
+| `DISPUTE_SLA_48H` | 13 | `DISPUTE_SLA_48H` (17) | same | `DISPUTE_SLA_48H:dispute:{id}:v1` | implemented (Prompt 17) |
+| `DISPUTE_OVERDUE_DIGEST` | 13 | same (17) | same | `DISPUTE_OVERDUE_DIGEST:daily:{date}:v1` | implemented (Prompt 17) |
 | `JOB_EXPIRE` | 10 | same | same | `JOB_EXPIRE:job:{id}:v1` | manifest-only |
 | `REVIEW_EXPIRE` | 05/06 | same | same | `REVIEW_EXPIRE:document_review:{id}:v1` | manifest-only |
 | `REQUEST_EXPIRE` | 12 | same name; M8 entity is `job_request` | resolved: the job-request offer | `REQUEST_EXPIRE:job_request:{id}:v1` | **implemented** (Prompt 12) |
@@ -575,3 +575,17 @@ Rules preserved from Prompt 09/15:
 * Expiry is written by exactly one durable writer (the timer). The HTTP response
   path refuses an expired proposal **before** mutating, so a `409` can never roll
   back the `EXPIRED` fact (D-15).
+
+## 17. Prompt 17 — dispute timers
+
+`DISPUTE_RESPONSE_DUE` (+24 h), `DISPUTE_SLA_24H`, `DISPUTE_SLA_48H`,
+`DISPUTE_SLA_72H` and the daily 17:30 IST `DISPUTE_OVERDUE_DIGEST` are
+implemented TRANSACTIONAL handlers in `app/modules/disputes/handlers.py` and
+registered in the production registry. Every handler locks the dispute,
+fences the claim, and no-ops when the dispute has moved on; silence only
+notifies/flags — it never decides. Response-due marks `AWAITING_RESPONSE`
+and notifies the counterparty; SLA 24/48 h alert assigned moderators (or all
+moderators when unassigned); SLA 72 h escalates and alerts super_admins plus
+the assignee; the digest dedupes per business date per admin and stops when
+nothing is overdue. `DISPUTE_DUE_REMINDER` is a retired alias mapping to
+`DISPUTE_RESPONSE_DUE` and is never scheduled.

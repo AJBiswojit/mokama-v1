@@ -40,6 +40,9 @@ dependencies = [
   "cryptography>=51.0.1,<52.0",
   "boto3>=1.34,<2.0",
   "python-multipart>=0.0.9,<0.1",
+  # Bounded decode/re-encode for dispute-evidence metadata sanitization
+  # (GPS/EXIF/XMP/IPTC stripping); no hard runtime dependencies of its own.
+  "pillow>=13,<14",
 ]
 
 [project.optional-dependencies]

@@ -20,12 +20,13 @@ prompts advanced it through `0005_reference_data_contract`, `0006_auth_sessions`
 `0007_profiles_verification`, `0008_admin_security`, notification/Honour/scheduler
 revisions, `a7c3f5e82b41`, `e91f4d0a72c3`, Prompt 12's `f1c8d3a65b92`,
 Prompt 13's `0005_payment_integrity` (no new tables), and Prompt 14's
-`0006_escrow_lifecycle`, `0007_work_execution` (Prompt 15) and
-`0008_hourly_work_execution` (Prompt 16). The current sole head is
-`0008_hourly_work_execution`, extending Prompt 15 with O3A/O7A minute
-provenance, O2A structured event evidence and the two hourly ledgers
-(`hourly_additional_work_authorizations`, `hourly_attendance_corrections`) —
-71 ORM-registered tables including `idempotency_keys`. Both downgrades are
+`0006_escrow_lifecycle`, `0007_work_execution` (Prompt 15),
+`0008_hourly_work_execution` (Prompt 16) and `0009_dispute_adjudication`
+(Prompt 17). The current sole head is `0009_dispute_adjudication`, extending
+Prompt 16 with dispute decision/fault provenance, the append-only
+`dispute_allocations` ledger, `payment_settled_at` anchors and the
+`waived_paise` RECORD_ONLY waiver component —
+72 ORM-registered tables including `idempotency_keys`. Both downgrades are
 data-protective: they refuse while Prompt 15/16 work-execution facts (declared
 no-shows, wage proposals, finish requests, site coordinates, hourly payable or
 approved-minute provenance, additional-hours authorizations, attendance
@@ -46,7 +47,7 @@ by unrelated objects.
 | Jobs (`jobs.py`) | `jobs`, `job_requests`, `job_interests`, `job_status_events`, `match_blasts`, `booking_assignments`, `booking_reservations` | Immutable accepted terms snapshot; assignment history; composite employer/job/worker ownership; partial uniqueness for pending requests and one active assignment; finite nonempty `[)` `tstzrange` reservation slots with GiST overlap exclusion; adjacency allowed and inactive history excluded. Prompt 15 adds allowlist-protected nullable `site_latitude`/`site_longitude` on `jobs` (pair and range CHECKs) used only transiently by the optional arrival location check. |
 | Work (`work.py`) | `work_days`, `hourly_sessions`, `work_day_events`, `hourly_session_events`, `wage_proposals`, `work_finish_requests`, `arrival_checks`, `hourly_additional_work_authorizations`, `hourly_attendance_corrections` | Assignment/job composite integrity, one daily record per assignment/date, explicit work dates and aware event timestamps, nonnegative minute/money checks, auditable events, actor/status CHECKs. Prompt 15 adds `work_days.no_show_declared_at`, nonnegative due/adjustment CHECKs, partial unique indexes limiting each work day/session to one pending wage proposal, the `work_finish_requests` mutual early-finish ledger (composite work-day FK, status/decision-coherence CHECKs, one pending per day, runtime SELECT/INSERT/UPDATE without DELETE), and distance-only `arrival_checks` (no raw coordinates). Prompt 16 adds `hourly_sessions.clock_in_confirmed_by`, `no_show_declared_at`, O3A `payable_minutes`, O7A `approved_additional_minutes` with `worked_requires_clock_out`/`payable_within_worked`/`approved_within_bounds` CHECKs, `hourly_session_events.evidence` (JSONB, strict allowlisted provenance) and two runtime-mutable, never-deletable ledgers: `hourly_additional_work_authorizations` (occurrence-specific extra minutes with their own top-up identity) and `hourly_attendance_corrections` (append-only worker reports, one pending per session/kind). V3 requires the future job/work services to reject overnight shifts using the job's employment timezone; the schema does not compare local start/end clock times. |
 | Payments (`payments.py`) | `payment_accounts`, `escrow_tranches`, `funding_orders`, `payment_captures`, `payment_operations`, `ledger_groups`, `ledger_entries`, `payment_events`, `provider_calls`, `reconciliation_runs`, `reconciliation_items`, `external_payment_records`, `external_payment_declarations` | Integer paise, expected funding versus confirmed capture, provider and operation idempotency, durable event identities, composite ownership links, release/refund limits, canonical `payment_operations`, and RECORD_ONLY declarations without provider-confirmed claims. |
-| Disputes (`disputes.py`) | `disputes`, `dispute_messages`, `dispute_evidence` | Typed scope and status/category/decision CHECKs, unique active scope/kind, settlement decisions, append-only discussion/evidence records. |
+| Disputes (`disputes.py`) | `disputes`, `dispute_messages`, `dispute_evidence`, `dispute_allocations` | Typed scope and status/category/decision CHECKs, unique active scope/kind, settlement decisions, append-only discussion/evidence records. Prompt 17 (0009): nullable fault/responded/decision provenance with coherence CHECKs (fault targets a party, NEUTRAL never attributes fault, decision amounts nonnegative), immutability triggers on decision facts and append-only tables, per-tranche adjudication allocations (runtime SELECT/INSERT only), `payment_settled_at` authoritative-settlement anchors on `work_days`/`hourly_sessions`, and `waived_paise` on `external_payment_records` preserving `confirmed + balance + waived = agreed`. |
 | Trust and operations (`trust_ops.py`) | `honour_events`, `honour_appeals`, `notifications`, `notification_deliveries`, `notification_preferences`, `scheduled_actions`, `outbox_events`, `audit_log`, `risk_flags`, `data_requests`, `user_reports`, `user_blocks`, `ai_suggestions` | Durable trust/audit history, delivery/event dedupe, leased scheduler/outbox work, privacy requests and safety reporting. |
 | Prompt 01 infrastructure | `idempotency_keys` | Preserved as the existing `0001_idempotency_keys` contract; not modified by Prompt 02. |
 
@@ -417,7 +418,7 @@ Exact lifecycle UPDATE grant columns from `mokama_app`:
 - `provider_calls`: `status`, `attempts`, `next_retry_at`, `response`, `updated_at`.
 - `payment_operations`: `confirmed_amount_paise`, `status`, `provider_reference`,
   `attempts`, `last_error`, `next_retry_at`, `confirmed_at`, `updated_at`.
-- `external_payment_records`: `confirmed_total_paise`, `balance_paise`, `state`,
+- `external_payment_records`: `confirmed_total_paise`, `balance_paise`, `waived_paise` (Prompt 17), `state`,
   `version`, `updated_at`.
 - `external_payment_declarations`: `status`, `responded_at`, `responded_by`,
   `updated_at`.

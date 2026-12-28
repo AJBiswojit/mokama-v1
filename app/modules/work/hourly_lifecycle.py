@@ -1274,7 +1274,10 @@ async def approve(
         if earned > 0:
             record = await session.scalar(
                 select(ExternalPaymentRecord)
-                .where(ExternalPaymentRecord.session_id == hourly.id)
+                .where(
+                    ExternalPaymentRecord.session_id == hourly.id,
+                    ExternalPaymentRecord.kind == "primary",
+                )
                 .with_for_update()
             )
             if record is None:

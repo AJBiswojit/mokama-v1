@@ -40,6 +40,10 @@
       "body": "A dispute decision was recorded. Review the app for details.",
       "title": "Dispute decision"
     },
+    "dispute_message": {
+      "body": "There is new activity on your dispute. Review the app for details.",
+      "title": "Dispute activity"
+    },
     "dispute_overdue": {
       "body": "A dispute review is overdue.",
       "title": "Dispute review overdue"

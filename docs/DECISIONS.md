@@ -2450,3 +2450,175 @@ provider and RECORD_ONLY modes used by the test and staging environments.
 **Why.** Before this rule the engine paid no hourly cancellation compensation at
 all (Prompt 16 D-16-J left the basis undefined and awaited the owner), so an
 employer could cancel a funded hourly session minutes before the start for free.
+
+## D-17-A — Financial disputes freeze; complaints never touch settled money (2026-12-28)
+
+A `FINANCIAL` dispute may be raised only while the unit still has uncommitted
+value and inside `DISPUTE_RAISE_WINDOW_SECONDS`; raising freezes the
+uncommitted tranches (`ON_HOLD_DISPUTE`), moves the unit to `DISPUTED` and
+cancels any pending `AUTO_APPROVE`. Once a unit is fully committed the amount
+is contested through a `COMPLAINT` instead. A `COMPLAINT` never freezes,
+rewrites a settled unit, or moves money: it is the only dispute kind available
+after authoritative settlement, inside 72 h of `payment_settled_at` (the
+boundary is closed exactly at +72 h, correction A). A complaint aimed at the
+already-committed portion may coexist with an open financial dispute on the
+same unit.
+
+## D-17-B — The protected earned floor is never adjudicable (2026-12-28)
+
+Adjudication splits only the *eligible* remainder: captured value above the
+earned floor (finished/approved work, proven by the pre-dispute unit status).
+The floor is released to the worker in full under every decision, including
+`FAVOUR_EMPLOYER` and a 0 % split (owner example: 100000 captured, 60000
+earned, contested 40000, SPLIT 50 % → worker 80000, employer refund 20000).
+The worker percentage is applied once at unit level with HALF_UP rounding and
+tranches are filled sequentially, so odd paise conserve exactly and the worker
+share wins the odd paise first. Any floor the captures cannot cover is an
+identified outstanding obligation, never silently reallocated from the
+employer share.
+
+## D-17-C — Decision identity is the intent hash, settlement moves on (2026-12-28)
+
+Replaying a decision is identified by a hash of the decision *intent*
+(decision, percentage, fault, frivolous flag, notes), derived before any
+financial lock is taken. An identical replay returns the stored outcome
+unchanged even after settlement progress has moved the snapshot; a conflicting
+replay fails with `dispute_decision_conflict` and writes nothing. Decision
+facts are enforced immutable by trigger and by narrowed column grants, and
+`dispute_allocations` is append-only.
+
+## D-17-D — Fault is explicit; Honour follows fault, never arithmetic (2026-12-28)
+
+Every decision records `fault_finding` (`fault`/`no_fault`); a split never
+infers fault, and fault must be attributed to a party (and to the loser side
+for `FAVOUR_*`). `NEUTRAL` requires an explicit `neutral_worker_pct` when
+money is adjudicable and can never attribute fault. Honour is applied only on
+the fault path (loser −5, winner +2, suppressed for a frivolous raiser);
+`frivolous` records the finding but never stacks on a stronger `dispute_lost`
+deduction. A complaint decision moves no money and zeroes its allocations but
+still applies fault Honour.
+
+## D-17-E — Maker-checker at the manual-release threshold; conflict of interest (2026-12-28)
+
+Exposure (or cumulative exposure inside the window) at or above
+`MANUAL_RELEASE_APPROVAL_THRESHOLD_PAISE` requires a super_admin maker, leaves
+the dispute `pending_checker` with nothing executed, and needs a *different*
+super_admin to check and execute. The maker can never check their own
+proposal. An admin who is a party, or whose `linked_user_id` is a party, is
+conflicted out of deciding, checking and executing (`conflict_of_interest`).
+
+## D-17-F — RECORD_ONLY adjudication waives balance, never agreed due (2026-12-28)
+
+`agreed_due_paise` is a DB-immutable identity field (0005 guard) and the
+totals equality is preserved by a new third component:
+`confirmed_total_paise + balance_paise + waived_paise = agreed_due_paise`
+(migration 0009). A valid decision moves the employer share from balance to
+`waived_paise`; the worker share stays an identified outstanding obligation
+(`ADJUDICATED_OUTSTANDING` on the dispute), and at zero balance the record and
+unit become `WAIVED_BY_VALID_DECISION`. No ESCROW operation is ever created
+for RECORD_ONLY units, and no zero-basis obligation is fabricated.
+
+## D-17-G — Silence alerts, never decides; recovery grants no new window (2026-12-28)
+
+`DISPUTE_RESPONSE_DUE` (+24 h) only notifies the counterparty and audits
+`response_overdue`; `responded_at` is set by the first counterparty message
+(raiser/admin messages never count). SLA 24/48 h alert, 72 h escalates and
+alerts super_admins, and the daily 17:30 IST digest dedupes per business date
+per admin. On resolution the unit is restored to its exact pre-dispute status
+and its approval timers are re-armed anchored to the *original*
+finish/clock-out instant — a dispute grants no fresh approval window, and the
+re-arm happens only when no other financial dispute remains open.
+
+## D-17-H — Suspended parties keep a confined dispute surface; support sees presence only (2026-12-28)
+
+Suspended accounts authenticate through a restricted path confined to the
+dispute surface (`dispute_evidence` purpose, dispute messages/evidence,
+payment declare/confirm/contest/history); everything else still rejects them.
+Evidence downloads are 60-second audited URLs (S3 requires a stored version
+id); the support role is denied evidence content and its queue/detail
+projection masks amounts, allocations and decision payloads — operational
+presence only.
+
+## D-17-I — Settlement time is authoritative, never decision time (2026-12-28)
+
+`payment_settled_at` is stamped on a work unit only when its payment
+dimension first reaches SETTLED through a provider-confirmed operation or a
+counterparty-confirmed RECORD_ONLY receipt — never at decision time.
+Migration 0009 backfills it only from authoritative CONFIRMED operations and
+declarations; the dispute's own `settlement_status` aggregates every
+adjudicated tranche leg (PENDING → PARTIALLY_SETTLED → SETTLED/OUTSTANDING)
+via the durable `dispute:{id}:release|refund` occurrence identity.
+
+## D-17-J — Evidence images are served only as sanitized derivatives (2026-12-28)
+
+Owner decision OD-7 implementation (Prompt 17 final correction §2). Dispute
+evidence uploads can carry EXIF GPS, device identifiers, timestamps, XMP/IPTC
+and thumbnails. Before any cross-party signed URL is issued, the original is
+re-encoded through Pillow (`app/core/images.py`): orientation is baked into
+the pixels, all metadata segments are dropped, and the output is re-opened
+and verified metadata-free. Bounds are fail-closed — 10 MiB input, 8192 px
+per side, 25 MP, decompression-bomb warnings as errors, animated or
+unsupported formats rejected — and any failure denies display
+(`evidence_sanitization_failed`); the original is never a fallback. The
+derivative lives at a deterministic `final/<sha256(file_id)>` key recorded
+in `File.sanitized_storage_key`; the private original has no serving path
+for any role (parties and adjudication alike receive the derivative).
+Pillow is a direct runtime dependency (`>=13,<14`); CVE-2026-137940
+(ImageMath only, never imported) is explicitly ignored in CI pip-audit
+until a patched release exists.
+
+## D-17-K — RECORD_ONLY cancellation excess is a supplemental obligation (2026-12-28)
+
+Prompt 17 final correction §1, amending the D-16-O guarantee accounting. The
+original primary obligation is an immutable identity and is never rewritten
+to absorb a larger D-16-O guarantee. When the protected cancellation amount
+exceeds the primary `agreed_due_paise`, the excess is a distinct durable
+supplemental `ExternalPaymentRecord` (`kind=cancellation_supplement`,
+occurrence key `hourly:{unit}:employer_cancel_supplement:{assignment}`) with
+its own agreed/balance; declarations drain primary then supplement and must
+total the full protected amount, confirmation settles the unit only when
+every record's balance is zero, and disputes snapshot, allocate and waive
+per record. Partial unique indexes keep exactly one primary per unit and one
+record per occurrence; no ESCROW operation is fabricated for RECORD_ONLY.
+
+## D-17-L — TEMPORARY security exception: Pillow CVE-2026-137940 (expires 2027-01-27)
+
+Owner-approved temporary exception (2026-12-28), narrowing the open-ended
+pip-audit ignore noted in D-17-J. This exception must never be reported as an
+unconditional vulnerability-free audit: results are stated as
+**PASS WITH ONE APPROVED TEMPORARY EXCEPTION**.
+
+- **Package / affected version:** `pillow == 13.0.0` (locked from
+  `pillow>=13,<14` in both `requirements.lock` and `requirements-dev.lock`).
+- **Advisory:** CVE-2026-137940 / GHSA-rr9w-vmjp-9cg9 (CWE-190, medium,
+  published 2026-12-22), vulnerable range `<= 13.0.0`,
+  `first_patched_version: none`.
+- **Affected component / operation:** `PIL.ImageMath.eval` integer division
+  and modulo on 32-bit operands (`INT32_MIN / -1`) traps with SIGFPE. No other
+  Pillow subsystem is implicated.
+- **Why no patched dependency:** verified against PyPI on 2026-12-28 — 13.0.0
+  remains the latest stable release; no fixed version exists in the approved
+  major line, and older 12.x releases carry additional CVEs fixed in 13.0.0
+  (strictly worse). Upgrading within `>=13,<14` is impossible until upstream
+  publishes a patched release.
+- **Reachability assessment (static review, 2026-12-28):** the sole PIL import
+  in the application is `app/core/images.py` (`Image`, `ImageOps`); "ImageMath"
+  appears exactly once in app/scripts/tests — a docstring warning — and in no
+  installed package, including Pillow's own modules outside
+  `PIL/ImageMath.py` itself. No code path builds ImageMath expressions or
+  reaches the affected arithmetic.
+- **Existing mitigations:** sanitizer enforces allowlisted decoded formats
+  (JPEG/PNG/WEBP) and rejects TIFF/animated/unsupported input at header stage
+  before pixel decode; bounds are 10 MiB input, 8192 px/side, 25 MP, 12 MiB
+  output; `DecompressionBombWarning` is an error; decoding runs in a worker
+  thread; every output is re-opened and verified metadata-free.
+- **Exception scope:** CI `pip_audit` remains `--strict` and suppresses only
+  this exact CVE (`--ignore-vuln CVE-2026-137940`). Unsuppressed audits of
+  both lockfiles (2026-12-28) contain this sole finding (exit 1); any other
+  finding fails the audit job. Dependency auditing is not disabled.
+- **Review deadline:** 2027-01-27 (30 days from approval). An expiry-guard
+  step in the CI audit job fails the job after this date.
+- **Mandatory removal:** as soon as a compatible patched Pillow is verified
+  available, upgrade within the approved major version, regenerate both
+  lockfiles, and delete the ignore. Renewal past the deadline requires a
+  fresh owner approval recorded in a successor entry; silence is not renewal.

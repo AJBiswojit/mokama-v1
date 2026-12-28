@@ -249,10 +249,30 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Pillow CVE-2026-137940 exception expiry guard
+        run: |
+          # Temporary security exception (docs/DECISIONS.md D-17-L): this
+          # guard fails the audit job once the exception expires, forcing
+          # removal of the ignore below or a renewed owner approval.
+          deadline="2027-01-27"
+          today=$(date -u +%Y-%m-%d)
+          if [ "$today" \> "$deadline" ]; then
+            echo "::error::Temporary Pillow security exception (CVE-2026-137940, D-17-L) EXPIRED on $deadline. Upgrade to a patched Pillow and remove the --ignore-vuln, or record a renewed owner-approved exception."
+            exit 1
+          fi
+          echo "Pillow CVE-2026-137940 exception valid until $deadline (today $today)."
+
       - name: pip-audit against the runtime lock
         run: |
           python -m pip install --upgrade pip pip-audit
-          python -m pip_audit -r requirements.lock --strict --progress-spinner off
+          # TEMPORARY EXCEPTION (D-17-L, expires 2027-01-27): CVE-2026-137940
+          # (GHSA-rr9w-vmjp-9cg9, Pillow <=13.0.0, no patched release yet):
+          # SIGFPE in ImageMath INT32 div/mod. This codebase never imports
+          # ImageMath (evidence sanitization uses bounded decode/re-encode
+          # only). The ignore names this one CVE only; --strict still fails
+          # the job on any other finding. Remove this ignore when a fixed
+          # Pillow ships and the lock is regenerated.
+          python -m pip_audit -r requirements.lock --strict --progress-spinner off --ignore-vuln CVE-2026-137940
         continue-on-error: false
 
   workflow-syntax:

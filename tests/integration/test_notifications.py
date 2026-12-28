@@ -145,13 +145,14 @@ async def test_catalogue_channel_policy_and_inbox_service(
     # request/booking lifecycle notices: four request outcomes plus the two
     # notices withdrawal and reopening need (request_withdrawn, job_reopened);
     # Prompt 13 adds the external_payment_update status notice; Prompt 15's
-    # targeted corrections add early_finish_requested/decided (+2).
-    assert len(REQUIRED_TYPES) == 47
-    # 47 required messages + the optional/admin-only types:
+    # targeted corrections add early_finish_requested/decided (+2); Prompt 17
+    # adds the dispute_message party-message template (+1 required).
+    assert len(REQUIRED_TYPES) == 48
+    # 48 required messages + the optional/admin-only types:
     # honour_appeal_decided, profile_change_decided, recovery_completed,
     # recovery_old_phone_notice, recovery_review_rejected,
     # verification_document_decided.
-    assert len(ALL_TYPES) == 53
+    assert len(ALL_TYPES) == 54  # +dispute_decided (admin-only) in Prompt 17
     assert render_template("account_approved", "xx", {"role": "worker"}).language == "en"
     assert "worker" in render_template("account_approved", "en", {"role": "worker"}).body
     with pytest.raises(ValueError):

@@ -1,5 +1,37 @@
 # Session handover
 
+## Current task — Prompt 17: Disputes and adjudication
+
+Prompt 17 is delivered on branch `arena/3a7a3498-mokama-v1`, based on `main`
+at `9f8b7c6` (merged Prompt 16, PR #21). Migration `0009_dispute_adjudication`
+is the sole head (72 ORM-registered tables). The dispute engine is
+`app/modules/disputes/` (service/router/handlers/schemas): financial raises
+freeze uncommitted tranches and cancel `AUTO_APPROVE`; complaints (available
+after authoritative settlement, 72 h window) never touch money. Decisions
+adjudicate only the eligible remainder above the protected earned floor
+(D-17-B), are intent-hash idempotent (D-17-C), carry explicit fault with
+fault-only Honour (D-17-D), and go through maker-checker at/above the
+manual-release threshold with party/linked-admin conflict of interest
+enforced (D-17-E). ESCROW money moves only through dispute-authorized
+reserves; RECORD_ONLY waivers move balance into `waived_paise` (D-17-F).
+Timers alert but never decide on silence, and resolution restores the unit
+and re-arms timers from the original anchors (D-17-G). Suspended accounts
+keep a confined dispute surface; support sees masked presence only and is
+denied evidence content (D-17-H). Settlement time is stamped only by
+provider/counterparty confirmation (D-17-I). Evidence images are served only
+as metadata-sanitized Pillow re-encodes (D-17-J/D-17-K); the Pillow
+CVE-2026-137940 pip-audit ignore is a **temporary security exception
+expiring 2027-01-27** (D-17-L) — enforced by a CI expiry guard, removable
+only by upgrading to a patched Pillow or a renewed owner approval. Audit
+results carrying it are reported as PASS WITH ONE APPROVED TEMPORARY
+EXCEPTION, never vulnerability-free.
+
+Not done / next owners: Prompt 18 (admin console APIs) builds on the queue,
+assign and timeline surfaces; Prompt 19 may add the AI summary extension
+point (deliberately left unimplemented here); Prompt 21 wires a real provider
+behind the existing reserve/confirm seams — dispute execution already speaks
+only in provider operations. The mock provider remains non-production only.
+
 ## Current task — Prompt 16: Hourly work execution (final policy alignment)
 
 Prompt 16 is delivered on branch `arena/2572ab00-mokama-v1`, based on `main` at

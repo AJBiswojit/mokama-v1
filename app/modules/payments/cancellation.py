@@ -259,9 +259,11 @@ async def cancel_with_settlement(
     free_hours = int(assignment.terms_snapshot.get("cancel_free_window_hours", 12))
     arrived = None
     for row in reversed(work):
-        if row.status not in {"PAID", "CANCELLED", "DISPUTED"} and await _arrived(
-            session, row, now
-        ):
+        # PAID units count for trusted arrival: a settled session on a
+        # multi-session assignment can still be owed the guarantee excess
+        # (see the RECORD_ONLY supplement below). DISPUTED units stay
+        # excluded because a dispute freeze owns their adjudication.
+        if row.status not in {"CANCELLED", "DISPUTED"} and await _arrived(session, row, now):
             arrived = row
             break
     tranches = (
@@ -462,7 +464,12 @@ async def cancel_with_settlement(
     obligations: list[str] = []
     if assignment.payment_mode == "RECORD_ONLY" and not worker_cancel:
         for unit in work:
-            if not isinstance(unit, HourlySession) or unit.status in {"PAID", "CANCELLED"}:
+            # PAID is terminal for the session itself, but on a multi-session
+            # assignment a settled session can still be owed the guarantee
+            # excess over its confirmed obligation; that excess is exactly
+            # what the supplement below records. (The ESCROW tranche loop
+            # above keeps its PAID skip: no captured principal remains there.)
+            if not isinstance(unit, HourlySession) or unit.status == "CANCELLED":
                 continue
             earned = _earned(unit)
             guarantee_pct = _guarantee_percent(
@@ -479,9 +486,13 @@ async def cancel_with_settlement(
                 continue
             record = await session.scalar(
                 select(ExternalPaymentRecord)
-                .where(ExternalPaymentRecord.session_id == unit.id)
+                .where(
+                    ExternalPaymentRecord.session_id == unit.id,
+                    ExternalPaymentRecord.kind == "primary",
+                )
                 .with_for_update()
             )
+            supplement: ExternalPaymentRecord | None = None
             if record is None:
                 record = ExternalPaymentRecord(
                     assignment_id=assignment.id,
@@ -493,21 +504,71 @@ async def cancel_with_settlement(
                     balance_paise=protected,
                     state="OUTSTANDING",
                     version=1,
+                    kind="primary",
+                    occurrence_key=None,
                 )
                 session.raw.add(record)
                 await session.flush()
             elif protected > record.agreed_due_paise:
-                delta = protected - record.agreed_due_paise
-                record.agreed_due_paise = protected
-                record.balance_paise += delta
-                record.version += 1
-                if record.state == "SETTLED":
-                    record.state = "OUTSTANDING"
-            if record.state in {"OUTSTANDING", "PARTIALLY_PAID"}:
+                # The established obligation is a 0005 immutable identity: it
+                # can never grow here (the trigger refuses the rewrite and the
+                # runtime role has no UPDATE grant on the column). The excess
+                # protected entitlement therefore survives as a distinct
+                # supplemental obligation keyed by this cancellation
+                # occurrence — payable, confirmable and adjudicable through
+                # the same record paths — while the primary's confirmed and
+                # waived facts are preserved exactly. Total outstanding is
+                # primary balance + (protected - primary agreed)
+                # = protected - primary confirmed - primary waived.
+                supplement_key = f"hourly:{unit.id}:employer_cancel_supplement:{assignment.id}"
+                supplement = await session.scalar(
+                    select(ExternalPaymentRecord)
+                    .where(ExternalPaymentRecord.occurrence_key == supplement_key)
+                    .with_for_update()
+                )
+                if supplement is None:
+                    supplement = ExternalPaymentRecord(
+                        assignment_id=assignment.id,
+                        payment_mode="RECORD_ONLY",
+                        work_day_id=None,
+                        session_id=unit.id,
+                        agreed_due_paise=protected - record.agreed_due_paise,
+                        confirmed_total_paise=0,
+                        balance_paise=protected - record.agreed_due_paise,
+                        state="OUTSTANDING",
+                        version=1,
+                        kind="cancellation_supplement",
+                        occurrence_key=supplement_key,
+                    )
+                    session.raw.add(supplement)
+                    await session.flush()
+            # Mirror the unit payment state from ALL of the unit's records:
+            # an outstanding supplement means the unit is no longer settled
+            # even when the primary record was fully confirmed beforehand.
+            unit_records = list(
+                (
+                    await session.execute(
+                        select(ExternalPaymentRecord).where(
+                            ExternalPaymentRecord.session_id == unit.id
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            total_balance = sum(int(r.balance_paise) for r in unit_records)
+            total_confirmed = sum(int(r.confirmed_total_paise) for r in unit_records)
+            if supplement is not None and total_balance > 0:
+                unit.payment_settled_at = None
+            if total_balance > 0:
+                unit.payment_state = "PARTIALLY_PAID" if total_confirmed > 0 else "DUE"
+            elif record.state in {"OUTSTANDING", "PARTIALLY_PAID"}:
                 unit.payment_state = "DUE" if record.state == "OUTSTANDING" else "PARTIALLY_PAID"
             obligation_key = f"hourly:{unit.id}:employer_cancel_compensation"
             if await _event_exists(session, obligation_key):
                 obligations.append(str(record.id))
+                if supplement is not None:
+                    obligations.append(str(supplement.id))
                 continue
             session.raw.add(
                 HourlySessionEvent(
@@ -541,6 +602,10 @@ async def cancel_with_settlement(
             obligations.append(str(record.id))
             for user_id in (assignment.worker_id, assignment.employer_id):
                 await notify(session, "external_payment.due", record.id, user_id, now=now)
+            if supplement is not None:
+                obligations.append(str(supplement.id))
+                for user_id in (assignment.worker_id, assignment.employer_id):
+                    await notify(session, "external_payment.due", supplement.id, user_id, now=now)
 
     for unit in work:
         if (

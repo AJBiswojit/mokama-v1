@@ -187,6 +187,10 @@ async def sync_work_payment(
         if not optional_due:
             was_settled = unit.payment_state == "SETTLED"
             unit.payment_state = "SETTLED"
+            if not was_settled:
+                # Prompt 17: the complaint window anchors here — the first
+                # provider-confirmed SETTLED mirror, never updated_at.
+                unit.payment_settled_at = now
             if not was_settled and isinstance(unit, WorkDay):
                 from app.modules.work.lifecycle import on_unit_payment_settled
 
@@ -664,33 +668,30 @@ async def _sync_dispute_settlement(
     )
     if dispute is None or dispute.settlement_status in {"NOT_APPLICABLE", "SETTLED"}:
         return
-    captures = (
+    # Prompt 17 multi-tranche adjudication: gather this dispute's operations
+    # across *every* adjudicated tranche via their durable occurrence
+    # identity (``dispute:{id}:release|refund`` on the provider call), never
+    # from the single tranche that happened to confirm first — otherwise a
+    # two-tranche split would report SETTLED while the other tranche is
+    # still in flight.
+    occurrences = (f"dispute:{dispute.id}:release", f"dispute:{dispute.id}:refund")
+    refs = (
         (
             await session.execute(
-                select(PaymentCapture.id).where(
-                    PaymentCapture.tranche_id == operation.tranche_id,
-                    PaymentCapture.disposition == "APPLIED",
+                select(ProviderCall.idempotency_ref).where(
+                    ProviderCall.request["occurrence"].astext.in_(occurrences)
                 )
             )
         )
         .scalars()
         .all()
     )
-    keys = {
-        _stable_operation_key(
-            assignment_id=operation.assignment_id,
-            tranche_id=operation.tranche_id,
-            capture_id=capture_id,
-            kind=kind,
-            occurrence_key=f"dispute:{dispute.id}:{kind.lower()}",
-        )
-        for capture_id in captures
-        for kind in ("RELEASE", "REFUND")
-    }
+    if not refs:
+        return
     rows = (
         (
             await session.execute(
-                select(PaymentOperation).where(PaymentOperation.operation_key.in_(keys))
+                select(PaymentOperation).where(PaymentOperation.operation_key.in_(refs))
             )
         )
         .scalars()
