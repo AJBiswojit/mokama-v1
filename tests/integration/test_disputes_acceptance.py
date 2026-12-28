@@ -3764,3 +3764,249 @@ async def test_evidence_rows_are_immutable_for_restricted_runtime(
             select(DisputeEvidence).where(DisputeEvidence.dispute_id == dispute_id)
         )
         assert row is not None and row.note == "original note"
+
+
+# ---------------------------------------------------------------------------
+# Prompt 17 final correction §4: complaint-window anchors. Cases A/C/D/E are
+# already executed (test_complaint_available_for_every_committed_op_status,
+# test_complaint_window_boundary_exactly_72h,
+# test_complaint_window_ignores_unrelated_updated_at); B/F/G/H are proven here.
+# ---------------------------------------------------------------------------
+
+
+async def test_complaint_window_anchors_at_settlement_not_op_creation(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """§4-B: op created 73h ago, settled 1h ago — complaint still available."""
+    ids = await daily_booking(
+        sessionmaker,
+        frozen_clock,
+        capture=60_000,
+        day_status="PAID",
+        payment_state="SETTLED",
+    )
+    async with UnitOfWork(sessionmaker) as uow:
+        await settlement.reserve(
+            uow.session,
+            tranche_id=ids["tranches"][0],
+            kind="RELEASE",
+            amount_paise=60_000,
+            occurrence="old-op-settled-recently",
+            actor_id=ids["employer"],
+            now=NOW - dt.timedelta(hours=73),
+        )
+        op = (
+            await uow.session.execute(
+                select(PaymentOperation).where(PaymentOperation.tranche_id == ids["tranches"][0])
+            )
+        ).scalar_one()
+        op.created_at = NOW - dt.timedelta(hours=73)
+        op.status = "SUBMITTED"
+        await uow.session.flush()
+        op.status = "CONFIRMED"
+        op.confirmed_amount_paise = 60_000
+        op.confirmed_at = NOW - dt.timedelta(hours=1)  # settled only 1h ago
+        day = await uow.session.raw.get_one(WorkDay, ids["days"][0])
+        day.payment_settled_at = NOW - dt.timedelta(hours=1)
+    view = await _raise(
+        sessionmaker,
+        frozen_clock,
+        actor=ids["worker"],
+        unit_id=ids["days"][0],
+        kind="COMPLAINT",
+    )
+    assert view["kind"] == "COMPLAINT" and view["status"] == "OPEN"
+
+
+async def test_complaint_survives_partial_settlement_with_unresolved_leg(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """§4-F: confirmed leg aged out, UNKNOWN leg unresolved — complaint open."""
+    ids = await daily_booking(sessionmaker, frozen_clock, capture=100_000)
+    async with UnitOfWork(sessionmaker) as uow:
+        await settlement.reserve(
+            uow.session,
+            tranche_id=ids["tranches"][0],
+            kind="RELEASE",
+            amount_paise=60_000,
+            occurrence="aged-confirmed-leg",
+            actor_id=ids["employer"],
+            now=NOW - dt.timedelta(hours=73),
+        )
+        await settlement.reserve(
+            uow.session,
+            tranche_id=ids["tranches"][0],
+            kind="RELEASE",
+            amount_paise=40_000,
+            occurrence="aged-unknown-leg",
+            actor_id=ids["employer"],
+            now=NOW - dt.timedelta(hours=73),
+        )
+        ops = list(
+            (
+                await uow.session.execute(
+                    select(PaymentOperation)
+                    .where(PaymentOperation.tranche_id == ids["tranches"][0])
+                    .order_by(PaymentOperation.requested_amount_paise.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        confirmed_op, unknown_op = ops[0], ops[1]
+        for op in (confirmed_op, unknown_op):
+            op.created_at = NOW - dt.timedelta(hours=73)
+            op.status = "SUBMITTED"
+            await uow.session.flush()
+        confirmed_op.status = "CONFIRMED"
+        confirmed_op.confirmed_amount_paise = 60_000
+        confirmed_op.confirmed_at = NOW - dt.timedelta(hours=73)
+        unknown_op.status = "UNKNOWN"
+    # Fully committed (available 0): financial refused, complaint is the path.
+    with pytest.raises(Conflict) as exc:
+        await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0])
+    assert exc.value.details["reason"] == "financial_fully_committed_use_complaint"
+    view = await _raise(
+        sessionmaker,
+        frozen_clock,
+        actor=ids["worker"],
+        unit_id=ids["days"][0],
+        kind="COMPLAINT",
+    )
+    assert view["kind"] == "COMPLAINT" and view["status"] == "OPEN"
+    async with UnitOfWork(sessionmaker) as uow:
+        tranche = await uow.session.raw.get_one(EscrowTranche, ids["tranches"][0])
+        assert tranche.status != "ON_HOLD_DISPUTE"  # complaint freezes nothing
+        assert (await uow.session.raw.get_one(PaymentOperation, unknown_op.id)).status == "UNKNOWN"
+
+
+async def test_complaint_window_anchors_at_record_only_confirmation(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """§4-G: RECORD_ONLY anchor is the worker-confirmed receipt instant."""
+    ids = await daily_booking(
+        sessionmaker,
+        frozen_clock,
+        mode="RECORD_ONLY",
+        wage=60_000,
+        day_status="APPROVED",
+        payment_state="DUE",
+    )
+    await _record_obligation(sessionmaker, ids, agreed=60_000)
+    async with UnitOfWork(sessionmaker) as uow:
+        declared = await pay_service.declare_external_payment(
+            uow.session,
+            actor_id=ids["employer"],
+            unit_id=ids["days"][0],
+            unit_type="work_day",
+            body=ExternalDeclarationCreate(
+                amount_paise=60_000, method="CASH", masked_reference="**cash"
+            ),
+            now=NOW,
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        await pay_service.respond_external_payment(
+            uow.session,
+            actor_id=ids["worker"],
+            declaration_id=uuid.UUID(str(declared["id"])),
+            decision="confirm",
+            now=NOW,
+            settings=_settings(),
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        day = await uow.session.raw.get_one(WorkDay, ids["days"][0])
+        assert day.status == "PAID" and day.payment_state == "SETTLED"
+        assert day.payment_settled_at == NOW  # authoritative confirmation anchor
+    frozen_clock.set(NOW + dt.timedelta(hours=71))
+    view = await _raise(
+        sessionmaker,
+        frozen_clock,
+        actor=ids["worker"],
+        unit_id=ids["days"][0],
+        kind="COMPLAINT",
+    )
+    assert view["status"] == "OPEN"
+    admin = await _admin(sessionmaker)
+    await _decide(
+        sessionmaker,
+        frozen_clock,
+        uuid.UUID(view["id"]),
+        admin,
+        _decide_body(decision="FAVOUR_WORKER", split_worker_pct=None),
+    )
+    frozen_clock.set(NOW + dt.timedelta(hours=72))
+    with pytest.raises(Conflict) as exc:
+        await _raise(
+            sessionmaker,
+            frozen_clock,
+            actor=ids["worker"],
+            unit_id=ids["days"][0],
+            kind="COMPLAINT",
+        )
+    assert exc.value.details["reason"] == "complaint_window_closed"
+    frozen_clock.set(NOW + dt.timedelta(hours=73))
+    with pytest.raises(Conflict) as exc:
+        await _raise(
+            sessionmaker,
+            frozen_clock,
+            actor=ids["worker"],
+            unit_id=ids["days"][0],
+            kind="COMPLAINT",
+        )
+    assert exc.value.details["reason"] == "complaint_window_closed"
+
+
+async def test_complaint_opened_before_expiry_decides_after_window_closes(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """§4-H: a complaint raised in-window stays actionable after it closes."""
+    ids = await daily_booking(
+        sessionmaker,
+        frozen_clock,
+        day_status="PAID",
+        payment_state="SETTLED",
+    )
+    async with UnitOfWork(sessionmaker) as uow:
+        day = await uow.session.raw.get_one(WorkDay, ids["days"][0])
+        day.payment_settled_at = NOW - dt.timedelta(hours=71)
+    view = await _raise(
+        sessionmaker,
+        frozen_clock,
+        actor=ids["worker"],
+        unit_id=ids["days"][0],
+        kind="COMPLAINT",
+    )
+    frozen_clock.set(NOW + dt.timedelta(hours=9))  # settlement + 80h: window closed
+    with pytest.raises(Conflict) as exc:
+        await _raise(
+            sessionmaker,
+            frozen_clock,
+            actor=ids["worker"],
+            unit_id=ids["days"][0],
+            kind="COMPLAINT",
+            category="other",
+        )
+    assert exc.value.details["reason"] in {"complaint_window_closed", "dispute_already_open"}
+    admin = await _admin(sessionmaker)
+    result = await _decide(
+        sessionmaker,
+        frozen_clock,
+        uuid.UUID(view["id"]),
+        admin,
+        _decide_body(
+            decision="FAVOUR_EMPLOYER",
+            split_worker_pct=None,
+            fault_attributed_to_user_id=ids["worker"],
+        ),
+    )
+    assert result["settlement_status"] == "NOT_APPLICABLE"
+    assert await _scores(sessionmaker, ids["worker"], ids["employer"]) == (45, 52)
+    async with UnitOfWork(sessionmaker) as uow:
+        day = await uow.session.raw.get_one(WorkDay, ids["days"][0])
+        assert day.status == "PAID"  # complaint never rewrites the settled unit
+        assert (
+            await uow.session.scalar(
+                select(PaymentOperation).where(PaymentOperation.tranche_id == ids["tranches"][0])
+            )
+            is None
+        )
