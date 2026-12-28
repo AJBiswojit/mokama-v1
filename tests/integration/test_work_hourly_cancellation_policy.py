@@ -470,23 +470,79 @@ async def _approve_record_only_one_hour(
 
 
 async def _record_of(sessionmaker: Any, session_id: uuid.UUID) -> ExternalPaymentRecord:
+    """The primary RECORD_ONLY obligation for the session."""
     async with UnitOfWork(sessionmaker) as uow:
         record_id = await uow.session.scalar(
-            select(ExternalPaymentRecord.id).where(ExternalPaymentRecord.session_id == session_id)
+            select(ExternalPaymentRecord.id).where(
+                ExternalPaymentRecord.session_id == session_id,
+                ExternalPaymentRecord.kind == "primary",
+            )
         )
         assert record_id is not None
         record = await uow.session.raw.get_one(ExternalPaymentRecord, record_id)
     return record
 
 
+async def _records_of(sessionmaker: Any, session_id: uuid.UUID) -> list[ExternalPaymentRecord]:
+    """All RECORD_ONLY records for the session, primary first."""
+    async with UnitOfWork(sessionmaker) as uow:
+        rows = list(
+            (
+                await uow.session.execute(
+                    select(ExternalPaymentRecord).where(
+                        ExternalPaymentRecord.session_id == session_id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    rows.sort(key=lambda r: (0 if r.kind == "primary" else 1, str(r.created_at), str(r.id)))
+    return rows
+
+
+async def _declare_and_confirm(
+    sessionmaker: Any,
+    *,
+    employer: uuid.UUID,
+    worker: uuid.UUID,
+    session_id: uuid.UUID,
+    amount_paise: int,
+    at: dt.datetime,
+) -> None:
+    """Employer declares a cash payment; the worker confirms receipt."""
+    async with UnitOfWork(sessionmaker) as uow:
+        declared = await pay_service.declare_external_payment(
+            uow.session,
+            actor_id=employer,
+            unit_id=session_id,
+            unit_type="session",
+            body=ExternalDeclarationCreate(
+                amount_paise=amount_paise, method="CASH", masked_reference="**cash"
+            ),
+            now=at,
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        await pay_service.respond_external_payment(
+            uow.session,
+            actor_id=worker,
+            declaration_id=uuid.UUID(str(declared["id"])),
+            decision="confirm",
+            now=at + dt.timedelta(hours=1),
+            settings=_settings(),
+        )
+
+
 async def test_record_only_cancel_after_approval_never_rewrites_identity(
     sessionmaker: Any,
 ) -> None:
-    """§2: guarantee above an established obligation must not rewrite identity.
+    """§1-A: guarantee above the established obligation becomes a supplement.
 
-    D-16-O: after completion the worker receives the full earned wage and no
-    guarantee. The established ``agreed_due_paise`` is a 0005 immutable
-    identity field; cancellation must leave it (and the balance) untouched.
+    Obligation 10_000 (one approved hour), D-16-O arrival guarantee 20_000
+    (50% of the 40_000 base). The primary ``agreed_due_paise`` is a 0005
+    immutable identity and never grows; the excess 10_000 is a distinct
+    supplemental obligation row. Total protected entitlement 20_000, total
+    outstanding 20_000, primary facts untouched.
     """
     employer, _worker, job_id, session_id = await _approve_record_only_one_hour(sessionmaker)
     before = await _record_of(sessionmaker, session_id)
@@ -500,7 +556,16 @@ async def test_record_only_cancel_after_approval_never_rewrites_identity(
     assert after.balance_paise == 10_000
     assert after.confirmed_total_paise == 0 and after.waived_paise == 0
     assert after.state == "OUTSTANDING"
-    assert result["record_only_obligations"] == [str(after.id)]
+    records = await _records_of(sessionmaker, session_id)
+    assert len(records) == 2
+    supplement = records[1]
+    assert supplement.kind == "cancellation_supplement"
+    assert supplement.agreed_due_paise == 10_000
+    assert supplement.balance_paise == 10_000
+    assert supplement.confirmed_total_paise == 0 and supplement.waived_paise == 0
+    assert supplement.state == "OUTSTANDING"
+    assert sum(int(r.balance_paise) for r in records) == 20_000
+    assert result["record_only_obligations"] == [str(after.id), str(supplement.id)]
     assert await _ops(sessionmaker, session_id) == []  # no ESCROW artefact
     events = await _rows(
         sessionmaker,
@@ -509,7 +574,8 @@ async def test_record_only_cancel_after_approval_never_rewrites_identity(
         ),
     )
     assert len(events) == 1
-    assert events[0].evidence["obligation_paise"] == 10_000
+    assert events[0].evidence["obligation_paise"] == 20_000
+    assert events[0].evidence["base_release_paise"] == 20_000
 
 
 async def test_record_only_cancel_after_approval_preserves_partial_confirmation(
@@ -542,12 +608,20 @@ async def test_record_only_cancel_after_approval_preserves_partial_confirmation(
 
     await _cancel_job(sessionmaker, job_id, employer, START + dt.timedelta(hours=4))
 
+    # §1-B: confirmed 4_000 stays; outstanding = 6_000 primary + 10_000
+    # supplement = 16_000 of the 20_000 protected entitlement.
     after = await _record_of(sessionmaker, session_id)
     assert after.agreed_due_paise == 10_000
     assert after.confirmed_total_paise == 4_000  # receipt never lost
     assert after.balance_paise == 6_000
     assert after.waived_paise == 0
     assert after.state == "PARTIALLY_PAID"
+    records = await _records_of(sessionmaker, session_id)
+    assert len(records) == 2
+    assert records[1].kind == "cancellation_supplement"
+    assert records[1].balance_paise == 10_000
+    assert sum(int(r.confirmed_total_paise) for r in records) == 4_000
+    assert sum(int(r.balance_paise) for r in records) == 16_000
 
 
 async def test_record_only_cancel_after_approval_runs_as_restricted_runtime(
@@ -585,8 +659,14 @@ async def test_record_only_cancel_after_approval_runs_as_restricted_runtime(
         await runtime.dispose()
         await owner.dispose()
         del password
+    # §1-H: the restricted runtime creates the supplement too, with the
+    # primary identity and balance untouched and no privilege error.
     after = await _record_of(sessionmaker, session_id)
     assert after.agreed_due_paise == 10_000 and after.balance_paise == 10_000
+    records = await _records_of(sessionmaker, session_id)
+    assert len(records) == 2
+    assert records[1].kind == "cancellation_supplement"
+    assert records[1].agreed_due_paise == 10_000 and records[1].balance_paise == 10_000
 
 
 async def test_record_only_cancel_replay_never_duplicates_obligation_or_event(
@@ -620,6 +700,10 @@ async def test_record_only_cancel_replay_never_duplicates_obligation_or_event(
         second.state,
         second.version,
     ) == snapshot
+    # §1-E: exactly one supplemental obligation survives the replay.
+    records = await _records_of(sessionmaker, session_id)
+    assert [r.kind for r in records] == ["primary", "cancellation_supplement"]
+    assert records[1].agreed_due_paise == 10_000 and records[1].balance_paise == 10_000
     events = await _rows(
         sessionmaker,
         select(HourlySessionEvent).where(
@@ -707,3 +791,347 @@ async def test_daily_record_only_cancel_after_dispute_decision_preserves_waiver(
     assert after.waived_paise == 30_000
     assert after.balance_paise == 30_000
     assert after.state == "OUTSTANDING"
+
+
+# ---------------------------------------------------------------------------
+# Prompt 17 final correction §1: the RECORD_ONLY guarantee supplement.
+# Obligation 10_000, guarantee 20_000: the excess 10_000 must survive as a
+# distinct, payable, confirmable, adjudicable supplemental obligation.
+# ---------------------------------------------------------------------------
+
+
+async def test_record_only_cancel_after_full_confirmation_supplements_remainder(
+    sessionmaker: Any, frozen_clock: Any
+) -> None:
+    """§1-C: original fully confirmed; the supplement still owes 10_000.
+
+    Full confirmation flips the session to PAID (terminal) — on a
+    multi-session assignment the employer may still cancel the remaining
+    work, and the guarantee excess over the confirmed obligation survives as
+    a supplement that stays declarable, confirmable and adjudicable even
+    though the session status itself never leaves PAID.
+    """
+    from tests.integration.test_disputes import _admin, _decide, _decide_body, _raise
+
+    employer, worker, job_id, session_id = await _approve_record_only_one_hour(sessionmaker)
+    await _declare_and_confirm(
+        sessionmaker,
+        employer=employer,
+        worker=worker,
+        session_id=session_id,
+        amount_paise=10_000,
+        at=START + dt.timedelta(hours=2),
+    )
+    primary = await _record_of(sessionmaker, session_id)
+    assert primary.state == "SETTLED" and primary.balance_paise == 0
+    settled = await _session_row(sessionmaker, session_id)
+    assert settled.status == "PAID"
+    assert settled.payment_state == "SETTLED"
+    assert settled.payment_settled_at is not None
+
+    # The single-session fixture completed with the settlement; return the
+    # assignment and job to in_progress as a multi-session assignment would
+    # sit while later sessions are pending, so the employer's cancellation
+    # of the remaining work is reachable.
+    from app.db.models.jobs import Job
+
+    async with UnitOfWork(sessionmaker) as uow:
+        assignment = await uow.session.raw.get_one(BookingAssignment, settled.assignment_id)
+        assignment.status = "in_progress"
+        job = await uow.session.raw.get_one(Job, assignment.job_id)
+        job.status = "IN_PROGRESS"
+
+    await _cancel_job(sessionmaker, job_id, employer, START + dt.timedelta(hours=4))
+
+    records = await _records_of(sessionmaker, session_id)
+    assert len(records) == 2
+    assert records[0].agreed_due_paise == 10_000
+    assert records[0].confirmed_total_paise == 10_000  # confirmation preserved
+    assert records[0].state == "SETTLED"
+    assert records[1].kind == "cancellation_supplement"
+    assert records[1].confirmed_total_paise == 0
+    assert records[1].balance_paise == 10_000  # supplemental outstanding
+    unit = await _session_row(sessionmaker, session_id)
+    assert unit.status == "PAID"  # terminal session state untouched
+    assert unit.payment_state == "PARTIALLY_PAID"  # 10_000 of 20_000 confirmed
+    assert unit.payment_settled_at is None
+
+    # The supplement on a PAID unit remains adjudicable as a FINANCIAL dispute.
+    frozen_clock.set(START + dt.timedelta(hours=5))
+    admin = await _admin(sessionmaker)
+    view = await _raise(
+        sessionmaker,
+        frozen_clock,
+        actor=worker,
+        unit_type="session",
+        unit_id=session_id,
+        category="other",
+    )
+    decided = await _decide(
+        sessionmaker,
+        frozen_clock,
+        uuid.UUID(view["id"]),
+        admin,
+        _decide_body(decision="FAVOUR_WORKER", split_worker_pct=None),
+    )
+    assert decided["settlement_status"] == "ADJUDICATED_OUTSTANDING"
+    records = await _records_of(sessionmaker, session_id)
+    assert records[1].balance_paise == 10_000 and records[1].waived_paise == 0
+
+    await _declare_and_confirm(
+        sessionmaker,
+        employer=employer,
+        worker=worker,
+        session_id=session_id,
+        amount_paise=10_000,
+        at=START + dt.timedelta(hours=8),
+    )
+    records = await _records_of(sessionmaker, session_id)
+    assert records[1].state == "SETTLED" and records[1].confirmed_total_paise == 10_000
+    unit = await _session_row(sessionmaker, session_id)
+    assert unit.payment_state == "SETTLED"
+    assert unit.payment_settled_at is not None
+
+
+async def test_record_only_guarantee_below_earned_creates_no_supplement(
+    sessionmaker: Any,
+) -> None:
+    """§1-D: earned 30_000 above the 20_000 guarantee — no duplicated pay."""
+    employer, _worker, job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="RECORD_ONLY"
+    )
+    await _trusted_arrival(sessionmaker, session_id, at=START)
+    await _clock_out(sessionmaker, session_id, START + dt.timedelta(minutes=180))
+    async with UnitOfWork(sessionmaker) as uow:
+        await hourly_lifecycle.approve(
+            uow.session,
+            session_id=session_id,
+            actor_id=employer,
+            actor_type="employer",
+            now=START + dt.timedelta(minutes=181),
+            settings=_settings(),
+        )
+    primary = await _record_of(sessionmaker, session_id)
+    assert primary.agreed_due_paise == 30_000
+
+    await _cancel_job(sessionmaker, job_id, employer, START + dt.timedelta(minutes=182))
+
+    records = await _records_of(sessionmaker, session_id)
+    assert len(records) == 1  # protected == established obligation, no excess
+    assert records[0].agreed_due_paise == 30_000
+    assert records[0].balance_paise == 30_000
+
+
+async def test_record_only_supplement_occurrence_key_is_unique_in_database(
+    sessionmaker: Any,
+) -> None:
+    """§1-E (storage layer): the occurrence key admits exactly one supplement."""
+    from sqlalchemy.exc import IntegrityError
+
+    employer, _worker, job_id, session_id = await _approve_record_only_one_hour(sessionmaker)
+    await _cancel_job(sessionmaker, job_id, employer, START + dt.timedelta(minutes=62))
+    records = await _records_of(sessionmaker, session_id)
+    supplement = records[1]
+    assert supplement.occurrence_key is not None
+    row = await _session_row(sessionmaker, session_id)
+    with pytest.raises(IntegrityError):
+        async with UnitOfWork(sessionmaker) as uow:
+            uow.session.raw.add(
+                ExternalPaymentRecord(
+                    assignment_id=row.assignment_id,
+                    payment_mode="RECORD_ONLY",
+                    work_day_id=None,
+                    session_id=session_id,
+                    agreed_due_paise=10_000,
+                    confirmed_total_paise=0,
+                    balance_paise=10_000,
+                    state="OUTSTANDING",
+                    version=1,
+                    kind="cancellation_supplement",
+                    occurrence_key=supplement.occurrence_key,
+                )
+            )
+            await uow.session.flush()
+    assert len(await _records_of(sessionmaker, session_id)) == 2
+
+
+async def test_record_only_supplement_is_payable_and_settles_only_at_zero_total(
+    sessionmaker: Any,
+) -> None:
+    """§1-G: declarations drain primary then supplement; SETTLED needs both."""
+    employer, worker, job_id, session_id = await _approve_record_only_one_hour(sessionmaker)
+    await _cancel_job(sessionmaker, job_id, employer, START + dt.timedelta(minutes=62))
+
+    await _declare_and_confirm(
+        sessionmaker,
+        employer=employer,
+        worker=worker,
+        session_id=session_id,
+        amount_paise=10_000,
+        at=START + dt.timedelta(hours=2),
+    )
+    records = await _records_of(sessionmaker, session_id)
+    assert records[0].state == "SETTLED" and records[0].confirmed_total_paise == 10_000
+    assert records[1].state == "OUTSTANDING" and records[1].balance_paise == 10_000
+    unit = await _session_row(sessionmaker, session_id)
+    assert unit.payment_state == "PARTIALLY_PAID"  # supplement still owed
+    assert unit.payment_settled_at is None
+
+    await _declare_and_confirm(
+        sessionmaker,
+        employer=employer,
+        worker=worker,
+        session_id=session_id,
+        amount_paise=10_000,
+        at=START + dt.timedelta(hours=4),
+    )
+    records = await _records_of(sessionmaker, session_id)
+    assert records[1].state == "SETTLED" and records[1].confirmed_total_paise == 10_000
+    unit = await _session_row(sessionmaker, session_id)
+    assert unit.payment_state == "SETTLED"
+    assert unit.payment_settled_at is not None
+    assert sum(int(r.confirmed_total_paise) for r in records) == 20_000
+
+
+async def test_record_only_supplement_is_adjudicable(sessionmaker: Any, frozen_clock: Any) -> None:
+    """§1-G: a dispute over the unit adjudicates across primary + supplement."""
+    from app.db.models.disputes import DisputeAllocation
+
+    from tests.integration.test_disputes import _admin, _decide, _decide_body, _raise
+
+    employer, worker, job_id, session_id = await _approve_record_only_one_hour(sessionmaker)
+    await _cancel_job(sessionmaker, job_id, employer, START + dt.timedelta(minutes=62))
+    await _declare_and_confirm(
+        sessionmaker,
+        employer=employer,
+        worker=worker,
+        session_id=session_id,
+        amount_paise=10_000,
+        at=START + dt.timedelta(hours=2),
+    )
+    frozen_clock.set(START + dt.timedelta(hours=5))
+    admin = await _admin(sessionmaker)
+    view = await _raise(
+        sessionmaker,
+        frozen_clock,
+        actor=worker,
+        unit_type="session",
+        unit_id=session_id,
+        category="other",
+    )
+    decided = await _decide(
+        sessionmaker,
+        frozen_clock,
+        uuid.UUID(view["id"]),
+        admin,
+        _decide_body(decision="FAVOUR_WORKER", split_worker_pct=None),
+    )
+    assert decided["settlement_status"] == "ADJUDICATED_OUTSTANDING"
+    async with UnitOfWork(sessionmaker) as uow:
+        allocations = list(
+            (
+                await uow.session.execute(
+                    select(DisputeAllocation)
+                    .where(DisputeAllocation.dispute_id == uuid.UUID(view["id"]))
+                    .order_by(DisputeAllocation.created_at, DisputeAllocation.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    records = await _records_of(sessionmaker, session_id)
+    assert len(allocations) == 2
+    by_record = {a.external_record_id: a for a in allocations}
+    # Primary is fully confirmed already: no floor, no new entitlement.
+    assert by_record[records[0].id].protected_paise == 0
+    assert by_record[records[0].id].worker_new_paise == 0
+    # The supplement is the protected guarantee floor: fully the worker's.
+    assert by_record[records[1].id].protected_paise == 10_000
+    assert by_record[records[1].id].worker_new_paise == 10_000
+    assert by_record[records[1].id].employer_refund_paise == 0
+    assert records[1].balance_paise == 10_000 and records[1].waived_paise == 0
+
+    await _declare_and_confirm(
+        sessionmaker,
+        employer=employer,
+        worker=worker,
+        session_id=session_id,
+        amount_paise=10_000,
+        at=START + dt.timedelta(hours=8),
+    )
+    records = await _records_of(sessionmaker, session_id)
+    assert records[1].state == "SETTLED"
+    unit = await _session_row(sessionmaker, session_id)
+    assert unit.payment_state == "SETTLED"
+
+
+async def test_record_only_cancel_after_partial_waiver_preserves_facts(
+    sessionmaker: Any, frozen_clock: Any
+) -> None:
+    """§1-F: cancellation after adjudication never double-counts the waiver.
+
+    The established obligation (30_000, above the 10_000 earned floor) was
+    split 50/50 by a valid decision: waived 10_000, balance 20_000. The later
+    employer cancellation computes protected = max(earned 10_000, guarantee
+    20_000) = 20_000, which does not exceed the established agreed 30_000, so
+    no supplement is created and every decided fact survives byte-identical.
+    """
+    from tests.integration.test_disputes import _admin, _decide, _decide_body, _raise
+
+    employer, worker, job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="RECORD_ONLY"
+    )
+    await _trusted_arrival(sessionmaker, session_id, at=START)
+    await _clock_out(sessionmaker, session_id, START + dt.timedelta(minutes=60))
+    row = await _session_row(sessionmaker, session_id)
+    async with UnitOfWork(sessionmaker) as uow:
+        uow.session.raw.add(
+            ExternalPaymentRecord(
+                assignment_id=row.assignment_id,
+                payment_mode="RECORD_ONLY",
+                work_day_id=None,
+                session_id=session_id,
+                agreed_due_paise=30_000,
+                confirmed_total_paise=0,
+                balance_paise=30_000,
+                state="OUTSTANDING",
+                version=1,
+                kind="primary",
+                occurrence_key=None,
+            )
+        )
+    frozen_clock.set(START + dt.timedelta(minutes=90))
+    admin = await _admin(sessionmaker)
+    view = await _raise(
+        sessionmaker,
+        frozen_clock,
+        actor=worker,
+        unit_type="session",
+        unit_id=session_id,
+        category="other",
+    )
+    await _decide(
+        sessionmaker,
+        frozen_clock,
+        uuid.UUID(view["id"]),
+        admin,
+        _decide_body(),
+    )
+    decided = await _record_of(sessionmaker, session_id)
+    assert decided.agreed_due_paise == 30_000
+    assert decided.waived_paise == 10_000 and decided.balance_paise == 20_000
+    assert decided.confirmed_total_paise == 0
+
+    await _cancel_job(sessionmaker, job_id, employer, START + dt.timedelta(hours=3))
+
+    records = await _records_of(sessionmaker, session_id)
+    assert len(records) == 1  # protected 20_000 <= agreed 30_000: no supplement
+    after = records[0]
+    assert after.agreed_due_paise == 30_000
+    assert after.confirmed_total_paise == 0
+    assert after.waived_paise == 10_000  # waiver preserved, never resurrected
+    assert after.balance_paise == 20_000
+    assert (
+        int(after.confirmed_total_paise) + int(after.balance_paise) + int(after.waived_paise)
+        == 30_000
+    )

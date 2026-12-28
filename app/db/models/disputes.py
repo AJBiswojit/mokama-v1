@@ -306,8 +306,9 @@ class DisputeAllocation(UUIDPrimaryKey, Timestamped, Base):
         Index(
             "uq_dispute_allocations_record_only",
             "dispute_id",
+            "external_record_id",
             unique=True,
-            postgresql_where=text("basis = 'RECORD_ONLY'"),
+            postgresql_where=text("basis = 'RECORD_ONLY' AND external_record_id IS NOT NULL"),
         ),
         Index("ix_dispute_allocations_dispute", "dispute_id"),
         Index("ix_dispute_allocations_tranche", "tranche_id"),

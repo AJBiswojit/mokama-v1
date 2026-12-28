@@ -238,6 +238,23 @@ async def _lock_dispute(session: TransactionSession, dispute_id: uuid.UUID) -> D
 async def _record_for_unit(
     session: TransactionSession, unit_type: str, unit_id: uuid.UUID, *, lock: bool = False
 ) -> ExternalPaymentRecord | None:
+    """The primary RECORD_ONLY obligation for a unit (supplements excluded)."""
+    stmt = select(ExternalPaymentRecord).where(
+        ExternalPaymentRecord.work_day_id == unit_id
+        if unit_type == "work_day"
+        else ExternalPaymentRecord.session_id == unit_id,
+        ExternalPaymentRecord.kind == "primary",
+    )
+    if lock:
+        stmt = stmt.with_for_update()
+    record: ExternalPaymentRecord | None = await session.scalar(stmt)
+    return record
+
+
+async def _records_for_unit(
+    session: TransactionSession, unit_type: str, unit_id: uuid.UUID, *, lock: bool = False
+) -> list[ExternalPaymentRecord]:
+    """All RECORD_ONLY records for a unit: primary first, then supplements."""
     stmt = select(ExternalPaymentRecord).where(
         ExternalPaymentRecord.work_day_id == unit_id
         if unit_type == "work_day"
@@ -245,8 +262,15 @@ async def _record_for_unit(
     )
     if lock:
         stmt = stmt.with_for_update()
-    record: ExternalPaymentRecord | None = await session.scalar(stmt)
-    return record
+    rows = list((await session.execute(stmt)).scalars().all())
+    rows.sort(
+        key=lambda r: (
+            0 if r.kind == "primary" else 1,
+            r.created_at.isoformat() if r.created_at else "",
+            str(r.id),
+        )
+    )
+    return rows
 
 
 @dataclass
@@ -279,6 +303,9 @@ class Snapshot:
     floor: int  # protected earned-wage floor (unit level)
     tranches: list[TrancheBasis] = field(default_factory=list)
     record: ExternalPaymentRecord | None = None
+    # All RECORD_ONLY records for the unit, primary first, then cancellation
+    # supplements in creation order. ``record`` remains the primary.
+    records: list[ExternalPaymentRecord] = field(default_factory=list)
     worker_secured: int = 0  # confirmed + committed worker-directed
     available_total: int = 0
     floor_remaining: int = 0
@@ -414,10 +441,11 @@ async def compute_snapshot(
         effective_status=pre_dispute_state if unit.status == "DISPUTED" else None,
     )
     if assignment.payment_mode == "RECORD_ONLY":
-        record = await _record_for_unit(session, unit_type, unit.id, lock=lock_record)
-        confirmed = int(record.confirmed_total_paise) if record else 0
-        balance = int(record.balance_paise) if record else gross
-        basis_gross = int(record.agreed_due_paise) if record else gross
+        records = await _records_for_unit(session, unit_type, unit.id, lock=lock_record)
+        record = records[0] if records else None
+        confirmed = sum(int(r.confirmed_total_paise) for r in records)
+        balance = sum(int(r.balance_paise) for r in records) if records else gross
+        basis_gross = sum(int(r.agreed_due_paise) for r in records) if records else gross
         floor_remaining = min(max(0, floor - confirmed), balance)
         return Snapshot(
             basis="RECORD_ONLY",
@@ -427,6 +455,7 @@ async def compute_snapshot(
             gross=basis_gross,
             floor=floor,
             record=record,
+            records=records,
             worker_secured=confirmed,
             available_total=balance,
             floor_remaining=floor_remaining,
@@ -482,26 +511,61 @@ def compute_allocations(
     if snapshot.basis == "RECORD_ONLY":
         # Award is entitlement, not receipt: the worker-new portion stays an
         # outstanding external obligation until the confirmation path settles it.
+        # With a cancellation supplement present, allocation rows are emitted
+        # per record and filled sequentially (primary first): the protected
+        # floor drains first, then the worker share, so unit totals conserve
+        # exactly and each record keeps its own identity.
         aggregates["outstanding"] = aggregates["worker_new"]
-        rows.append(
-            {
-                "basis": "RECORD_ONLY",
-                "tranche_id": None,
-                "external_record_id": snapshot.record.id if snapshot.record else None,
-                "gross_entitlement_paise": snapshot.gross,
-                "captured_paise": snapshot.gross,
-                "confirmed_worker_paise": snapshot.worker_secured,
-                "committed_worker_paise": 0,
-                "confirmed_employer_paise": 0,
-                "committed_employer_paise": 0,
-                "available_paise": snapshot.available_total,
-                "protected_paise": snapshot.floor_remaining,
-                "eligible_paise": snapshot.eligible_total,
-                "worker_new_paise": aggregates["worker_new"],
-                "employer_refund_paise": employer_share_total,
-                "outstanding_paise": aggregates["outstanding"],
-            }
-        )
+        if snapshot.records:
+            remaining_floor = snapshot.floor_remaining
+            remaining_share = worker_share_total
+            for rec in snapshot.records:
+                balance_i = int(rec.balance_paise)
+                protected_i = min(balance_i, remaining_floor)
+                remaining_floor -= protected_i
+                eligible_i = balance_i - protected_i
+                share_i = min(eligible_i, remaining_share)
+                remaining_share -= share_i
+                employer_i = eligible_i - share_i
+                rows.append(
+                    {
+                        "basis": "RECORD_ONLY",
+                        "tranche_id": None,
+                        "external_record_id": rec.id,
+                        "gross_entitlement_paise": int(rec.agreed_due_paise),
+                        "captured_paise": int(rec.agreed_due_paise),
+                        "confirmed_worker_paise": int(rec.confirmed_total_paise),
+                        "committed_worker_paise": 0,
+                        "confirmed_employer_paise": 0,
+                        "committed_employer_paise": 0,
+                        "available_paise": balance_i,
+                        "protected_paise": protected_i,
+                        "eligible_paise": eligible_i,
+                        "worker_new_paise": protected_i + share_i,
+                        "employer_refund_paise": employer_i,
+                        "outstanding_paise": protected_i + share_i,
+                    }
+                )
+        else:
+            rows.append(
+                {
+                    "basis": "RECORD_ONLY",
+                    "tranche_id": None,
+                    "external_record_id": snapshot.record.id if snapshot.record else None,
+                    "gross_entitlement_paise": snapshot.gross,
+                    "captured_paise": snapshot.gross,
+                    "confirmed_worker_paise": snapshot.worker_secured,
+                    "committed_worker_paise": 0,
+                    "confirmed_employer_paise": 0,
+                    "committed_employer_paise": 0,
+                    "available_paise": snapshot.available_total,
+                    "protected_paise": snapshot.floor_remaining,
+                    "eligible_paise": snapshot.eligible_total,
+                    "worker_new_paise": aggregates["worker_new"],
+                    "employer_refund_paise": employer_share_total,
+                    "outstanding_paise": aggregates["outstanding"],
+                }
+            )
         exposure = snapshot.available_total
         return rows, aggregates, exposure
 
@@ -679,14 +743,23 @@ async def _raise_eligibility(
     window_seconds = await _setting_int(settings, "DISPUTE_RAISE_WINDOW_SECONDS", 72 * 3600)
     if kind == "FINANCIAL":
         if unit.status == "PAID" or unit.payment_state == "SETTLED":
-            raise Conflict(details={"reason": "unit_settled_use_complaint"})
+            # Fully settled: complaint territory. The one exception is a
+            # RECORD_ONLY unit carrying an outstanding cancellation-guarantee
+            # supplement (a settled session on a multi-session assignment):
+            # that supplement is uncommitted value and stays financial.
+            has_supplement_outstanding = snapshot.basis == "RECORD_ONLY" and any(
+                r.kind == "cancellation_supplement" and r.balance_paise > 0
+                for r in snapshot.records
+            )
+            if not has_supplement_outstanding:
+                raise Conflict(details={"reason": "unit_settled_use_complaint"})
         if snapshot.basis == "ESCROW":
             if snapshot.captured_total > 0 and snapshot.available_total == 0:
                 raise Conflict(details={"reason": "financial_fully_committed_use_complaint"})
         else:
             record = snapshot.record
-            contested = unit.payment_state == "CONTESTED" or (
-                record is not None and record.state == "CONTESTED"
+            contested = unit.payment_state == "CONTESTED" or any(
+                r.state == "CONTESTED" for r in snapshot.records
             )
             if category in {"non_payment", "wrong_amount"} and not contested:
                 anchor = record.created_at if record else None
@@ -694,7 +767,7 @@ async def _raise_eligibility(
                     raise Conflict(details={"reason": "record_obligation_not_established"})
                 if now < anchor + dt.timedelta(seconds=window_seconds):
                     raise Conflict(details={"reason": "dispute_too_early_record_only"})
-            if record is not None and record.balance_paise == 0 and category == "non_payment":
+            if snapshot.records and snapshot.available_total == 0 and category == "non_payment":
                 raise Conflict(details={"reason": "nothing_outstanding"})
         return snapshot
     # COMPLAINT (correction A)
@@ -1775,58 +1848,76 @@ async def _execute_decision_core(
                 await sync_work_payment(session, basis.tranche, now=now, settings=settings)
         else:
             # RECORD_ONLY (correction B): record the adjudicated obligation;
-            # money moves only through the worker-confirmation path.
-            record = snapshot.record
+            # money moves only through the worker-confirmation path. Waivers
+            # apply per record (primary plus any cancellation supplement) so
+            # every record keeps confirmed + balance + waived = agreed.
             employer_waived = aggregates["employer"]
-            if record is None and snapshot.gross <= 0:
+            if not snapshot.records and snapshot.gross <= 0:
                 dispute.settlement_status = "SETTLED"
-                record = None  # no obligation basis exists to record
-            elif record is None:
-                record = ExternalPaymentRecord(
-                    assignment_id=assignment.id,
-                    work_day_id=unit.id if unit_type == "work_day" else None,
-                    session_id=unit.id if unit_type == "session" else None,
-                    agreed_due_paise=snapshot.gross,
-                    confirmed_total_paise=0,
-                    balance_paise=snapshot.gross - employer_waived,
-                    waived_paise=employer_waived,
-                    state="OUTSTANDING",
-                    version=1,
-                    created_at=now,
-                )
-                session.raw.add(record)
-                await session.flush()
-                for row in rows:
-                    if row["external_record_id"] is None:
-                        row["external_record_id"] = record.id
-                        allocation = await session.scalar(
-                            select(DisputeAllocation).where(
-                                DisputeAllocation.dispute_id == dispute.id,
-                                DisputeAllocation.basis == "RECORD_ONLY",
+            else:
+                all_records: list[ExternalPaymentRecord] = []
+                if not snapshot.records:
+                    created_record = ExternalPaymentRecord(
+                        assignment_id=assignment.id,
+                        work_day_id=unit.id if unit_type == "work_day" else None,
+                        session_id=unit.id if unit_type == "session" else None,
+                        agreed_due_paise=snapshot.gross,
+                        confirmed_total_paise=0,
+                        balance_paise=snapshot.gross - employer_waived,
+                        waived_paise=employer_waived,
+                        state="OUTSTANDING",
+                        version=1,
+                        kind="primary",
+                        occurrence_key=None,
+                        created_at=now,
+                    )
+                    session.raw.add(created_record)
+                    await session.flush()
+                    all_records = [created_record]
+                    for row in rows:
+                        if row["external_record_id"] is None:
+                            row["external_record_id"] = created_record.id
+                            allocation = await session.scalar(
+                                select(DisputeAllocation).where(
+                                    DisputeAllocation.dispute_id == dispute.id,
+                                    DisputeAllocation.basis == "RECORD_ONLY",
+                                )
                             )
+                            if allocation is not None:
+                                allocation.external_record_id = created_record.id
+                else:
+                    all_records = list(snapshot.records)
+                    by_id = {r.id: r for r in all_records}
+                    for row in rows:
+                        rec = by_id[row["external_record_id"]]
+                        waived_i = int(row["employer_refund_paise"])
+                        if waived_i:
+                            # ``agreed_due_paise`` is a DB-immutable identity
+                            # field (0005 guard): the waiver moves balance
+                            # into ``waived_paise`` so the identity holds.
+                            rec.balance_paise -= waived_i
+                            rec.waived_paise += waived_i
+                            rec.version += 1
+                for rec in all_records:
+                    if rec.balance_paise == 0:
+                        if rec.waived_paise > 0:
+                            rec.state = "WAIVED_BY_VALID_DECISION"
+                        # else: fully confirmed before the dispute; keep SETTLED.
+                    else:
+                        rec.state = (
+                            "PARTIALLY_PAID" if rec.confirmed_total_paise > 0 else "OUTSTANDING"
                         )
-                        if allocation is not None:
-                            allocation.external_record_id = record.id
-            elif record is not None:
-                # ``agreed_due_paise`` is a DB-immutable identity field (0005
-                # guard): the waiver moves balance into ``waived_paise`` so
-                # confirmed + balance + waived = agreed keeps holding.
-                record.balance_paise -= employer_waived
-                record.waived_paise += employer_waived
-                record.version += 1
-            if record is not None and record.balance_paise == 0:
-                record.state = "WAIVED_BY_VALID_DECISION"
-                unit.payment_state = "WAIVED_BY_VALID_DECISION"
-                if unit.payment_settled_at is None:
-                    unit.payment_settled_at = now
-                dispute.settlement_status = "SETTLED"
-            elif record is not None:
-                record.state = (
-                    "PARTIALLY_PAID" if record.confirmed_total_paise > 0 else "OUTSTANDING"
-                )
-                unit.payment_state = record.state
-                dispute.settlement_status = "ADJUDICATED_OUTSTANDING"
-            unit.updated_at = now
+                total_balance = sum(int(r.balance_paise) for r in all_records)
+                total_confirmed = sum(int(r.confirmed_total_paise) for r in all_records)
+                if total_balance == 0:
+                    unit.payment_state = "WAIVED_BY_VALID_DECISION"
+                    if unit.payment_settled_at is None:
+                        unit.payment_settled_at = now
+                    dispute.settlement_status = "SETTLED"
+                else:
+                    unit.payment_state = "PARTIALLY_PAID" if total_confirmed > 0 else "OUTSTANDING"
+                    dispute.settlement_status = "ADJUDICATED_OUTSTANDING"
+                unit.updated_at = now
 
     dispute.decision = body.decision
     dispute.split_worker_pct = body.split_worker_pct if body.decision == "SPLIT" else None
@@ -1990,6 +2081,9 @@ def _decision_payload(
         "evidence_count": evidence_count,
         "allocations": [
             {
+                "external_record_id": (
+                    str(r["external_record_id"]) if r.get("external_record_id") else None
+                ),
                 "tranche_id": str(r["tranche_id"]) if r["tranche_id"] else None,
                 "worker_new_paise": r["worker_new_paise"],
                 "employer_refund_paise": r["employer_refund_paise"],

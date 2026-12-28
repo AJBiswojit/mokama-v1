@@ -248,9 +248,9 @@ def upgrade() -> None:
     op.create_index(
         "uq_dispute_allocations_record_only",
         "dispute_allocations",
-        ["dispute_id"],
+        ["dispute_id", "external_record_id"],
         unique=True,
-        postgresql_where=sa.text("basis = 'RECORD_ONLY'"),
+        postgresql_where=sa.text("basis = 'RECORD_ONLY' AND external_record_id IS NOT NULL"),
     )
     op.create_index(
         "ix_dispute_allocations_dispute", "dispute_allocations", ["dispute_id"], unique=False
@@ -379,6 +379,51 @@ def upgrade() -> None:
     )
     op.execute("GRANT UPDATE (waived_paise) ON TABLE public.external_payment_records TO mokama_app")
 
+    # --- Cancellation-guarantee supplements --------------------------------
+    # ``agreed_due_paise`` is immutable (0005 identity guard), so when the
+    # D-16-O employer-cancellation guarantee exceeds the established primary
+    # obligation, the excess is a distinct supplemental obligation row keyed
+    # by its cancellation occurrence — never a rewrite of the primary and
+    # never silently discarded. Exactly one primary row per work unit is
+    # preserved with partial unique indexes.
+    op.execute(
+        "ALTER TABLE public.external_payment_records "
+        "ADD COLUMN kind VARCHAR(24) NOT NULL DEFAULT 'primary'"
+    )
+    op.execute("ALTER TABLE public.external_payment_records ADD COLUMN occurrence_key VARCHAR(128)")
+    op.execute(
+        "ALTER TABLE public.external_payment_records "
+        "ADD CONSTRAINT ck_external_payment_records_kind_valid "
+        "CHECK (kind IN ('primary', 'cancellation_supplement'))"
+    )
+    op.execute(
+        "ALTER TABLE public.external_payment_records "
+        "ADD CONSTRAINT ck_external_payment_records_kind_occurrence_coherent "
+        "CHECK ((kind = 'primary' AND occurrence_key IS NULL) "
+        "OR (kind = 'cancellation_supplement' AND occurrence_key IS NOT NULL))"
+    )
+    op.execute(
+        "ALTER TABLE public.external_payment_records "
+        "DROP CONSTRAINT uq_external_payment_records_work_day_id"
+    )
+    op.execute(
+        "ALTER TABLE public.external_payment_records "
+        "DROP CONSTRAINT uq_external_payment_records_session_id"
+    )
+    op.execute(
+        "CREATE UNIQUE INDEX uq_epr_primary_work_day "
+        "ON public.external_payment_records (work_day_id) WHERE kind = 'primary'"
+    )
+    op.execute(
+        "CREATE UNIQUE INDEX uq_epr_primary_session "
+        "ON public.external_payment_records (session_id) WHERE kind = 'primary'"
+    )
+    op.execute(
+        "CREATE UNIQUE INDEX uq_epr_occurrence_key "
+        "ON public.external_payment_records (occurrence_key) "
+        "WHERE occurrence_key IS NOT NULL"
+    )
+
 
 def downgrade() -> None:
     op.execute(
@@ -387,7 +432,8 @@ def downgrade() -> None:
         BEGIN
             IF EXISTS (SELECT 1 FROM public.dispute_allocations)
                OR EXISTS (SELECT 1 FROM public.disputes WHERE decision_hash IS NOT NULL)
-               OR EXISTS (SELECT 1 FROM public.external_payment_records WHERE waived_paise > 0) THEN
+               OR EXISTS (SELECT 1 FROM public.external_payment_records WHERE waived_paise > 0)
+               OR EXISTS (SELECT 1 FROM public.external_payment_records WHERE kind <> 'primary') THEN
                 RAISE EXCEPTION 'refusing to remove dispute adjudication protections'
                     USING DETAIL = 'prompt 17 adjudication facts are populated';
             END IF;
@@ -442,6 +488,27 @@ def downgrade() -> None:
         "CHECK (confirmed_total_paise >= 0 AND balance_paise >= 0)"
     )
     op.execute("ALTER TABLE public.external_payment_records DROP COLUMN waived_paise")
+    op.execute("DROP INDEX IF EXISTS public.uq_epr_primary_work_day")
+    op.execute("DROP INDEX IF EXISTS public.uq_epr_primary_session")
+    op.execute("DROP INDEX IF EXISTS public.uq_epr_occurrence_key")
+    op.execute(
+        "ALTER TABLE public.external_payment_records "
+        "DROP CONSTRAINT ck_external_payment_records_kind_occurrence_coherent"
+    )
+    op.execute(
+        "ALTER TABLE public.external_payment_records "
+        "DROP CONSTRAINT ck_external_payment_records_kind_valid"
+    )
+    op.execute("ALTER TABLE public.external_payment_records DROP COLUMN occurrence_key")
+    op.execute("ALTER TABLE public.external_payment_records DROP COLUMN kind")
+    op.execute(
+        "ALTER TABLE public.external_payment_records "
+        "ADD CONSTRAINT uq_external_payment_records_work_day_id UNIQUE (work_day_id)"
+    )
+    op.execute(
+        "ALTER TABLE public.external_payment_records "
+        "ADD CONSTRAINT uq_external_payment_records_session_id UNIQUE (session_id)"
+    )
     op.execute("GRANT UPDATE, DELETE ON TABLE public.disputes TO mokama_app")
     op.execute("GRANT UPDATE, DELETE ON TABLE public.dispute_messages TO mokama_app")
     op.execute("GRANT UPDATE, DELETE ON TABLE public.dispute_evidence TO mokama_app")

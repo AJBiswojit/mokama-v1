@@ -508,8 +508,6 @@ class ReconciliationItem(UUIDPrimaryKey, CreatedAt, Base):
 class ExternalPaymentRecord(UUIDPrimaryKey, Timestamped, Base):
     __tablename__ = "external_payment_records"
     __table_args__ = (
-        UniqueConstraint("work_day_id"),
-        UniqueConstraint("session_id"),
         UniqueConstraint("id", "assignment_id"),
         ForeignKeyConstraint(
             ["assignment_id", "payment_mode"],
@@ -541,13 +539,41 @@ class ExternalPaymentRecord(UUIDPrimaryKey, Timestamped, Base):
             name="due_is_confirmed_balance_waived",
         ),
         CheckConstraint("version > 0", name="version_positive"),
+        CheckConstraint("kind IN ('primary', 'cancellation_supplement')", name="kind_valid"),
+        CheckConstraint(
+            "(kind = 'primary' AND occurrence_key IS NULL) "
+            "OR (kind = 'cancellation_supplement' AND occurrence_key IS NOT NULL)",
+            name="kind_occurrence_coherent",
+        ),
         enum_check(PaymentMode, column="payment_mode", name="payment_mode_valid"),
         enum_check(WorkPaymentState, column="state", name="state_valid"),
         Index("ix_external_payment_records_assignment", "assignment_id"),
         Index("ix_external_payment_records_state", "state"),
+        # Exactly one primary obligation per work unit; cancellation
+        # supplements are additional rows keyed by their occurrence.
+        Index(
+            "uq_epr_primary_work_day",
+            "work_day_id",
+            unique=True,
+            postgresql_where=text("kind = 'primary'"),
+        ),
+        Index(
+            "uq_epr_primary_session",
+            "session_id",
+            unique=True,
+            postgresql_where=text("kind = 'primary'"),
+        ),
+        Index(
+            "uq_epr_occurrence_key",
+            "occurrence_key",
+            unique=True,
+            postgresql_where=text("occurrence_key IS NOT NULL"),
+        ),
     )
 
     assignment_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    kind: Mapped[str] = mapped_column(String(24), nullable=False, server_default="primary")
+    occurrence_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     payment_mode: Mapped[str] = mapped_column(
         String(16), nullable=False, server_default="RECORD_ONLY"
     )

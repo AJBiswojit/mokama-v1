@@ -442,35 +442,53 @@ async def declare_external_payment(
     unit = await session.scalar(select(model).where(model.id == unit_id).with_for_update())
     if unit is None or unit.assignment_id != assignment.id:
         raise NotFound()
-    record = await session.scalar(
-        select(ExternalPaymentRecord)
-        .where(
-            ExternalPaymentRecord.work_day_id == unit_id
-            if unit_type == "work_day"
-            else ExternalPaymentRecord.session_id == unit_id
+    records = list(
+        (
+            await session.execute(
+                select(ExternalPaymentRecord)
+                .where(
+                    ExternalPaymentRecord.work_day_id == unit_id
+                    if unit_type == "work_day"
+                    else ExternalPaymentRecord.session_id == unit_id
+                )
+                .with_for_update()
+            )
         )
-        .with_for_update()
+        .scalars()
+        .all()
     )
+    # Primary obligation first, then cancellation supplements in creation
+    # order: declarations drain the primary balance before a supplement.
+    records.sort(key=lambda r: (0 if r.kind == "primary" else 1, r.created_at, str(r.id)))
+    primary = records[0] if records and records[0].kind == "primary" else None
+    record = primary
     # A contested record blocks new declarations with its own reason, ahead
     # of the due computation (contesting also mirrors CONTESTED onto the
     # unit, which the pure eligibility rule treats as not currently due).
-    if record is not None and record.state == "CONTESTED":
+    if any(r.state == "CONTESTED" for r in records):
         raise Conflict(details={"reason": "external_payment_record_contested"})
     due = _eligible_obligation(unit)
-    if record is not None and isinstance(unit, HourlySession):
+    total_agreed = sum(int(r.agreed_due_paise) for r in records)
+    if records and isinstance(unit, HourlySession):
         # D-16-O: a cancellation may authorize an obligation above the earned
         # wage. Only the append-only evidence written inside that transition can
-        # back it, and the record must match it exactly.
+        # back it, and the records (primary plus any supplement) must match it
+        # exactly in total.
         from app.modules.work.hourly_lifecycle import cancellation_obligation_paise
 
         authorized = await cancellation_obligation_paise(session, unit.id)
-        if authorized and record.agreed_due_paise == authorized and authorized >= due:
+        if authorized and total_agreed == authorized and authorized >= due:
             due = authorized
-    if due <= 0 and isinstance(unit, WorkDay) and record is not None:
-        due = _record_backed_due(unit, record)
+    if due <= 0 and isinstance(unit, WorkDay) and primary is not None:
+        due = _record_backed_due(unit, primary)
     if due <= 0:
         raise Conflict(details={"reason": "earned_payable_obligation_required"})
-    if record is None:
+    if records:
+        if total_agreed != due:
+            raise Conflict(details={"reason": "obligation_amount_changed"})
+        record = next((r for r in records if r.balance_paise > 0), primary)
+        assert record is not None
+    else:
         record = ExternalPaymentRecord(
             assignment_id=assignment.id,
             work_day_id=unit_id if unit_type == "work_day" else None,
@@ -478,11 +496,11 @@ async def declare_external_payment(
             agreed_due_paise=due,
             balance_paise=due,
             state="OUTSTANDING",
+            kind="primary",
+            occurrence_key=None,
         )
         session.raw.add(record)
         await session.flush()
-    elif record.agreed_due_paise != due:
-        raise Conflict(details={"reason": "obligation_amount_changed"})
     pending = await session.scalar(
         select(ExternalPaymentDeclaration)
         .where(
@@ -633,16 +651,38 @@ async def respond_external_payment(
     if unit_id is not None:
         unit = await session.scalar(select(unit_model).where(unit_model.id == unit_id))
     if unit is not None and unit.payment_state != "WAIVED_BY_VALID_DECISION":
+        settled_all = False
         if decision == "confirm":
-            unit.payment_state = "SETTLED" if record.state == "SETTLED" else "PARTIALLY_PAID"
-            if record.state == "SETTLED" and unit.payment_settled_at is None:
+            # The unit settles only when EVERY record for it (primary plus
+            # any cancellation supplement) has zero balance; confirming one
+            # record while a supplement remains outstanding is partial.
+            siblings = list(
+                (
+                    await session.execute(
+                        select(ExternalPaymentRecord).where(
+                            ExternalPaymentRecord.work_day_id == unit_id
+                            if record.work_day_id is not None
+                            else ExternalPaymentRecord.session_id == unit_id
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            settled_all = (
+                all(int(r.balance_paise) == 0 for r in siblings)
+                if siblings
+                else record.balance_paise == 0
+            )
+            unit.payment_state = "SETTLED" if settled_all else "PARTIALLY_PAID"
+            if settled_all and unit.payment_settled_at is None:
                 # Prompt 17: authoritative settlement anchor for the
                 # post-settlement complaint window (worker-confirmed receipt).
                 unit.payment_settled_at = now
         else:
             unit.payment_state = "CONTESTED"
         unit.updated_at = now
-        if decision == "confirm" and record.state == "SETTLED":
+        if decision == "confirm" and settled_all:
             if isinstance(unit, WorkDay):
                 from app.modules.work.lifecycle import on_external_settled
 

@@ -1466,7 +1466,10 @@ async def approve_day(
         if due_total > 0:
             record = await session.scalar(
                 select(ExternalPaymentRecord)
-                .where(ExternalPaymentRecord.work_day_id == day.id)
+                .where(
+                    ExternalPaymentRecord.work_day_id == day.id,
+                    ExternalPaymentRecord.kind == "primary",
+                )
                 .with_for_update()
             )
             if record is None:
