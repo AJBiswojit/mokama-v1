@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, Header, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
 
-from app.core.errors import Forbidden
+from app.core.errors import NotFound
 from app.core.idempotency import (
     EndpointResult,
     IdempotencyContext,
@@ -230,7 +230,7 @@ async def post_message(
         dispute = await service._lock_dispute(session, dispute_id)
         role = service._party_role(dispute, user_id)
         if role is None:
-            raise Forbidden(details={"reason": "dispute_party_only"})
+            raise NotFound()
         return await service.add_message(
             session,
             dispute_id,
@@ -290,17 +290,20 @@ async def dispute_evidence_url(
 ) -> JSONResponse:
     settings = request.app.state.settings
     async with UnitOfWork(request.app.state.sessionmaker) as uow:
-        result = await service.evidence_url(
+        target = await service.resolve_evidence_download(
             uow.session,
             dispute_id,
             evidence_id,
             actor_id=_user_id(current),
             admin_role=None,
-            now=_now(request),
-            storage=files.storage,
             production=settings.app_env.value == "prod",
             storage_backend=settings.storage_backend.value,
         )
+    until = int(_now(request).timestamp()) + 60
+    url = await files.storage.download_url(
+        target["file_id"], target["storage_key"], until, target["storage_version_id"]
+    )
+    result = {"download_url": url, "expires_at": str(until)}
     out = JSONResponse(_jsonable(result))
     _private(out)
     return out
@@ -517,17 +520,22 @@ async def admin_evidence_url(
     settings = request.app.state.settings
     async with UnitOfWork(request.app.state.sessionmaker) as uow:
         admin_role = await _admin_role(uow.session, principal.actor)
-        result = await service.evidence_url(
+        target = await service.resolve_evidence_download(
             uow.session,
             dispute_id,
             evidence_id,
             actor_id=principal.actor,
             admin_role=str(admin_role or ""),
-            now=_now(request),
-            storage=files.storage,
             production=settings.app_env.value == "prod",
             storage_backend=settings.storage_backend.value,
         )
+    until = int(_now(request).timestamp()) + 60
+    url = await files.storage.download_url(
+        target["file_id"], target["storage_key"], until, target["storage_version_id"]
+    )
+    async with UnitOfWork(request.app.state.sessionmaker) as uow:
+        service.audit_evidence_access(uow.session, target, now=_now(request))
+    result = {"download_url": url, "expires_at": str(until)}
     out = JSONResponse(_jsonable(result))
     _private(out)
     return out

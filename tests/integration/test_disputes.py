@@ -10,7 +10,7 @@ import uuid
 from typing import Any
 
 import pytest
-from app.core.errors import Conflict, Forbidden
+from app.core.errors import Conflict, NotFound
 from app.core.uow import UnitOfWork
 from app.db.models.disputes import Dispute, DisputeAllocation
 from app.db.models.identity import (
@@ -512,7 +512,8 @@ async def test_raise_eligibility_matrix(
     )
     stranger = uuid.uuid4()
     await add_user(sessionmaker, stranger, roles=("worker",))
-    with pytest.raises(Forbidden):
+    # Non-party access is indistinguishable from a missing dispute (§9).
+    with pytest.raises(NotFound):
         await _raise(sessionmaker, frozen_clock, actor=stranger, unit_id=ids["days"][0])
     view = await _raise(sessionmaker, frozen_clock, actor=ids["employer"], unit_id=ids["days"][0])
     assert view["raised_by_role"] == "employer"

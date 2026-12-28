@@ -380,7 +380,13 @@ class AuthService:
                 if (
                     user is None
                     or user.deleted_at is not None
-                    or user.status in {"suspended", "deleted", "rejected"}
+                    or user.status in {"deleted", "rejected"}
+                    # Prompt 17 OD-8: a suspended, phone-verified account may
+                    # rotate its refresh token so restricted access survives
+                    # access-token expiry. The issued token gains no
+                    # privilege: the normal dependency still rejects
+                    # suspended users; only RestrictedCurrent accepts it.
+                    or (user.status == "suspended" and user.phone_verified_at is None)
                 ):
                     raise _invalid_credentials()
                 old.rotated_at = now

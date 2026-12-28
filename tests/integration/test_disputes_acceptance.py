@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import hashlib
 import uuid
 from typing import Any
 
@@ -17,16 +18,21 @@ from app.core.errors import Conflict, Forbidden
 from app.core.errors import InvalidStateTransition as _InvalidStateTransition
 from app.core.uow import UnitOfWork
 from app.db.models.disputes import Dispute, DisputeAllocation
-from app.db.models.identity import AdminUser, File
+from app.db.models.identity import AdminUser, AuthSession, File, User
 from app.db.models.jobs import BookingAssignment
 from app.db.models.payments import EscrowTranche, ExternalPaymentRecord, PaymentOperation
 from app.db.models.work import HourlySession, WorkDay
+from app.main import create_app
 from app.modules.disputes import service as disputes
 from app.modules.payments import service as pay_service
 from app.modules.payments import settlement
 from app.modules.payments.schemas import ExternalDeclarationCreate
+from app.modules.reference.seed import run_seed
 from sqlalchemy import select
 
+from tests.integration.jobs_support import app_settings, client_for
+from tests.integration.jobs_support import headers as auth_headers
+from tests.integration.requests_support import make_employer, make_worker, reference_data
 from tests.integration.test_disputes import (
     NOW,
     _admin,
@@ -34,11 +40,13 @@ from tests.integration.test_disputes import (
     _decide,
     _decide_body,
     _dispute_row,
+    _funded_tranche,
     _raise,
     daily_booking,
     hourly_booking,
 )
 from tests.integration.test_escrow_lifecycle import settings_for
+from tests.integration.test_honour_engine import add_assignment, add_workday
 from tests.integration.test_work_hourly_cancellation_policy import (
     _clock_out,
     _record_of,
@@ -1727,3 +1735,370 @@ async def test_race_raise_vs_manual_approval_no_double_commitment(
         assert session_row.status == "DISPUTED"
     else:
         assert session_row.status in {"AUTO_APPROVED", "APPROVED"}
+
+
+# ---------------------------------------------------------------------------
+# §9 real ASGI HTTP flows: party lifecycle, external-payment HTTP paths,
+# suspended restricted access and refresh-token survival.
+# ---------------------------------------------------------------------------
+
+
+async def _http_day(
+    sessionmaker: Any,
+    frozen_clock: Any,
+    *,
+    worker_id: uuid.UUID,
+    employer_id: uuid.UUID,
+    mode: str = "ESCROW",
+    wage: int = 60_000,
+    capture: int | None = None,
+    day_status: str = "SCHEDULED",
+    payment_state: str = "NOT_DUE",
+) -> dict[str, Any]:
+    frozen_clock.set(NOW)
+    assignment_id, job_id, day_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    await add_assignment(
+        sessionmaker,
+        assignment_id=assignment_id,
+        job_id=job_id,
+        worker_id=worker_id,
+        employer_id=employer_id,
+        accepted_at=NOW - dt.timedelta(days=1),
+        payment_mode=mode,
+        status="booked",
+    )
+    start = NOW - dt.timedelta(days=1, hours=2)
+    await add_workday(
+        sessionmaker,
+        day_id=day_id,
+        assignment_id=assignment_id,
+        job_id=job_id,
+        start=start,
+        end=start + dt.timedelta(hours=8),
+    )
+    async with UnitOfWork(sessionmaker) as uow:
+        day = await uow.session.raw.get_one(WorkDay, day_id)
+        day.agreed_wage_paise = wage
+        day.status = day_status
+        day.payment_state = payment_state
+        if day_status in {"WORK_FINISHED", "APPROVED", "AUTO_APPROVED"}:
+            day.work_finished_at = start + dt.timedelta(hours=8)
+        if day_status in {"APPROVED", "AUTO_APPROVED"}:
+            day.approved_at = start + dt.timedelta(hours=9)
+            day.approved_by = "employer"
+    tranche_id = None
+    if mode == "ESCROW":
+        tranche_id = await _funded_tranche(
+            sessionmaker,
+            assignment_id=assignment_id,
+            worker=worker_id,
+            now=NOW,
+            capture=capture if capture is not None else wage,
+            work_day_id=day_id,
+        )
+    return {
+        "assignment": assignment_id,
+        "job": job_id,
+        "day": day_id,
+        "tranche": tranche_id,
+    }
+
+
+async def _http_parties(
+    sessionmaker: Any, frozen_clock: Any
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, uuid.UUID]]:
+    frozen_clock.set(NOW)
+    refs = await reference_data(sessionmaker)
+    worker_id, worker_sid = await make_worker(sessionmaker, now=frozen_clock.now(), refs=refs)
+    employer_id, employer_sid = await make_employer(sessionmaker, now=frozen_clock.now(), refs=refs)
+    return (
+        {"user_id": worker_id, "session_id": worker_sid},
+        {"user_id": employer_id, "session_id": employer_sid},
+        refs,
+    )
+
+
+async def test_http_dispute_lifecycle_for_both_roles(
+    sessionmaker: Any, truncate_tables: None, test_settings: Any, frozen_clock: Any
+) -> None:
+    await run_seed(sessionmaker)
+    worker, employer, _refs = await _http_parties(sessionmaker, frozen_clock)
+    ids = await _http_day(
+        sessionmaker, frozen_clock, worker_id=worker["user_id"], employer_id=employer["user_id"]
+    )
+    stranger_id, stranger_sid = await make_worker(sessionmaker, now=frozen_clock.now(), refs=_refs)
+    settings = app_settings(test_settings)
+    app = create_app(settings, clock=frozen_clock)
+    async with app.router.lifespan_context(app), client_for(app) as client:
+        w_headers = auth_headers(settings, worker["user_id"], worker["session_id"], frozen_clock)
+        e_headers = auth_headers(
+            settings, employer["user_id"], employer["session_id"], frozen_clock
+        )
+        s_headers = auth_headers(settings, stranger_id, stranger_sid, frozen_clock)
+
+        raised = await client.post(
+            "/api/v1/disputes",
+            json={
+                "unit_type": "work_day",
+                "unit_id": str(ids["day"]),
+                "kind": "FINANCIAL",
+                "category": "wrong_amount",
+                "description": "The payment does not match the agreed wage.",
+            },
+            headers={**w_headers, "Idempotency-Key": "http-raise-0001"},
+        )
+        assert raised.status_code == 201, raised.text
+        dispute = raised.json()
+        assert dispute["kind"] == "FINANCIAL" and dispute["status"] == "OPEN"
+        dispute_id = dispute["id"]
+
+        replay = await client.post(
+            "/api/v1/disputes",
+            json={
+                "unit_type": "work_day",
+                "unit_id": str(ids["day"]),
+                "kind": "FINANCIAL",
+                "category": "wrong_amount",
+                "description": "The payment does not match the agreed wage.",
+            },
+            headers={**w_headers, "Idempotency-Key": "http-raise-0001"},
+        )
+        assert replay.status_code == 201 and replay.json()["id"] == dispute_id
+
+        message = await client.post(
+            f"/api/v1/disputes/{dispute_id}/messages",
+            json={"body": "I worked the full shift; the amount is short."},
+            headers={**e_headers, "Idempotency-Key": "http-message-0001"},
+        )
+        assert message.status_code == 201, message.text
+
+        detail = await client.get(f"/api/v1/disputes/{dispute_id}", headers=w_headers)
+        assert detail.status_code == 200
+        assert [m["body"] for m in detail.json()["messages"]] == [
+            "I worked the full shift; the amount is short."
+        ]
+        mine = await client.get("/api/v1/me/disputes", headers=e_headers)
+        assert mine.status_code == 200
+        assert [d["id"] for d in mine.json()] == [dispute_id]
+
+        # Evidence: worker attaches a clean dispute_evidence file; the
+        # employer receives a 60-second signed URL (counterparty access).
+        file_row = File(
+            id=uuid.uuid4(),
+            owner_user_id=worker["user_id"],
+            purpose="dispute_evidence",
+            storage_key="final/" + "d" * 64,
+            content_type="image/png",
+            size_bytes=10,
+            sha256="d" * 64,
+            scanned_status="clean",
+            scan_sha256="d" * 64,
+            is_private=True,
+        )
+        async with UnitOfWork(sessionmaker) as uow:
+            uow.session.raw.add(file_row)
+        attached = await client.post(
+            f"/api/v1/disputes/{dispute_id}/evidence",
+            json={"file_id": str(file_row.id), "note": "timesheet photo"},
+            headers={**w_headers, "Idempotency-Key": "http-evidence-0001"},
+        )
+        assert attached.status_code == 201, attached.text
+        evidence_id = attached.json()["id"]
+        url = await client.get(
+            f"/api/v1/disputes/{dispute_id}/evidence/{evidence_id}/url", headers=e_headers
+        )
+        assert url.status_code == 200, url.text
+        assert url.json()["download_url"]
+        assert int(url.json()["expires_at"]) == int(NOW.timestamp()) + 60
+
+        # Existence hiding: stranger and missing-dispute responses match.
+        stranger_detail = await client.get(f"/api/v1/disputes/{dispute_id}", headers=s_headers)
+        missing_detail = await client.get(f"/api/v1/disputes/{uuid.uuid4()}", headers=s_headers)
+        assert stranger_detail.status_code == 404
+        assert missing_detail.status_code == 404
+        stranger_body = stranger_detail.json()["error"]
+        missing_body = missing_detail.json()["error"]
+        stranger_body.pop("request_id", None)
+        missing_body.pop("request_id", None)
+        assert stranger_body == missing_body
+
+
+async def test_http_record_only_declare_confirm_contest_for_both_roles(
+    sessionmaker: Any, truncate_tables: None, test_settings: Any, frozen_clock: Any
+) -> None:
+    await run_seed(sessionmaker)
+    worker, employer, _refs = await _http_parties(sessionmaker, frozen_clock)
+    ids = await _http_day(
+        sessionmaker,
+        frozen_clock,
+        worker_id=worker["user_id"],
+        employer_id=employer["user_id"],
+        mode="RECORD_ONLY",
+        day_status="APPROVED",
+        payment_state="DUE",
+    )
+    settings = app_settings(test_settings)
+    app = create_app(settings, clock=frozen_clock)
+    declaration_body = {
+        "amount_paise": 60_000,
+        "method": "CASH",
+        "masked_reference": "**cash",
+    }
+    async with app.router.lifespan_context(app), client_for(app) as client:
+        w_headers = auth_headers(settings, worker["user_id"], worker["session_id"], frozen_clock)
+        e_headers = auth_headers(
+            settings, employer["user_id"], employer["session_id"], frozen_clock
+        )
+        declared = await client.post(
+            f"/api/v1/work-days/{ids['day']}/external-payments",
+            json=declaration_body,
+            headers={**e_headers, "Idempotency-Key": "http-declare-0001"},
+        )
+        assert declared.status_code == 201, declared.text
+        declaration_id = declared.json()["id"]
+        confirmed = await client.post(
+            f"/api/v1/external-payments/{declaration_id}/confirm",
+            headers={**w_headers, "Idempotency-Key": "http-confirm-0001"},
+        )
+        assert confirmed.status_code == 200, confirmed.text
+
+    async with UnitOfWork(sessionmaker) as uow:
+        record = (
+            await uow.session.execute(
+                select(ExternalPaymentRecord).where(ExternalPaymentRecord.work_day_id == ids["day"])
+            )
+        ).scalar_one()
+        assert record.state == "SETTLED" and record.confirmed_total_paise == 60_000
+
+    # Second obligation: worker reports receipt, employer contests it.
+    ids2 = await _http_day(
+        sessionmaker,
+        frozen_clock,
+        worker_id=worker["user_id"],
+        employer_id=employer["user_id"],
+        mode="RECORD_ONLY",
+        day_status="APPROVED",
+        payment_state="DUE",
+    )
+    async with app.router.lifespan_context(app), client_for(app) as client:
+        declared2 = await client.post(
+            f"/api/v1/work-days/{ids2['day']}/external-payments",
+            json=declaration_body,
+            headers={**w_headers, "Idempotency-Key": "http-declare-0002"},
+        )
+        assert declared2.status_code == 201, declared2.text
+        contested = await client.post(
+            f"/api/v1/external-payments/{declared2.json()['id']}/contest",
+            headers={**e_headers, "Idempotency-Key": "http-contest-0001"},
+        )
+        assert contested.status_code == 200, contested.text
+        history = await client.get("/api/v1/me/payments", headers=w_headers)
+        assert history.status_code == 200, history.text
+
+
+async def test_http_suspended_restricted_access_survives_token_expiry_via_refresh(
+    sessionmaker: Any, truncate_tables: None, test_settings: Any, frozen_clock: Any
+) -> None:
+    await run_seed(sessionmaker)
+    worker, employer, _refs = await _http_parties(sessionmaker, frozen_clock)
+    ids = await _http_day(
+        sessionmaker, frozen_clock, worker_id=worker["user_id"], employer_id=employer["user_id"]
+    )
+    raw_refresh = "suspended-worker-refresh-token-0001"
+    async with UnitOfWork(sessionmaker) as uow:
+        uow.session.raw.add(
+            AuthSession(
+                id=uuid.uuid4(),
+                user_id=worker["user_id"],
+                family_id=uuid.uuid4(),
+                token_hash=hashlib.sha256(raw_refresh.encode()).hexdigest(),
+                auth_method="otp",
+                issued_at=NOW,
+                expires_at=NOW + dt.timedelta(days=30),
+            )
+        )
+    settings = app_settings(test_settings)
+    app = create_app(settings, clock=frozen_clock)
+    w_headers = auth_headers(settings, worker["user_id"], worker["session_id"], frozen_clock)
+    async with app.router.lifespan_context(app), client_for(app) as client:
+        raised = await client.post(
+            "/api/v1/disputes",
+            json={
+                "unit_type": "work_day",
+                "unit_id": str(ids["day"]),
+                "kind": "FINANCIAL",
+                "category": "wrong_amount",
+                "description": "The payment does not match the agreed wage.",
+            },
+            headers={**w_headers, "Idempotency-Key": "http-suspended-raise"},
+        )
+        assert raised.status_code == 201, raised.text
+        dispute_id = raised.json()["id"]
+
+        # Suspend the worker; the live token still reaches the confined surface.
+        async with UnitOfWork(sessionmaker) as uow:
+            row = await uow.session.raw.get_one(User, worker["user_id"])
+            row.status = "suspended"
+        mine = await client.get("/api/v1/me/disputes", headers=w_headers)
+        assert mine.status_code == 200 and [d["id"] for d in mine.json()] == [dispute_id]
+
+        # Access token expires (15 min TTL); refresh rotates a restricted one.
+        frozen_clock.set(NOW + dt.timedelta(minutes=16))
+        expired = await client.get("/api/v1/me/disputes", headers=w_headers)
+        assert expired.status_code == 401
+        refreshed = await client.post("/api/v1/auth/refresh", json={"refresh_token": raw_refresh})
+        assert refreshed.status_code == 200, refreshed.text
+        new_access = refreshed.json()["access_token"]
+        new_headers = {"Authorization": f"Bearer {new_access}"}
+        mine2 = await client.get("/api/v1/me/disputes", headers=new_headers)
+        assert mine2.status_code == 200 and [d["id"] for d in mine2.json()] == [dispute_id]
+
+        # The confined surface still works (party message, D-17-H)...
+        message = await client.post(
+            f"/api/v1/disputes/{dispute_id}/messages",
+            json={"body": "Please review the attendance record."},
+            headers={**new_headers, "Idempotency-Key": "http-suspended-msg"},
+        )
+        assert message.status_code == 201, message.text
+        # ...while the normal active-only surface stays closed.
+        payout = await client.get("/api/v1/me/payout-account", headers=new_headers)
+        assert payout.status_code == 401
+        jobs = await client.get("/api/v1/me/jobs", headers=new_headers)
+        assert jobs.status_code == 401
+        # Refresh-token replay is refused (rotation integrity unchanged).
+        replay = await client.post("/api/v1/auth/refresh", json={"refresh_token": raw_refresh})
+        assert replay.status_code == 401
+
+
+async def test_http_suspended_without_phone_verification_cannot_refresh(
+    sessionmaker: Any, truncate_tables: None, test_settings: Any, frozen_clock: Any
+) -> None:
+    await run_seed(sessionmaker)
+    worker, _employer, _refs = await _http_parties(sessionmaker, frozen_clock)
+    raw_refresh = "suspended-unverified-refresh-token"
+    async with UnitOfWork(sessionmaker) as uow:
+        uow.session.raw.add(
+            AuthSession(
+                id=uuid.uuid4(),
+                user_id=worker["user_id"],
+                family_id=uuid.uuid4(),
+                token_hash=hashlib.sha256(raw_refresh.encode()).hexdigest(),
+                auth_method="otp",
+                issued_at=NOW,
+                expires_at=NOW + dt.timedelta(days=30),
+            )
+        )
+        row = await uow.session.raw.get_one(User, worker["user_id"])
+        row.status = "suspended"
+        row.phone_verified_at = None
+    settings = app_settings(test_settings)
+    app = create_app(settings, clock=frozen_clock)
+    async with app.router.lifespan_context(app), client_for(app) as client:
+        refreshed = await client.post("/api/v1/auth/refresh", json={"refresh_token": raw_refresh})
+        assert refreshed.status_code == 401
+        # And restricted access itself refuses unverified suspended accounts.
+        unverified_headers = auth_headers(
+            settings, worker["user_id"], worker["session_id"], frozen_clock
+        )
+        mine = await client.get("/api/v1/me/disputes", headers=unverified_headers)
+        assert mine.status_code == 401

@@ -9,7 +9,7 @@ import uuid
 from typing import Any
 
 import pytest
-from app.core.errors import Forbidden
+from app.core.errors import Forbidden, NotFound
 from app.core.uow import UnitOfWork
 from app.db.models.disputes import DisputeAllocation, DisputeEvidence
 from app.db.models.identity import File
@@ -608,7 +608,7 @@ async def test_party_list_get_and_admin_detail_timeline(
         assert party_view["decision"] == "SPLIT"
         assert [m["body"] for m in party_view["messages"]] == ["The worker left early that day."]
         assert party_view["allocations"]  # adjudicated rows are party-visible
-        with pytest.raises(Forbidden):
+        with pytest.raises(NotFound):
             await disputes.get_for_party(uow.session, dispute_id, user_id=uuid.uuid4())
 
     async with UnitOfWork(sessionmaker) as uow:

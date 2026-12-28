@@ -885,7 +885,7 @@ async def raise_dispute(
 ) -> dict[str, Any]:
     _job, assignment, unit = await _lock_chain(session, unit_type, unit_id)
     if actor_id not in {assignment.worker_id, assignment.employer_id}:
-        raise Forbidden(details={"reason": "dispute_party_only"})
+        raise NotFound()
     if assignment.status not in {"booked", "in_progress", "completed", "cancelled"}:
         raise Conflict(details={"reason": "booking_not_active"})
     snapshot = await _raise_eligibility(
@@ -1027,7 +1027,7 @@ async def get_for_party(
 ) -> dict[str, Any]:
     dispute = await _lock_dispute(session, dispute_id)
     if _party_role(dispute, user_id) is None:
-        raise Forbidden(details={"reason": "dispute_party_only"})
+        raise NotFound()
     result = dispute_view(dispute, await _allocations_for(session, dispute.id))
     result["messages"] = await _messages(session, dispute.id)
     result["evidence"] = await _evidence_entries(session, dispute.id)
@@ -1098,7 +1098,7 @@ async def add_message(
     if dispute.status in {"RESOLVED", "CLOSED"}:
         raise Conflict(details={"reason": "dispute_closed"})
     if author_type != "admin" and _party_role(dispute, author_id) is None:
-        raise Forbidden(details={"reason": "dispute_party_only"})
+        raise NotFound()
     message = DisputeMessage(
         dispute_id=dispute.id,
         author_type=author_type,
@@ -1166,7 +1166,7 @@ async def attach_evidence(
 ) -> dict[str, Any]:
     dispute = await _lock_dispute(session, dispute_id)
     if _party_role(dispute, actor_id) is None:
-        raise Forbidden(details={"reason": "dispute_party_only"})
+        raise NotFound()
     if dispute.status in {"RESOLVED", "CLOSED"}:
         raise Conflict(details={"reason": "dispute_closed"})
     file_row = await session.scalar(select(File).where(File.id == file_id).with_for_update())
@@ -1237,18 +1237,20 @@ async def attach_evidence(
     }
 
 
-async def evidence_url(
+async def resolve_evidence_download(
     session: TransactionSession,
     dispute_id: uuid.UUID,
     evidence_id: uuid.UUID,
     *,
     actor_id: uuid.UUID,
     admin_role: str | None,
-    now: dt.datetime,
-    storage: Any,
     production: bool,
     storage_backend: str,
 ) -> dict[str, Any]:
+    # All DB checks for an evidence download, without touching storage.
+    # HTTP routers call this inside a transaction, close it, sign the URL
+    # outside any transaction (correction C), then record the admin audit
+    # in a second short transaction via audit_evidence_access.
     dispute = await _lock_dispute(session, dispute_id)
     evidence = await session.scalar(
         select(DisputeEvidence).where(
@@ -1262,7 +1264,7 @@ async def evidence_url(
         if admin_role not in {"moderator", "super_admin"}:
             raise Forbidden(details={"reason": "evidence_access_denied"})
     elif _party_role(dispute, actor_id) is None:
-        raise Forbidden(details={"reason": "dispute_party_only"})
+        raise NotFound()
     file_row = await session.scalar(select(File).where(File.id == evidence.file_id))
     if file_row is None or not _scan_acceptable(file_row, production=production):
         raise NotFound()
@@ -1270,20 +1272,59 @@ async def evidence_url(
         from app.core.errors import ServiceUnavailable
 
         raise ServiceUnavailable(details={"reason": "s3_versioning_required"})
+    return {
+        "dispute_id": dispute.id,
+        "evidence_id": evidence.id,
+        "file_id": evidence.file_id,
+        "storage_key": file_row.storage_key,
+        "storage_version_id": file_row.storage_version_id,
+        "actor_id": actor_id,
+        "admin_role": admin_role,
+    }
+
+
+def audit_evidence_access(
+    session: TransactionSession, target: dict[str, Any], *, now: dt.datetime
+) -> None:
+    if target["admin_role"] is None:
+        return
+    admin_audit(
+        session,
+        actor=target["actor_id"],
+        action="dispute.evidence_accessed",
+        entity="dispute",
+        target=target["dispute_id"],
+        now=now,
+        after={"evidence_id": str(target["evidence_id"]), "file_id": str(target["file_id"])},
+    )
+
+
+async def evidence_url(
+    session: TransactionSession,
+    dispute_id: uuid.UUID,
+    evidence_id: uuid.UUID,
+    *,
+    actor_id: uuid.UUID,
+    admin_role: str | None,
+    now: dt.datetime,
+    storage: Any,
+    production: bool,
+    storage_backend: str,
+) -> dict[str, Any]:
+    target = await resolve_evidence_download(
+        session,
+        dispute_id,
+        evidence_id,
+        actor_id=actor_id,
+        admin_role=admin_role,
+        production=production,
+        storage_backend=storage_backend,
+    )
     until = int(now.timestamp()) + 60
     url = await storage.download_url(
-        evidence.file_id, file_row.storage_key, until, file_row.storage_version_id
+        target["file_id"], target["storage_key"], until, target["storage_version_id"]
     )
-    if admin_role is not None:
-        admin_audit(
-            session,
-            actor=actor_id,
-            action="dispute.evidence_accessed",
-            entity="dispute",
-            target=dispute.id,
-            now=now,
-            after={"evidence_id": str(evidence.id), "file_id": str(evidence.file_id)},
-        )
+    audit_evidence_access(session, target, now=now)
     return {"download_url": url, "expires_at": str(until)}
 
 
