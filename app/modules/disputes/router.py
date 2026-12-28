@@ -299,10 +299,12 @@ async def dispute_evidence_url(
             production=settings.app_env.value == "prod",
             storage_backend=settings.storage_backend.value,
         )
-    until = int(_now(request).timestamp()) + 60
-    url = await files.storage.download_url(
-        target["file_id"], target["storage_key"], until, target["storage_version_id"]
+    # OD-7: only the metadata-sanitized derivative is ever signed/served.
+    key = await service.ensure_evidence_display_key(
+        request.app.state.sessionmaker, target, storage=files.storage
     )
+    until = int(_now(request).timestamp()) + 60
+    url = await files.storage.download_url(target["file_id"], key, until, None)
     result = {"download_url": url, "expires_at": str(until)}
     out = JSONResponse(_jsonable(result))
     _private(out)
@@ -529,10 +531,13 @@ async def admin_evidence_url(
             production=settings.app_env.value == "prod",
             storage_backend=settings.storage_backend.value,
         )
-    until = int(_now(request).timestamp()) + 60
-    url = await files.storage.download_url(
-        target["file_id"], target["storage_key"], until, target["storage_version_id"]
+    # OD-7: adjudication roles also receive only the sanitized derivative;
+    # the private original has no serving path.
+    key = await service.ensure_evidence_display_key(
+        request.app.state.sessionmaker, target, storage=files.storage
     )
+    until = int(_now(request).timestamp()) + 60
+    url = await files.storage.download_url(target["file_id"], key, until, None)
     async with UnitOfWork(request.app.state.sessionmaker) as uow:
         service.audit_evidence_access(uow.session, target, now=_now(request))
     result = {"download_url": url, "expires_at": str(until)}

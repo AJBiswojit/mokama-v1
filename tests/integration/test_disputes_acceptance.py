@@ -1915,6 +1915,20 @@ async def test_http_dispute_lifecycle_for_both_roles(
             scan_sha256="d" * 64,
             is_private=True,
         )
+        # OD-7: seed real image bytes at the original key so the endpoint
+        # derives the sanitized derivative (the original is never signed).
+        import base64
+        from contextlib import suppress
+
+        from app.modules.users.storage import make_storage
+
+        with suppress(FileExistsError):
+            await make_storage(settings).put_final(
+                file_row.storage_key,
+                base64.b64decode(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+                ),
+            )
         async with UnitOfWork(sessionmaker) as uow:
             uow.session.raw.add(file_row)
         attached = await client.post(

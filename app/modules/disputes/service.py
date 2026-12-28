@@ -23,6 +23,8 @@ D-17-* in docs/DECISIONS.md):
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import datetime as dt
 import uuid
 from dataclasses import dataclass, field
@@ -31,10 +33,11 @@ from typing import Any, cast
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
-from app.core.errors import Conflict, Forbidden, NotFound, ValidationFailed
+from app.core.errors import Conflict, Forbidden, NotFound, ServiceUnavailable, ValidationFailed
 from app.core.idempotency import canonical_body
+from app.core.images import MAX_INPUT_BYTES, sanitize_evidence_image
 from app.core.security import sha256_hex
-from app.core.uow import TransactionSession
+from app.core.uow import TransactionSession, UnitOfWork
 from app.db.models.disputes import Dispute, DisputeAllocation, DisputeEvidence, DisputeMessage
 from app.db.models.identity import AdminActionApproval, AdminUser, File
 from app.db.models.jobs import BookingAssignment, Job
@@ -1372,8 +1375,50 @@ def audit_evidence_access(
     )
 
 
+async def ensure_evidence_display_key(
+    sessionmaker: Any, target: dict[str, Any], *, storage: Any
+) -> str:
+    """Return the storage key of the sanitized evidence derivative (OD-7).
+
+    The original upload is never served cross-party: EXIF/XMP/IPTC metadata
+    (GPS, device, timestamps) is stripped by bounded re-encoding before any
+    signed URL is issued. Derivation runs outside any transaction (storage
+    reads/writes forbid them), is idempotent via ``File.sanitized_storage_key``,
+    and fails closed — any read, decode or verification failure raises
+    ``ServiceUnavailable`` rather than falling back to the original bytes.
+    """
+    file_id: uuid.UUID = target["file_id"]
+    async with UnitOfWork(sessionmaker) as uow:
+        row = await uow.session.scalar(select(File).where(File.id == file_id))
+        if row is None:
+            raise NotFound()
+        if row.sanitized_storage_key:
+            return str(row.sanitized_storage_key)
+        original_key = str(row.storage_key)
+    try:
+        raw = await storage.read(original_key, MAX_INPUT_BYTES)
+    except Exception as exc:
+        raise ServiceUnavailable(details={"reason": "evidence_sanitization_failed"}) from exc
+    try:
+        clean, _content_type = await asyncio.to_thread(sanitize_evidence_image, raw)
+    except Exception as exc:  # ImageRejected or any decoder failure: fail closed.
+        raise ServiceUnavailable(details={"reason": "evidence_sanitization_failed"}) from exc
+    # Deterministic per-file derivative identity (64-hex final/ key, the
+    # only shape both storage backends' immutable writers accept).
+    key = "final/" + sha256_hex(str(file_id))
+    # A concurrent derivation may win the immutable write; bytes match.
+    with contextlib.suppress(FileExistsError):
+        await storage.put_final(key, clean)
+    async with UnitOfWork(sessionmaker) as uow:
+        row = await uow.session.scalar(select(File).where(File.id == file_id))
+        if row is not None and not row.sanitized_storage_key:
+            row.sanitized_storage_key = key
+            await uow.session.flush()
+    return key
+
+
 async def evidence_url(
-    session: TransactionSession,
+    sessionmaker: Any,
     dispute_id: uuid.UUID,
     evidence_id: uuid.UUID,
     *,
@@ -1384,20 +1429,21 @@ async def evidence_url(
     production: bool,
     storage_backend: str,
 ) -> dict[str, Any]:
-    target = await resolve_evidence_download(
-        session,
-        dispute_id,
-        evidence_id,
-        actor_id=actor_id,
-        admin_role=admin_role,
-        production=production,
-        storage_backend=storage_backend,
-    )
+    async with UnitOfWork(sessionmaker) as uow:
+        target = await resolve_evidence_download(
+            uow.session,
+            dispute_id,
+            evidence_id,
+            actor_id=actor_id,
+            admin_role=admin_role,
+            production=production,
+            storage_backend=storage_backend,
+        )
+    key = await ensure_evidence_display_key(sessionmaker, target, storage=storage)
     until = int(now.timestamp()) + 60
-    url = await storage.download_url(
-        target["file_id"], target["storage_key"], until, target["storage_version_id"]
-    )
-    audit_evidence_access(session, target, now=now)
+    url = await storage.download_url(target["file_id"], key, until, None)
+    async with UnitOfWork(sessionmaker) as uow:
+        audit_evidence_access(uow.session, target, now=now)
     return {"download_url": url, "expires_at": str(until)}
 
 

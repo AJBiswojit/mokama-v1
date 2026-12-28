@@ -2548,3 +2548,35 @@ Migration 0009 backfills it only from authoritative CONFIRMED operations and
 declarations; the dispute's own `settlement_status` aggregates every
 adjudicated tranche leg (PENDING → PARTIALLY_SETTLED → SETTLED/OUTSTANDING)
 via the durable `dispute:{id}:release|refund` occurrence identity.
+
+## D-17-J — Evidence images are served only as sanitized derivatives (2026-12-28)
+
+Owner decision OD-7 implementation (Prompt 17 final correction §2). Dispute
+evidence uploads can carry EXIF GPS, device identifiers, timestamps, XMP/IPTC
+and thumbnails. Before any cross-party signed URL is issued, the original is
+re-encoded through Pillow (`app/core/images.py`): orientation is baked into
+the pixels, all metadata segments are dropped, and the output is re-opened
+and verified metadata-free. Bounds are fail-closed — 10 MiB input, 8192 px
+per side, 25 MP, decompression-bomb warnings as errors, animated or
+unsupported formats rejected — and any failure denies display
+(`evidence_sanitization_failed`); the original is never a fallback. The
+derivative lives at a deterministic `final/<sha256(file_id)>` key recorded
+in `File.sanitized_storage_key`; the private original has no serving path
+for any role (parties and adjudication alike receive the derivative).
+Pillow is a direct runtime dependency (`>=13,<14`); CVE-2026-137940
+(ImageMath only, never imported) is explicitly ignored in CI pip-audit
+until a patched release exists.
+
+## D-17-K — RECORD_ONLY cancellation excess is a supplemental obligation (2026-12-28)
+
+Prompt 17 final correction §1, amending the D-16-O guarantee accounting. The
+original primary obligation is an immutable identity and is never rewritten
+to absorb a larger D-16-O guarantee. When the protected cancellation amount
+exceeds the primary `agreed_due_paise`, the excess is a distinct durable
+supplemental `ExternalPaymentRecord` (`kind=cancellation_supplement`,
+occurrence key `hourly:{unit}:employer_cancel_supplement:{assignment}`) with
+its own agreed/balance; declarations drain primary then supplement and must
+total the full protected amount, confirmation settles the unit only when
+every record's balance is zero, and disputes snapshot, allocate and waive
+per record. Partial unique indexes keep exactly one primary per unit and one
+record per occurrence; no ESCROW operation is fabricated for RECORD_ONLY.

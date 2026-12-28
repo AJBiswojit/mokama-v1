@@ -456,10 +456,20 @@ async def test_admin_queue_and_assign(
 
 
 class _FakeStorage:
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+
     async def download_url(
         self, file_id: uuid.UUID, key: str, until: int, version: str | None
     ) -> str:
         return f"https://files.example.test/{key}?exp={until}"
+
+    async def read(self, key: str, limit: int, version: str | None = None) -> bytes:
+        return self.objects[key][:limit]
+
+    async def put_final(self, key: str, content: bytes) -> None:
+        self.objects[key] = content
+        return None
 
 
 async def test_evidence_url_party_allowed_support_denied_and_audited(
@@ -502,23 +512,35 @@ async def test_evidence_url_party_allowed_support_denied_and_audited(
             )
         ).scalar_one()
 
+    # OD-7: the fake store holds a real 1x1 PNG at the original key; the
+    # service must derive + sign the sanitized derivative, never this key.
+    import base64
+
+    fake_storage = _FakeStorage()
+    fake_storage.objects["final/dispute-evidence-1"] = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+    )
+
     async def url_for(actor: uuid.UUID, role: str | None) -> dict[str, Any]:
-        async with UnitOfWork(sessionmaker) as uow:
-            granted_url = await disputes.evidence_url(
-                uow.session,
-                dispute_id,
-                evidence_id,
-                actor_id=actor,
-                admin_role=role,
-                now=frozen_clock.now(),
-                storage=_FakeStorage(),
-                production=False,
-                storage_backend="memory",
-            )
-        return granted_url
+        return await disputes.evidence_url(
+            sessionmaker,
+            dispute_id,
+            evidence_id,
+            actor_id=actor,
+            admin_role=role,
+            now=frozen_clock.now(),
+            storage=fake_storage,
+            production=False,
+            storage_backend="memory",
+        )
 
     granted = await url_for(ids["employer"], None)
     assert granted["download_url"].startswith("https://files.example.test/")
+    # OD-7: the signed key is the sanitized derivative, never the original.
+    assert "dispute-evidence-1" not in granted["download_url"]
+    signed_key = granted["download_url"].split("https://files.example.test/", 1)[1].split("?")[0]
+    assert signed_key in fake_storage.objects
+    assert signed_key != "final/dispute-evidence-1"
     assert int(granted["expires_at"]) == int(NOW.timestamp()) + 60
 
     with pytest.raises(Forbidden) as exc:
