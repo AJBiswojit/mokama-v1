@@ -262,6 +262,25 @@ exist.
   the whole path plus refused UPDATE/DELETE/TRUNCATE on the append-only
   ledgers.
 
+- `tests/integration/test_work_hourly_cancellation_policy.py` — the D-16-O §3
+  numeric matrix on a 4h/10 000-per-hour session (12 h + 1 s ⇒ 0, exactly 12 h ⇒
+  10 000 with no Honour penalty, 12 h − 1 s ⇒ 10 000 + late penalty, trusted
+  arrival ⇒ 20 000, 1 h ⇒ 20 000, 3 h ⇒ 30 000, 4 h ⇒ 40 000), plus
+  additional-work principal protection, existing-payout non-duplication, replay
+  refusal, unresolved clock-out evidence, RECORD_ONLY obligation/declaration and
+  unchanged worker-cancellation protections.
+- `tests/integration/test_work_hourly_handlers.py` — the hourly timer handlers
+  reached directly (no-show reminder and system declaration with their
+  `deadline_not_reached`/`state_moved_on`/`arrival_recorded` guards, hourly
+  approval reminder, hourly proposal expiry, both clock-out timer deadlines) and
+  the stale-claim fence aborting an `AUTO_APPROVE` handler with no state change,
+  no notification and no payment operation.
+- `tests/integration/test_work_hourly_concurrency.py` — six hourly races on
+  independent PostgreSQL transactions: manual vs auto approval, clock-out vs
+  cancellation, settlement confirmation, employer vs employer cancellation,
+  worker vs employer cancellation and approval vs cancellation. Daily
+  concurrency tests are never presented as hourly lifecycle evidence.
+
 ## Hourly execution (Prompt 16)
 
 The hourly machine lives in `app/modules/work/hourly.py` (pure policy) and
@@ -317,6 +336,49 @@ provider/external confirmation hooks (`on_hourly_settled`,
   parties; the hourly PAID callback runs from the counterparty-confirmed receipt.
 * A zero-earned RECORD_ONLY session settles to `PAID` through the same
   zero-due path as Prompt 15.
+
+### Employer cancellation (D-16-O)
+
+The single settlement loop in `payments/cancellation.py` implements the
+owner-approved hourly guarantee. The reference value is the immutable original
+contracted base session amount (`computed_amount_paise` = accepted rate ×
+contracted minutes, `ROUND_HALF_UP`), never bonuses or additional-hour top-ups.
+
+| Cancelled by the employer | Worker receives | Honour |
+| --- | --- | --- |
+| > 12 h before start | 0 (full refund) | none |
+| exactly 12 h before start | 25 % (10 000 of 40 000) | none |
+| < 12 h before start | 25 % | existing late-cancel rule |
+| after trusted arrival | `max(earned, 50 %)` | existing rules |
+| 1 h earned of 4 h | 20 000 (10 000 earned + 10 000 guarantee) | — |
+| 3 h earned of 4 h | 30 000, refund 10 000 | — |
+| 4 h earned of 4 h | 40 000, refund 0 | — |
+
+Rules enforced by the engine: never more than captured-and-available capacity,
+never a re-payment of an already released amount, never a refund of earned wages,
+never a carve from an additional-work tranche, and never a fabricated minute.
+`ON_THE_WAY` is not a trusted arrival.
+
+When attendance is unresolved (clocked in, not clocked out) D-16-J still holds
+the principal, because an immediate percentage refund could destroy a larger
+earned wage; the applicable guarantee is recorded as append-only evidence
+(`employer_cancel_compensation_hold`) for review and the session settles through
+its later clock-out. Worker cancellations are unchanged.
+
+RECORD_ONLY applies the same numbers as an authorized
+`external_payment_records` obligation (session marked `DUE`, both parties
+notified, zero ESCROW operations, no claim that money moved); the declaration
+path accepts it only when the append-only evidence authorizes exactly that
+amount.
+
+**External launch dependencies.** Production wage-policy review (labour-law and
+tax treatment of percentage cancellation compensation, including its interaction
+with statutory notice pay) and regulatory review must complete before ESCROW is
+enabled live; see D-16-O.
+
+Regression evidence: `tests/integration/test_work_hourly_cancellation_policy.py`
+(boundary, arrival, earned-vs-guarantee, on-the-way, unresolved clock-out,
+partial payout, additional-work principal, replay, RECORD_ONLY, worker cancel).
 
 ### Absence, review and support
 

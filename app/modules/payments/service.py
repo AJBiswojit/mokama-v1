@@ -457,6 +457,15 @@ async def declare_external_payment(
     if record is not None and record.state == "CONTESTED":
         raise Conflict(details={"reason": "external_payment_record_contested"})
     due = _eligible_obligation(unit)
+    if record is not None and isinstance(unit, HourlySession):
+        # D-16-O: a cancellation may authorize an obligation above the earned
+        # wage. Only the append-only evidence written inside that transition can
+        # back it, and the record must match it exactly.
+        from app.modules.work.hourly_lifecycle import cancellation_obligation_paise
+
+        authorized = await cancellation_obligation_paise(session, unit.id)
+        if authorized and record.agreed_due_paise == authorized and authorized >= due:
+            due = authorized
     if due <= 0 and isinstance(unit, WorkDay) and record is not None:
         due = _record_backed_due(unit, record)
     if due <= 0:

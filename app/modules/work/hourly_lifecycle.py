@@ -996,6 +996,32 @@ async def _released_by_tranche_kind(
     return {str(kind): int(total) for kind, total in rows}
 
 
+def cancellation_evidence(**fields: Any) -> dict[str, Any]:
+    """O2A-validated evidence for a cancellation-compensation event (§2)."""
+    return _provenance(**fields)
+
+
+async def cancellation_obligation_paise(session: TransactionSession, session_id: uuid.UUID) -> int:
+    """The authorized cancellation obligation recorded for one hourly session.
+
+    Only the append-only event written inside the cancellation transition can
+    authorize an obligation above the earned wage, so a caller can never assert
+    a higher external due by itself.
+    """
+    evidence = await session.scalar(
+        select(HourlySessionEvent.evidence)
+        .where(
+            HourlySessionEvent.session_id == session_id,
+            HourlySessionEvent.reason == "employer_cancel_compensation",
+        )
+        .order_by(HourlySessionEvent.created_at.desc())
+        .limit(1)
+    )
+    if not evidence:
+        return 0
+    return int(evidence.get("obligation_paise") or 0)
+
+
 async def _release_funded_authorizations(
     session: TransactionSession,
     assignment: BookingAssignment,
@@ -1266,7 +1292,12 @@ async def approve(
                 session.raw.add(record)
                 await session.flush()
             elif record.agreed_due_paise != earned:
-                raise Conflict(details={"reason": "obligation_amount_changed"})
+                # §2: a cancelled session may already carry the authorized
+                # cancellation obligation. That evidence-backed amount is legal;
+                # any other mismatch is still refused.
+                authorized = await cancellation_obligation_paise(session, hourly.id)
+                if record.agreed_due_paise != authorized:
+                    raise Conflict(details={"reason": "obligation_amount_changed"})
             hourly.payment_state = "DUE"
             await scheduler.schedule(
                 session,
@@ -2394,6 +2425,8 @@ async def on_hourly_external_settled(
 __all__ = [
     "approve",
     "authorize_additional_work",
+    "cancellation_evidence",
+    "cancellation_obligation_paise",
     "clock_in",
     "clock_out",
     "clock_out_overdue",

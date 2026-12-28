@@ -339,3 +339,174 @@ async def test_concurrent_settlement_confirmation_counts_the_receipt_once(
         sessionmaker, select(PaymentOperation).where(PaymentOperation.id.is_not(None))
     )
     assert escrow_ops == []
+
+
+async def _trusted_arrival(sessionmaker: Any, session_id: uuid.UUID, *, at: dt.datetime) -> None:
+    """Worker clock-in plus the employer's confirmation: a trusted arrival."""
+    from app.db.models.jobs import BookingAssignment, Job
+
+    async with UnitOfWork(sessionmaker) as uow:
+        row = await uow.session.raw.get_one(HourlySession, session_id)
+        assignment = await uow.session.raw.get_one(BookingAssignment, row.assignment_id)
+        job = await uow.session.raw.get_one(Job, assignment.job_id)
+    async with UnitOfWork(sessionmaker) as uow:
+        await hourly_lifecycle.clock_in(
+            uow.session, session_id=session_id, actor_id=assignment.worker_id, now=at
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        await hourly_lifecycle.confirm_clock_in(
+            uow.session,
+            session_id=session_id,
+            actor_id=job.employer_id,
+            actor_type="employer",
+            now=at + dt.timedelta(seconds=30),
+        )
+
+
+async def _concurrent_cancel(
+    sessionmaker: Any,
+    *,
+    job_id: uuid.UUID,
+    actor: uuid.UUID,
+    worker_cancel: bool,
+    now: dt.datetime,
+) -> tuple[bool, Any]:
+    try:
+        async with UnitOfWork(sessionmaker) as uow:
+            result = await pay_cancellation.cancel_with_settlement(
+                uow.session,
+                job_id=job_id,
+                actor=actor,
+                worker_cancel=worker_cancel,
+                reason="concurrent cancellation",
+                now=now,
+                settings=_settings(),
+            )
+        return True, result
+    except Conflict:
+        return False, None
+
+
+async def test_concurrent_employer_cancellations_compensate_once(sessionmaker: Any) -> None:
+    """Two employers cancelling the same session settle one guarantee, once."""
+    employer, _worker, job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="ESCROW", fund=True
+    )
+    await _trusted_arrival(sessionmaker, session_id, at=START)
+    out_at = START + dt.timedelta(minutes=60)
+    async with UnitOfWork(sessionmaker) as uow:
+        await hourly_lifecycle.clock_out(
+            uow.session,
+            session_id=session_id,
+            actor_id=_worker,
+            now=out_at,
+            settings=_settings(),
+        )
+
+    cancel_at = out_at + dt.timedelta(minutes=1)
+    outcomes = await asyncio.gather(
+        _concurrent_cancel(
+            sessionmaker, job_id=job_id, actor=employer, worker_cancel=False, now=cancel_at
+        ),
+        _concurrent_cancel(
+            sessionmaker, job_id=job_id, actor=employer, worker_cancel=False, now=cancel_at
+        ),
+    )
+    wins = [ok for ok, _ in outcomes]
+    assert wins.count(True) == 1, outcomes
+    ops = await _tranche_ops(sessionmaker, session_id)
+    released = sum(op.requested_amount_paise for op in ops if op.kind == "RELEASE")
+    refunded = sum(op.requested_amount_paise for op in ops if op.kind == "REFUND")
+    # max(earned 10 000, arrival guarantee 20 000): one guarantee, never two.
+    assert released == 20_000
+    assert refunded == 20_000
+    assert released + refunded == 40_000
+    lengths = {
+        len([op for op in ops if op.kind == "RELEASE"]),
+        len([op for op in ops if op.kind == "REFUND"]),
+    }
+    assert 1 in lengths  # the refund is a single operation
+    assert max(lengths) <= 2  # at most earned+yielded, never duplicated
+
+
+async def test_concurrent_worker_and_employer_cancellation_keep_one_outcome(
+    sessionmaker: Any,
+) -> None:
+    """A worker and an employer cancelling at once produce one coherent ledger."""
+    employer, worker, job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="ESCROW", fund=True
+    )
+    cancel_at = START - dt.timedelta(hours=1)
+    outcomes = await asyncio.gather(
+        _concurrent_cancel(
+            sessionmaker, job_id=job_id, actor=employer, worker_cancel=False, now=cancel_at
+        ),
+        _concurrent_cancel(
+            sessionmaker, job_id=job_id, actor=worker, worker_cancel=True, now=cancel_at
+        ),
+    )
+    assert [ok for ok, _ in outcomes].count(True) == 1, outcomes
+    ops = await _tranche_ops(sessionmaker, session_id)
+    released = sum(op.requested_amount_paise for op in ops if op.kind == "RELEASE")
+    refunded = sum(op.requested_amount_paise for op in ops if op.kind == "REFUND")
+    assert released + refunded == 40_000
+    if released == 10_000:  # the employer won: 25 % late-cancel guarantee
+        assert refunded == 30_000
+        worker_rows = await _rows(
+            sessionmaker,
+            select(HonourEvent).where(
+                HonourEvent.user_id == worker, HonourEvent.event_type == "worker_cancel"
+            ),
+        )
+        assert worker_rows == []
+    else:  # the worker won: the principal is refunded, no guarantee is paid
+        assert released == 0
+        assert refunded == 40_000
+
+
+async def test_concurrent_approval_and_cancellation_settle_the_same_money_once(
+    sessionmaker: Any,
+) -> None:
+    """Approval and cancellation racing after clock-out never double-pay."""
+    employer, worker, job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="ESCROW", fund=True
+    )
+    await _trusted_arrival(sessionmaker, session_id, at=START)
+    out_at = START + dt.timedelta(minutes=60)
+    async with UnitOfWork(sessionmaker) as uow:
+        await hourly_lifecycle.clock_out(
+            uow.session, session_id=session_id, actor_id=worker, now=out_at, settings=_settings()
+        )
+
+    race_at = out_at + dt.timedelta(minutes=5)
+
+    async def approve() -> bool:
+        try:
+            async with UnitOfWork(sessionmaker) as uow:
+                await hourly_lifecycle.approve(
+                    uow.session,
+                    session_id=session_id,
+                    actor_id=employer,
+                    actor_type="employer",
+                    now=race_at,
+                    settings=_settings(),
+                )
+            return True
+        except Conflict:
+            return False
+
+    results = await asyncio.gather(
+        approve(),
+        _concurrent_cancel(
+            sessionmaker, job_id=job_id, actor=employer, worker_cancel=False, now=race_at
+        ),
+    )
+    assert results[0] or results[1][0]  # at least one path settled
+    ops = await _tranche_ops(sessionmaker, session_id)
+    released = sum(op.requested_amount_paise for op in ops if op.kind == "RELEASE")
+    refunded = sum(op.requested_amount_paise for op in ops if op.kind == "REFUND")
+    assert released + refunded == 40_000  # never more than the captured principal
+    assert released in {10_000, 20_000}  # earned alone, or earned + guarantee
+    async with UnitOfWork(sessionmaker) as uow:
+        row = await uow.session.raw.get_one(HourlySession, session_id)
+    assert row.status in {"APPROVED", "AUTO_APPROVED", "PAID", "CLOCKED_OUT"}

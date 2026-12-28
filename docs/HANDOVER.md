@@ -1,11 +1,17 @@
 # Session handover
 
-## Current task — Prompt 16: Hourly work execution (audit corrections complete)
+## Current task — Prompt 16: Hourly work execution (final policy alignment)
 
-PR **#20** (head `arena/568ec0a0-mokama-v1`) implements Prompt 16. The PR #20
-review produced 18 findings (D-1…D-18) plus owner decisions O1A/O2A/O3A/O4A/O5′/
-O7A/O8A; all corrections are implemented on that branch and the repo gates are
-green locally (see the implementation report in the PR conversation).
+Prompt 16 is delivered on branch `arena/2572ab00-mokama-v1`, based on `main` at
+`833dce1de5df2f92dc797e532ebb2924b54341a7` (merged PR #19, Prompt 15). It
+supersedes PR **#20** (head `arena/568ec0a0-mokama-v1`, left open for the owner):
+the two branches were built in parallel from the same base, so this branch cannot
+be fast-forwarded onto #20 and #20 cannot be fast-forwarded onto this one. The
+content reconciliation is recorded in the replacement PR description: every
+public function and every test name that #20 adds exists here, all 19 differing
+files are present on both sides, and the only textual "losses" are refactors
+(migration grants are *stricter* here — column-level `UPDATE` instead of
+table-wide) plus this branch's own newer documentation.
 
 State: `0008_hourly_work_execution` is the sole head (71 ORM-registered tables).
 The hourly machine is `app/modules/work/hourly.py` (pure policy) plus
@@ -15,26 +21,27 @@ the Prompt 09 scheduler. `computed_amount_paise` is the immutable funding anchor
 O3A payable minutes, O7A approved base/additional minutes and the outstanding
 overage stay separately identifiable; approval settles, and `PAID` comes only from
 provider/counterparty confirmation. See `docs/WORK_EXECUTION.md` (hourly section),
-`docs/DECISIONS.md` D-16-A..H, `docs/SCHEDULER.md` §16 and `docs/SCHEMA_INVENTORY.md`.
+`docs/DECISIONS.md` D-16-A..O, `docs/SCHEDULER.md` §16 and
+`docs/SCHEMA_INVENTORY.md`.
 
-The Prompt 16 **final targeted acceptance gate** (§1–§9) then re-used that
-evidence and added: real-ASGI HTTP coverage of every hourly route
-(`test_work_hourly_api.py`), RECORD_ONLY end to end
-(`test_work_hourly_record_only.py`), hourly races on independent PostgreSQL
-connections (`test_work_hourly_concurrency.py`), a contested-obligation/ledger
-conservation proof, a cancellation-then-approval convergence proof and an executed
-timer inventory. Four demonstrated defects were corrected: the daily self-cancel
-constraint violation (D-16-I, reproduced on the real engine), the double bonus
-payment (D-16-K), approval-after-cancellation raising `capture_capacity_exceeded`
-(D-16-L), non-party reads disclosing existence (D-16-N) and the never-armed hourly
-no-show reminder (D-16-M). Decisions D-16-I..D-16-N.
+Delivered in this final alignment:
+D-16-A..N (audit corrections, executed HTTP/RECORD_ONLY/concurrency evidence,
+contested-obligation and ledger conservation proofs, cancellation-then-approval
+convergence, executed timer inventory) and **D-16-O**, the owner-approved hourly
+employer-cancellation guarantee (12h window, frozen 25 %/50 % percentages, the
+immutable base session value as reference, `max(earned, guarantee)` protection,
+carve only from the base principal, never beyond captured capacity, never a
+re-payment, worker cancellations unchanged, RECORD_ONLY obligations without ESCROW
+operations). `tests/integration/test_work_hourly_cancellation_policy.py` is the
+numeric §3 matrix and `tests/integration/test_work_hourly_handlers.py` the §4
+focused handler/fence coverage.
 
 Not done / next owners: Prompt 17 adjudicates contested attendance corrections,
-claimed no-shows and unfunded overage obligations (they are preserved, never
-silently paid or dropped), and owns the undefined hourly cancellation compensation
-basis (D-16-J keeps paying only recorded earned time; D-14-01 is unchanged).
-Cancellation compensation percentages for hourly units remain an owner decision,
-not an invented formula. Real provider execution is Prompt 21.
+claimed no-shows and unfunded overage obligations (preserved, never silently paid
+or dropped). Production **wage-policy and regulatory review of the D-16-O
+percentage guarantee** must complete before ESCROW runs live (recorded as an
+external launch dependency in D-16-O and `docs/WORK_EXECUTION.md`). Real provider
+execution is Prompt 21.
 
 ## Previous task — Prompt 15: Per-day work execution
 

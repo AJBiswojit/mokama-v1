@@ -1,0 +1,442 @@
+"""Prompt 16 §3: hourly employer-cancellation guarantee regressions.
+
+Four-hour session at 10 000 paise/hour: the immutable original contracted base
+value is 40 000 paise. Percentages are the frozen booking terms
+(``cancel_late_comp_pct`` 25 %, ``cancel_after_arrival_pct`` 50 %).
+
+Policy (D-16-O): the protected base entitlement is
+``max(earned_base_wage, applicable_cancellation_guarantee)``, carved only from
+this session's own base principal, never beyond captured-and-available capacity,
+and never re-paying anything already released.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import uuid
+from typing import Any
+
+import pytest
+from app.core.errors import Conflict
+from app.core.uow import UnitOfWork
+from app.db.models.payments import (
+    EscrowTranche,
+    ExternalPaymentRecord,
+    PaymentCapture,
+    PaymentOperation,
+)
+from app.db.models.trust_ops import HonourEvent
+from app.db.models.work import (
+    HourlyAdditionalWorkAuthorization,
+    HourlySession,
+    HourlySessionEvent,
+)
+from app.modules.payments import service as pay_service
+from app.modules.payments.schemas import ExternalDeclarationCreate
+from app.modules.work import hourly_lifecycle
+from sqlalchemy import select
+
+from tests.integration.test_work_hourly_execution import (
+    BASE_AMOUNT,
+    START,
+    _cancel_job,
+    _rows,
+    _seed_hourly,
+    _session_row,
+    _settings,
+    _tranche_ops,
+)
+
+pytestmark = pytest.mark.integration
+
+FREE_WINDOW = dt.timedelta(hours=12)
+
+
+@pytest.fixture(autouse=True)
+def _isolate(truncate_tables: None) -> None:
+    return None
+
+
+async def _trusted_arrival(sessionmaker: Any, session_id: uuid.UUID, *, at: dt.datetime) -> None:
+    """Worker clock-in plus the employer's auditable confirmation (trusted)."""
+    employer = await _employer_of(sessionmaker, session_id)
+    async with UnitOfWork(sessionmaker) as uow:
+        await hourly_lifecycle.clock_in(
+            uow.session, session_id=session_id, actor_id=employer["worker"], now=at
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        await hourly_lifecycle.confirm_clock_in(
+            uow.session,
+            session_id=session_id,
+            actor_id=employer["employer"],
+            actor_type="employer",
+            now=at + dt.timedelta(seconds=30),
+        )
+
+
+async def _employer_of(sessionmaker: Any, session_id: uuid.UUID) -> dict[str, uuid.UUID]:
+    from app.db.models.jobs import BookingAssignment, Job
+
+    async with UnitOfWork(sessionmaker) as uow:
+        row = await uow.session.raw.get_one(HourlySession, session_id)
+        assignment = await uow.session.raw.get_one(BookingAssignment, row.assignment_id)
+        job = await uow.session.raw.get_one(Job, assignment.job_id)
+    return {"employer": job.employer_id, "worker": assignment.worker_id, "job": job.id}
+
+
+async def _clock_out(sessionmaker: Any, session_id: uuid.UUID, at: dt.datetime) -> None:
+    employer = await _employer_of(sessionmaker, session_id)
+    async with UnitOfWork(sessionmaker) as uow:
+        await hourly_lifecycle.clock_out(
+            uow.session,
+            session_id=session_id,
+            actor_id=employer["worker"],
+            now=at,
+            settings=_settings(),
+        )
+
+
+async def _ops(sessionmaker: Any, session_id: uuid.UUID) -> list[tuple[str, int]]:
+    return sorted(
+        (op.kind, int(op.requested_amount_paise))
+        for op in await _tranche_ops(sessionmaker, session_id)
+    )
+
+
+async def _honour_rows(sessionmaker: Any, user_id: uuid.UUID, event_type: str) -> list[Any]:
+    return await _rows(
+        sessionmaker,
+        select(HonourEvent).where(
+            HonourEvent.user_id == user_id, HonourEvent.event_type == event_type
+        ),
+    )
+
+
+async def _conserved(sessionmaker: Any, session_id: uuid.UUID) -> tuple[int, int, int]:
+    """(captured, released, refunded) — the ledger must always balance."""
+    async with UnitOfWork(sessionmaker) as uow:
+        row = await uow.session.raw.get_one(HourlySession, session_id)
+        captures = list(
+            (
+                await uow.session.execute(
+                    select(PaymentCapture).where(PaymentCapture.assignment_id == row.assignment_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    captured = sum(int(c.actual_paise) for c in captures)
+    ops = await _ops(sessionmaker, session_id)
+    released = sum(amount for kind, amount in ops if kind == "RELEASE")
+    refunded = sum(amount for kind, amount in ops if kind == "REFUND")
+    return captured, released, refunded
+
+
+async def test_guarantee_boundaries_around_the_twelve_hour_window(
+    sessionmaker: Any,
+) -> None:
+    """Early cancel pays nothing; exactly 12h pays 25 % with no Honour penalty."""
+    # 12h + 1s before the scheduled start: outside the window entirely.
+    employer, _worker, job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="ESCROW", fund=True
+    )
+    await _cancel_job(sessionmaker, job_id, employer, START - FREE_WINDOW - dt.timedelta(seconds=1))
+    assert await _ops(sessionmaker, session_id) == [("REFUND", BASE_AMOUNT)]
+    assert await _honour_rows(sessionmaker, employer, "employer_late_cancel") == []
+    assert await _conserved(sessionmaker, session_id) == (BASE_AMOUNT, 0, BASE_AMOUNT)
+
+    # Exactly at the boundary: 25 % guarantee, no late-cancellation penalty.
+    employer, _worker, job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="ESCROW", fund=True
+    )
+    await _cancel_job(sessionmaker, job_id, employer, START - FREE_WINDOW)
+    assert await _ops(sessionmaker, session_id) == [("REFUND", 30_000), ("RELEASE", 10_000)]
+    assert await _honour_rows(sessionmaker, employer, "employer_late_cancel") == []
+    assert await _conserved(sessionmaker, session_id) == (BASE_AMOUNT, 10_000, 30_000)
+
+    # One second inside the window: same guarantee, plus the existing penalty.
+    employer, _worker, job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="ESCROW", fund=True
+    )
+    await _cancel_job(sessionmaker, job_id, employer, START - FREE_WINDOW + dt.timedelta(seconds=1))
+    assert await _ops(sessionmaker, session_id) == [("REFUND", 30_000), ("RELEASE", 10_000)]
+    assert len(await _honour_rows(sessionmaker, employer, "employer_late_cancel")) == 1
+
+
+async def test_trusted_arrival_without_performed_work_pays_half_the_base_value(
+    sessionmaker: Any,
+) -> None:
+    """Arrival confirmed and zero payable minutes recorded: 50 % guarantee."""
+    employer, _worker, job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="ESCROW", fund=True
+    )
+    await _trusted_arrival(sessionmaker, session_id, at=START)
+    # One performed minute: attendance resolved at once, work barely begun.
+    await _clock_out(sessionmaker, session_id, START + dt.timedelta(minutes=1))
+    await _cancel_job(sessionmaker, job_id, employer, START + dt.timedelta(minutes=2))
+    ops = await _ops(sessionmaker, session_id)
+    assert sum(amount for kind, amount in ops if kind == "RELEASE") == 20_000
+    assert sum(amount for kind, amount in ops if kind == "REFUND") == 20_000
+    assert len([1 for kind, _ in ops if kind == "RELEASE"]) == 2
+    assert await _conserved(sessionmaker, session_id) == (BASE_AMOUNT, 20_000, 20_000)
+    row = await _session_row(sessionmaker, session_id)
+    assert row.worked_minutes == 1
+
+
+async def test_one_earned_hour_is_topped_up_to_the_arrival_guarantee(
+    sessionmaker: Any,
+) -> None:
+    """Earned 10 000 is protected to 20 000: the extra 10 000 is compensation."""
+    employer, _worker, job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="ESCROW", fund=True
+    )
+    await _trusted_arrival(sessionmaker, session_id, at=START)
+    await _clock_out(sessionmaker, session_id, START + dt.timedelta(minutes=60))
+    await _cancel_job(sessionmaker, job_id, employer, START + dt.timedelta(minutes=61))
+    assert await _ops(sessionmaker, session_id) == [
+        ("REFUND", 20_000),
+        ("RELEASE", 10_000),
+        ("RELEASE", 10_000),
+    ]
+    async with UnitOfWork(sessionmaker) as uow:
+        operations = (
+            (
+                await uow.session.execute(
+                    select(PaymentOperation)
+                    .join(EscrowTranche, EscrowTranche.id == PaymentOperation.tranche_id)
+                    .where(EscrowTranche.session_id == session_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    # Two releases prove the earned wage and the top-up are distinct obligations.
+    assert len([1 for op in operations if op.kind == "RELEASE"]) == 2
+    assert await _conserved(sessionmaker, session_id) == (BASE_AMOUNT, 20_000, 20_000)
+
+
+async def test_earned_minutes_at_or_above_the_guarantee_are_never_reduced(
+    sessionmaker: Any,
+) -> None:
+    """3h pays 30 000 (no compensation); 4h pays the full 40 000, refund 0."""
+    for minutes, released, refunded in ((180, 30_000, 10_000), (240, 40_000, 0)):
+        employer, _worker, job_id, session_id = await _seed_hourly(
+            sessionmaker, payment_mode="ESCROW", fund=True
+        )
+        await _trusted_arrival(sessionmaker, session_id, at=START)
+        await _clock_out(sessionmaker, session_id, START + dt.timedelta(minutes=minutes))
+        await _cancel_job(sessionmaker, job_id, employer, START + dt.timedelta(minutes=minutes + 1))
+        ops = await _ops(sessionmaker, session_id)
+        assert sum(amount for kind, amount in ops if kind == "RELEASE") == released
+        assert sum(amount for kind, amount in ops if kind == "REFUND") == refunded
+        assert len([1 for kind, _ in ops if kind == "RELEASE"]) == 1
+        assert await _conserved(sessionmaker, session_id) == (BASE_AMOUNT, released, refunded)
+
+
+async def test_on_the_way_alone_is_not_a_trusted_arrival(sessionmaker: Any) -> None:
+    """A transit signal never qualifies for the 50 % arrival guarantee."""
+    employer, worker, job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="ESCROW", fund=True
+    )
+    async with UnitOfWork(sessionmaker) as uow:
+        await hourly_lifecycle.on_the_way(
+            uow.session,
+            session_id=session_id,
+            actor_id=worker,
+            now=START - dt.timedelta(minutes=20),
+        )
+    await _cancel_job(sessionmaker, job_id, employer, START - dt.timedelta(hours=1))
+    assert await _ops(sessionmaker, session_id) == [("REFUND", 30_000), ("RELEASE", 10_000)]
+
+
+async def test_unresolved_clock_out_holds_the_principal_and_records_evidence(
+    sessionmaker: Any,
+) -> None:
+    """Unresolved attendance: no irreversible refund, guarantee recorded for review."""
+    employer, _worker, job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="ESCROW", fund=True
+    )
+    await _trusted_arrival(sessionmaker, session_id, at=START)
+    result = await _cancel_job(sessionmaker, job_id, employer, START + dt.timedelta(minutes=30))
+    assert len(result["held_for_work_in_progress"]) == 1
+    assert await _ops(sessionmaker, session_id) == []
+    assert await _conserved(sessionmaker, session_id) == (BASE_AMOUNT, 0, 0)
+    row = await _session_row(sessionmaker, session_id)
+    assert row.status == "CLOCKED_IN" and row.clock_out_at is None
+    evidence = await _rows(
+        sessionmaker,
+        select(HourlySessionEvent).where(
+            HourlySessionEvent.session_id == session_id,
+            HourlySessionEvent.reason == "employer_cancel_compensation_hold",
+        ),
+    )
+    assert len(evidence) == 1
+    assert evidence[0].evidence["obligation_paise"] == 20_000
+
+
+async def test_an_existing_partial_payout_is_never_paid_twice(sessionmaker: Any) -> None:
+    """Approval released the wage already: cancellation adds no second release."""
+    employer, _worker, job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="ESCROW", fund=True
+    )
+    await _trusted_arrival(sessionmaker, session_id, at=START)
+    await _clock_out(sessionmaker, session_id, START + dt.timedelta(minutes=60))
+    async with UnitOfWork(sessionmaker) as uow:
+        await hourly_lifecycle.approve(
+            uow.session,
+            session_id=session_id,
+            actor_id=employer,
+            actor_type="employer",
+            now=START + dt.timedelta(minutes=65),
+            settings=_settings(),
+        )
+    before = sorted(str(op.id) for op in await _tranche_ops(sessionmaker, session_id))
+    await _cancel_job(sessionmaker, job_id, employer, START + dt.timedelta(minutes=70))
+    after = sorted(str(op.id) for op in await _tranche_ops(sessionmaker, session_id))
+    assert after == before
+    assert await _conserved(sessionmaker, session_id) == (BASE_AMOUNT, 10_000, 30_000)
+
+
+async def test_additional_work_principal_is_not_consumed_by_the_base_guarantee(
+    sessionmaker: Any,
+) -> None:
+    """The 50 % guarantee is carved from the base principal only."""
+    employer, _worker, job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="ESCROW", fund=True
+    )
+    async with UnitOfWork(sessionmaker) as uow:
+        authorized = await hourly_lifecycle.authorize_additional_work(
+            uow.session,
+            session_id=session_id,
+            actor_id=employer,
+            authorized_minutes=30,
+            reason="Approved extra half hour",
+            now=START - dt.timedelta(minutes=30),
+        )
+    authorization_id = uuid.UUID(str(authorized["authorization_id"]))
+    from tests.integration.test_work_hourly_execution import _fund_authorization
+
+    topup_tranche = await _fund_authorization(sessionmaker, session_id, authorization_id, START)
+    await _trusted_arrival(sessionmaker, session_id, at=START)
+    await _clock_out(sessionmaker, session_id, START + dt.timedelta(minutes=270))
+    await _cancel_job(sessionmaker, job_id, employer, START + dt.timedelta(minutes=271))
+    async with UnitOfWork(sessionmaker) as uow:
+        topup_ops = (
+            (
+                await uow.session.execute(
+                    select(PaymentOperation).where(PaymentOperation.tranche_id == topup_tranche)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        authorization = await uow.session.raw.get_one(
+            HourlyAdditionalWorkAuthorization, authorization_id
+        )
+    assert topup_ops == []  # additional principal untouched by the guarantee
+    assert authorization is not None and authorization.status == "FUNDED"
+    base_ops = await _ops(sessionmaker, session_id)
+    assert sum(amount for kind, amount in base_ops if kind == "RELEASE") == 40_000
+    assert sum(amount for kind, amount in base_ops if kind == "REFUND") == 0
+    assert await _conserved(sessionmaker, session_id) == (BASE_AMOUNT + 5_000, 40_000, 0)
+
+
+async def test_cancellation_replay_and_ordering_never_duplicate_compensation(
+    sessionmaker: Any,
+) -> None:
+    """A second cancellation conflicts; the settled ledger is unchanged."""
+    employer, _worker, job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="ESCROW", fund=True
+    )
+    await _cancel_job(sessionmaker, job_id, employer, START - FREE_WINDOW)
+    settled = await _ops(sessionmaker, session_id)
+    with pytest.raises(Conflict):
+        await _cancel_job(
+            sessionmaker, job_id, employer, START - FREE_WINDOW + dt.timedelta(minutes=1)
+        )
+    assert await _ops(sessionmaker, session_id) == settled
+    assert await _conserved(sessionmaker, session_id) == (BASE_AMOUNT, 10_000, 30_000)
+
+
+async def test_record_only_cancellation_authorizes_the_protected_obligation(
+    sessionmaker: Any,
+) -> None:
+    """RECORD_ONLY: an obligation, never an ESCROW operation or a payment claim."""
+    employer, worker, job_id, session_id = await _seed_hourly(sessionmaker)
+    await _trusted_arrival(sessionmaker, session_id, at=START)
+    await _clock_out(sessionmaker, session_id, START + dt.timedelta(minutes=60))
+    result = await _cancel_job(sessionmaker, job_id, employer, START + dt.timedelta(minutes=61))
+    assert len(result["record_only_obligations"]) == 1
+    async with UnitOfWork(sessionmaker) as uow:
+        record = await uow.session.scalar(
+            select(ExternalPaymentRecord).where(ExternalPaymentRecord.session_id == session_id)
+        )
+        assert record is not None
+        record_id = record.id
+        assert record.agreed_due_paise == 20_000  # max(earned 10 000, guarantee 20 000)
+        assert record.balance_paise == 20_000 and record.state == "OUTSTANDING"
+        assert record.confirmed_total_paise == 0
+        tranches = (
+            (
+                await uow.session.execute(
+                    select(EscrowTranche).where(EscrowTranche.session_id == session_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert tranches == []
+    row = await _session_row(sessionmaker, session_id)
+    assert row.payment_state == "DUE"
+
+    # The declaration path honours the authorized obligation exactly.
+    async with UnitOfWork(sessionmaker) as uow:
+        declared = await pay_service.declare_external_payment(
+            uow.session,
+            actor_id=employer,
+            unit_id=session_id,
+            unit_type="session",
+            body=ExternalDeclarationCreate(
+                amount_paise=20_000, method="CASH", masked_reference="**cash"
+            ),
+            now=START + dt.timedelta(hours=1),
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        await pay_service.respond_external_payment(
+            uow.session,
+            actor_id=worker,
+            declaration_id=uuid.UUID(str(declared["id"])),
+            decision="confirm",
+            now=START + dt.timedelta(hours=2),
+            settings=_settings(),
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        record = await uow.session.raw.get_one(ExternalPaymentRecord, record_id)
+    assert record.state == "SETTLED" and record.balance_paise == 0
+
+
+async def test_record_only_early_cancellation_obliges_nothing(sessionmaker: Any) -> None:
+    """Outside the window, without arrival or work, no obligation is invented."""
+    employer, _worker, job_id, session_id = await _seed_hourly(sessionmaker)
+    result = await _cancel_job(
+        sessionmaker, job_id, employer, START - FREE_WINDOW - dt.timedelta(seconds=1)
+    )
+    assert result["record_only_obligations"] == []
+    assert (
+        await _rows(
+            sessionmaker,
+            select(ExternalPaymentRecord).where(ExternalPaymentRecord.session_id == session_id),
+        )
+        == []
+    )
+
+
+async def test_worker_cancellation_creates_no_employer_guarantee(sessionmaker: Any) -> None:
+    """Worker-initiated cancellation keeps the existing protections only."""
+    employer, worker, job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="ESCROW", fund=True
+    )
+    await _cancel_job(sessionmaker, job_id, worker, START - dt.timedelta(hours=1), worker=True)
+    assert await _ops(sessionmaker, session_id) == [("REFUND", BASE_AMOUNT)]
+    assert len(await _honour_rows(sessionmaker, worker, "worker_cancel")) == 1
+    assert await _honour_rows(sessionmaker, employer, "employer_late_cancel") == []

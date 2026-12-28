@@ -1,5 +1,49 @@
 # Changelog
 
+## Prompt 16 final policy alignment — hourly cancellation guarantee (2026-12-27)
+
+Owner-approved policy D-16-O replaces the undefined hourly compensation basis of
+D-16-J (the hold itself is kept).
+
+- **Employer-cancellation guarantee (D-16-O)** — one engine
+  (`payments/cancellation.py`) now protects `max(earned_base_wage, guarantee)` for
+  an employer-cancelled hourly session, using the frozen booking percentages and
+  the immutable original contracted base session value
+  (`computed_amount_paise`) as reference: nothing beyond 12 h before the start,
+  25 % exactly at 12 h *without* the late-cancellation Honour penalty, 25 % plus
+  the existing penalty inside 12 h, 50 % after a trusted arrival. The guarantee is
+  carved only from the session's own base principal, never from an
+  additional-hour tranche, never beyond captured-and-available capacity, and never
+  re-pays an amount an earlier settlement already released. Earned wages are
+  never refunded or reduced; worker cancellations are unchanged; `ON_THE_WAY` is
+  not a trusted arrival.
+- **Unresolved attendance still holds (D-16-J, amended)** — a clocked-in session
+  without a clock-out keeps its principal and records the applicable guarantee as
+  append-only `hourly_session_events` evidence
+  (`employer_cancel_compensation_hold`, one row per held tranche) instead of
+  issuing an irreversible percentage refund that could destroy a larger earned
+  wage.
+- **RECORD_ONLY obligations** — the same numbers become an authorized
+  `external_payment_records` obligation (session `DUE`, both parties notified,
+  zero ESCROW operations, no claim that money moved). `declare_external_payment`
+  accepts that amount only when the append-only evidence authorizes it and the
+  record matches it exactly; a later approval accepts the wage/obligation
+  mismatch only against the same evidence.
+- **Evidence** — `tests/integration/test_work_hourly_cancellation_policy.py`
+  implements the seven-row §3 matrix (12 h + 1 s, exactly 12 h, 12 h − 1 s,
+  trusted arrival, 1 h / 3 h / 4 h earned) plus additional-work principal
+  protection, existing-payout non-duplication, replay, unresolved clock-out
+  preservation, RECORD_ONLY obligations/declaration and worker cancellation;
+  `tests/integration/test_work_hourly_handlers.py` adds focused hourly handler and
+  stale-claim fence coverage (§4), and `test_work_hourly_concurrency.py` now runs
+  six hourly races on independent PostgreSQL transactions (employer vs employer
+  and worker vs employer cancellation and approval vs cancellation join the three
+  original cases), so every hourly monetary path has direct concurrency evidence.
+- **External launch dependency** — production wage-policy review (labour-law and
+  tax treatment of percentage cancellation compensation) and regulatory review
+  are recorded as blocking ESCROW go-live, not code-completable.
+
+
 ## Prompt 16 acceptance gate — executed evidence and four corrections (2026-12-27)
 
 The final targeted gate re-used the delivered evidence, reproduced the two

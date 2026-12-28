@@ -2327,6 +2327,9 @@ from the held principal and refunds the remainder with `ROUND_HALF_UP`.
 Cancellation before clock-in refunds in full; after clock-out the earned minutes
 pay immediately; after approval the obligation is untouched.
 
+**Superseded in part by D-16-O (owner-approved hourly cancellation policy).** The
+hold itself stands; the "no hourly compensation basis" stance no longer does.
+
 **Undefined compensation basis (owner decision, not invented).** Part M defines
 daily cancellation compensation percentages but no hourly equivalent. Prompt 16
 therefore pays only *recorded* earned time and never a percentage of the funding
@@ -2382,3 +2385,68 @@ explicit `403` role denials (an authenticated party acting in the wrong role).
 **Why.** The hourly read previously answered `403`, which disclosed the existence
 of a session the caller has no relationship with. §7 confidentiality requires the
 daily contract's indistinguishable answer.
+
+## D-16-O — Owner-approved hourly employer-cancellation guarantee (2026-12-27)
+
+**Decision (binding).** An hourly session cancelled by the employer protects the
+greater of the established earned base wage and a *guarantee* derived from the
+frozen booking percentages. The reference is the immutable original contracted
+base session value — accepted hourly rate × maximum contracted minutes, rounded
+`ROUND_HALF_UP` at bootstrap into `hourly_sessions.computed_amount_paise` —
+never bonuses or additional-hour top-ups.
+
+| Moment of employer cancellation | Guarantee | Honour penalty |
+| --- | --- | --- |
+| more than 12 h (`cancel_free_window_hours`) before start | none — principal refunded | none |
+| exactly 12 h before start | 25 % (`cancel_late_comp_pct`) | **none** (boundary equality is not "late") |
+| less than 12 h before start | 25 % | existing `employer_late_cancel` rule |
+| after trusted arrival / commencement | 50 % (`cancel_after_arrival_pct`) | existing rules |
+| after completion | full earned wages, no guarantee | existing rules |
+
+The worker receives `max(earned_base_wage, guarantee)`; the guarantee is carved
+only from the session's own **base** principal (never an additional-work
+tranche), never beyond captured-and-available capacity, and never re-pays an
+amount already released by an earlier settlement. Earned wages are never
+refunded, reduced or replaced; the remainder of the base principal is refunded.
+`ON_THE_WAY` is not a trusted arrival — only the employer/admin clock-in
+confirmation (or a verified in-radius arrival check) is.
+
+**Unresolved attendance.** When the session is clocked in but not clocked out,
+the held-principal rule (D-16-J) still wins: an immediate percentage refund could
+destroy a larger earned wage that is only fixed at clock-out. The guarantee that
+*would* apply is recorded as append-only
+`hourly_session_events` evidence (`employer_cancel_compensation_hold`) with the
+protected amount, and the principal stays reserved for the earned obligation. No
+minute is invented and nothing is force-settled. "Trusted arrival without
+performed work" therefore settles through a resolved clock-out (one recorded
+minute in the §3 regression): 20 000 paid, 20 000 refunded on a 40 000 session.
+
+**RECORD_ONLY.** The same policy is applied as an authorized obligation: the
+cancellation transition writes an `ExternalPaymentRecord` (and the evidence
+event) with `agreed_due_paise = protected`, marks the session `DUE`, and notifies
+both parties. It performs no ESCROW operation and never claims that money moved.
+`declare_external_payment` accepts that amount only when the append-only evidence
+authorizes it and the record matches it exactly, and a later approval accepts the
+dropped-to-the-wage mismatch only against the same evidence.
+
+**Worker cancellations unchanged.** A worker-initiated cancellation keeps exactly
+its existing protections (refund of the principal plus the existing
+`worker_cancel` honour effect); no employer guarantee is created.
+
+**No new engine.** The single settlement loop in
+`app/modules/payments/cancellation.py` implements the policy; the percentages are
+the frozen `terms_snapshot` values (no new configuration key), and daily work-day
+cancellation is untouched.
+
+**External launch dependencies (not code-completable).** This policy is a
+product/commercial decision recorded here for the owner:
+production **wage-policy review** (labour-law treatment of a percentage
+guarantee that is not worked time, tax/GST treatment of cancellation
+compensation, and its interaction with any statutory notice pay) and the
+**regulatory review** of percentage cancellation compensation must be completed
+before ESCROW is enabled live. Until then the guarantee runs only in the mock
+provider and RECORD_ONLY modes used by the test and staging environments.
+
+**Why.** Before this rule the engine paid no hourly cancellation compensation at
+all (Prompt 16 D-16-J left the basis undefined and awaited the owner), so an
+employer could cancel a funded hourly session minutes before the start for free.

@@ -1,9 +1,11 @@
 # Implementation progress
 
-## Prompt 16 — Hourly work execution (active branch, PR #20)
+## Prompt 16 — Hourly work execution (active branch, replacement PR for #20)
 
-Branch `arena/568ec0a0-mokama-v1` (PR #20), based on `main` at
-`833dce1de5df2f92dc797e532ebb2924b54341a7` (merged PR #19, Prompt 15).
+Branch `arena/2572ab00-mokama-v1` (replacement PR for #20, which stays open for
+the owner; the two branches were built in parallel from the same base, so neither
+is an ancestor of the other and the content reconciliation is file-by-file), based
+on `main` at `833dce1de5df2f92dc797e532ebb2924b54341a7` (merged PR #19, Prompt 15).
 Migration `0008_hourly_work_execution` is the sole head: `hourly_sessions`
 `clock_in_confirmed_by` / `no_show_declared_at` / O3A `payable_minutes` / O7A
 `approved_additional_minutes` with `worked_requires_clock_out`,
@@ -12,6 +14,16 @@ Migration `0008_hourly_work_execution` is the sole head: `hourly_sessions`
 `hourly_additional_work_authorizations` + `hourly_attendance_corrections` ledgers
 (runtime SELECT/INSERT/UPDATE, never DELETE). 71 ORM-registered tables; both
 downgrades refuse while their facts exist. Decisions D-16-A..D-16-N.
+
+The Prompt 16 **final policy and delivery alignment** added the owner-approved
+hourly employer-cancellation guarantee (D-16-O): the frozen 25 %/50 % percentages
+applied to the immutable original contracted base session value, protecting
+`max(earned_base_wage, guarantee)`, carved only from the base principal, never
+beyond captured capacity, never re-paying an already released amount, with the
+12 h boundary paying the guarantee but no late-cancellation Honour penalty, the
+unresolved-attendance hold preserved as recorded evidence, and RECORD_ONLY
+obligations without ESCROW operations. Production wage-policy and regulatory
+review of that guarantee is recorded as an external launch dependency.
 
 The Prompt 16 final acceptance gate (§1–§9) added executed HTTP, RECORD_ONLY and
 concurrency evidence and corrected four demonstrated defects (D-16-I daily
@@ -57,19 +69,49 @@ Evidence: `tests/unit/test_hourly_state.py` (23), `tests/integration/test_work_h
 (3, invalid D-1/D-5 assertions corrected), `tests/integration/test_work_hourly_execution.py`
 (24, one or more per audit finding, including a real `mokama_app` restricted-role
 run plus denied UPDATE/DELETE/TRUNCATE, a real claim/fence/complete auto-approval
-cycle, and the zero-due closure of a fully reduced ESCROW session); 50 hourly
-tests in total. Local gates on the final tree: `ruff check` and
-`ruff format --check` clean (345 files), strict `mypy` clean (279 source files),
-`scripts/check_docs.py` (9/9), docker-config validation, CI-workflow structure
-validation and `pip-audit` (no known vulnerabilities) pass; `alembic heads`
-(`0008_hourly_work_execution`) and `alembic check` report no autogenerate drift on
-a schema recreated from scratch. `make ci-tests`: gate 1 integration **749
-passed**, gate 2 unit **609 passed**, gate 3 full suite+coverage **1,359 passed, 0
-failed, 0 skipped**, coverage **88.39%** (85% floor retained). Remote CI on the
-final head `4dd8f5b`: run `52122421542` (pull_request) and run `52122417023`
-(push), five jobs each — lint+types+tests on Python 3.11 and 3.12, dependency
-audit, workflow syntax and webhook async diagnostics — all green. No merge, no
-Prompt 17 work and no real-money movement was enabled.
+cycle, and the zero-due closure of a fully reduced ESCROW session),
+`tests/integration/test_work_hourly_cancellation_policy.py` (12: the seven-row §3
+matrix plus additional-work principal protection, existing-payout non-duplication,
+replay, unresolved clock-out evidence, RECORD_ONLY obligation/declaration and
+worker cancellation), `tests/integration/test_work_hourly_handlers.py` (5: hourly
+no-show reminder/declare, approval reminder, proposal expiry, clock-out timer
+deadlines and the stale-claim fence), and **six** hourly concurrency cases on
+independent PostgreSQL transactions (`test_work_hourly_concurrency.py`: manual
+vs auto approval, clock-out vs cancellation, settlement confirmation, employer vs
+employer cancellation, worker vs employer cancellation, approval vs cancellation).
+Daily suites are never cited as hourly lifecycle evidence.
+
+Local gates on the final tree: `ruff check` and `ruff format --check` clean,
+strict `mypy` clean (284 source files), `scripts/check_docs.py` (9/9),
+docker-config validation, CI-workflow structure validation and `pip-audit` (no
+known vulnerabilities) pass; `alembic heads` (`0008_hourly_work_execution`) and
+`alembic check` report no autogenerate drift on a schema recreated from scratch.
+`make ci-tests`: gate 1 integration **797 passed**, gate 2 unit **609 passed**,
+gate 3 full suite+coverage **1,406 passed, 0 failed, 0 skipped**, coverage
+**85.49%** combined line+branch — **89.19%** statement coverage — over 18,507
+measured statements (85% floor retained).
+
+**Coverage reconciliation (the earlier "88.39% → 85.09%" comparison was a metric
+mismatch).** The two headline numbers were not the same measurement: 88.39% was
+PR #20's *statement* percentage, while 85.09% was this branch's *combined
+line+branch* percentage (the number the 85% floor and `--cov-fail-under` use).
+Re-measured apples-to-apples on this host with the same command, toolchain and
+configuration (`coverage` 7.18.1, `source=["app"]`, `branch=true`,
+`concurrency=["thread","greenlet"]`), PR #20 at `11f608e` (its own suite, 1,359
+tests) reports **84.62% combined / 88.38% statements over 18,307 statements**,
+while this branch reports **85.49% combined / 89.19% statements over 18,507
+statements**. Both metrics are higher here and the missed-statement count fell
+from 2,127 to 2,001 despite +200 measured statements. Per module (combined
+line+branch, PR #20 → this branch): `work/hourly_lifecycle.py` 79.1% → 84.9%,
+`work/handlers.py` 62.4% → 78.9%, `payments/cancellation.py` 84.6% → 90.2%,
+`work/lifecycle.py` 90.0% → 89.9% (the one module that absorbed new code faster
+than tests), `payments/service.py` 78.8% → 80.5%, `payments/settlement.py`
+unchanged at 78.3%. Remaining gaps are concentrated in the daily handlers shared
+with Prompt 15 and in provider-dispatch failure paths that Prompt 21 owns; the
+85% floor, the exclusions and every threshold are unchanged.
+
+No merge, no Prompt 17 work and no real-money movement was enabled; PR #20 stays
+open for the owner and is superseded by this branch's single replacement PR.
 
 ## Prompt 15 — Per-day work execution (active branch)
 
