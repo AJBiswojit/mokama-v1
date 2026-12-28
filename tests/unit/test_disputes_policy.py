@@ -237,3 +237,38 @@ def test_intent_hash_distinguishes_conflicting_replays() -> None:
     same = _intent_hash(_body(split_worker_pct=50), "no_fault")
     different = _intent_hash(_body(split_worker_pct=60), "no_fault")
     assert first == same != different
+
+
+def test_irregular_paise_amounts_round_half_up_once_at_unit_level() -> None:
+    # 101 paise eligible at 50%: HALF_UP worker share 51, employer remainder 50.
+    snapshot = _escrow_snapshot([_tranche(201)], floor_remaining=100, eligible=101, floor=100)
+    _rows, aggregates, _exposure = compute_allocations(snapshot, 50)
+    assert aggregates["worker_new"] == 151
+    assert aggregates["employer"] == 50
+    # A single eligible paise at 50% rounds to the worker (0.5 -> 1 HALF_UP).
+    snapshot = _escrow_snapshot([_tranche(2)], floor_remaining=1, eligible=1, floor=1)
+    _rows, aggregates, _exposure = compute_allocations(snapshot, 50)
+    assert aggregates["worker_new"] == 2
+    assert aggregates["employer"] == 0
+    # Zero eligible principal adjudicates nothing.
+    snapshot = _escrow_snapshot([_tranche(0)], floor_remaining=0, eligible=0, floor=0)
+    rows, aggregates, exposure = compute_allocations(snapshot, 50)
+    assert aggregates["worker_new"] == 0 and aggregates["employer"] == 0
+    assert rows[0]["worker_new_paise"] == 0 and exposure == 0
+
+
+def test_tranche_granularity_cannot_manipulate_rounding() -> None:
+    # The same logical allocation (floor 100, eligible 101 of 201 captured)
+    # split across different tranche shapes conserves identical totals:
+    # rounding happens once on the unit-level eligible amount.
+    def totals(parts: list[int]) -> tuple[int, int]:
+        snapshot = _escrow_snapshot(
+            [_tranche(p) for p in parts], floor_remaining=100, eligible=101, floor=100
+        )
+        _rows, aggregates, _exposure = compute_allocations(snapshot, 50)
+        return aggregates["worker_new"], aggregates["employer"]
+
+    assert totals([201]) == (151, 50)
+    assert totals([60, 141]) == (151, 50)
+    assert totals([67, 67, 67]) == (151, 50)
+    assert totals([1, 1, 1, 198]) == (151, 50)
