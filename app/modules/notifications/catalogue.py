@@ -54,6 +54,7 @@ REQUIRED_TYPES: Final[frozenset[str]] = frozenset(
         "dispute_raised",
         "dispute_response_due",
         "dispute_decided",
+        "dispute_message",
         "hold_expiry_warning",
         "account_approved",
         "account_rejected",

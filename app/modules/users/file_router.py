@@ -10,7 +10,7 @@ from fastapi.responses import Response as RawResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.errors import ValidationFailed
-from app.modules.auth.router import Current
+from app.modules.auth.router import Current, RestrictedCurrent
 from app.modules.users.router import Files
 
 router = APIRouter(tags=["private files"])
@@ -18,7 +18,7 @@ router = APIRouter(tags=["private files"])
 
 class FileIntent(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    purpose: Literal["profile_photo", "id_document", "labour_card", "gst_doc"]
+    purpose: Literal["profile_photo", "id_document", "labour_card", "gst_doc", "dispute_evidence"]
     content_type: Literal["image/jpeg", "image/png", "image/webp", "application/pdf"]
     size_bytes: int = Field(gt=0)
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -26,7 +26,7 @@ class FileIntent(BaseModel):
 
 @router.post("/me/files/presign")
 async def presign(
-    body: FileIntent, principal: Current, files: Files, response: Response
+    body: FileIntent, principal: RestrictedCurrent, files: Files, response: Response
 ) -> dict[str, str]:
     response.headers["Cache-Control"] = "no-store"
     return await files.intent(
@@ -51,7 +51,9 @@ async def local_upload(
 
 
 @router.post("/me/files/{file_id}/complete")
-async def complete(file_id: uuid.UUID, principal: Current, files: Files) -> dict[str, str]:
+async def complete(
+    file_id: uuid.UUID, principal: RestrictedCurrent, files: Files
+) -> dict[str, str]:
     return await files.complete(principal[0].id, file_id)
 
 

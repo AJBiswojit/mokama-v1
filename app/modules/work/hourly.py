@@ -117,7 +117,22 @@ LEGAL_TRANSITIONS: Final[dict[str, frozenset[str]]] = {
     "APPROVED": frozenset({"PAID", "DISPUTED"}),
     "AUTO_APPROVED": frozenset({"PAID", "DISPUTED"}),
     "NO_SHOW": frozenset({"DISPUTED", "CANCELLED"}),
-    "DISPUTED": frozenset({"APPROVED", "AUTO_APPROVED", "PAID", "NO_SHOW", "CANCELLED"}),
+    # Prompt 17: DISPUTED also restores the exact pre-dispute attendance state
+    # recorded at raise time (see disputes.service._restore_unit); PAID stays
+    # reachable only through provider-confirmed settlement, never directly.
+    "DISPUTED": frozenset(
+        {
+            "SCHEDULED",
+            "ON_THE_WAY",
+            "CLOCKED_IN",
+            "CLOCKED_OUT",
+            "APPROVED",
+            "AUTO_APPROVED",
+            "PAID",
+            "NO_SHOW",
+            "CANCELLED",
+        }
+    ),
     "PAID": frozenset(),
     "CANCELLED": frozenset(),
 }

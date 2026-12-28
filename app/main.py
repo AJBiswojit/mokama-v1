@@ -38,6 +38,7 @@ from app.modules.admin_auth.router import router as admin_auth_router
 from app.modules.admin_console.router import router as admin_console_router
 from app.modules.auth.router import router as auth_router
 from app.modules.discovery.router import router as discovery_router
+from app.modules.disputes.router import router as disputes_router
 from app.modules.honour.router import router as honour_router
 from app.modules.jobs.router import router as jobs_router
 from app.modules.notifications.router import router as notifications_router
@@ -211,6 +212,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     app.include_router(notifications_router, prefix="/api/v1")
     app.include_router(payments_router, prefix="/api/v1")
     app.include_router(work_router, prefix="/api/v1")
+    app.include_router(disputes_router, prefix="/api/v1")
     if not settings.is_production:
         app.include_router(mock_payments_router)
 

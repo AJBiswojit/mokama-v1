@@ -1,5 +1,39 @@
 # Implementation progress
 
+## Prompt 17 — Disputes and adjudication (active branch)
+
+Branch `arena/3a7a3498-mokama-v1`, based on `main` at `9f8b7c6` (merged
+Prompt 16). Migration `0009_dispute_adjudication` is the sole head: nullable
+decision/fault provenance on `disputes` with coherence CHECKs, the append-only
+`dispute_allocations` ledger (72 ORM-registered tables), `payment_settled_at`
+on `work_days`/`hourly_sessions` (backfilled only from authoritative CONFIRMED
+operations/declarations), `external_payment_records.waived_paise` with the
+preserved totals equality `confirmed + balance + waived = agreed`, immutability
+triggers on decision facts and append-only tables, and narrowed `mokama_app`
+grants. The downgrade refuses while adjudication facts or waivers exist
+(verified live on the dev database).
+
+Delivery: `app/modules/disputes/` (service/router/handlers/schemas) implements
+raise/freeze with timer arming, party messages and evidence (5 per party,
+60-second audited access), the admin queue/assign/decide surface with
+maker-checker at the manual-release threshold, protected-floor-first
+adjudication arithmetic (unit-level HALF_UP once, sequential tranche fill),
+ESCROW execution through dispute-authorized reserves and RECORD_ONLY waiver
+accounting, multi-tranche settlement aggregation, fault-only Honour,
+SLA/response timers with a daily overdue digest, suspended-account restricted
+access (OD-8) and support masking with evidence denial (OD-9). Decisions
+D-17-A..I. Evidence: 45 new tests (`test_disputes.py` 21,
+`test_disputes_admin.py` 12, `test_disputes_policy.py` 12) covering the
+eligibility matrix, concurrent raise, OD-4 floor arithmetic incl. odd paise,
+Honour/no-stacking, replay idempotency, full-transaction rollback on Honour
+and outbox failure (also closing the Prompt 16 hourly mandatory-outbox
+injection gap), maker-checker and conflict of interest, RECORD_ONLY waiver
+accounting, SLA time-travel, and DB-level immutability as the restricted
+runtime role. Full local gate on the final tree: integration **832 passed**,
+unit **621 passed**, full suite **1453 passed** with coverage **85.17%**
+(85% floor) via `make ci-tests`; two further admin-detail timeline tests were
+added after that run and pass locally (1455 tests total).
+
 ## Prompt 16 — Hourly work execution (active branch, replacement PR for #20)
 
 Branch `arena/2572ab00-mokama-v1` (replacement PR for #20, which stays open for
@@ -758,7 +792,7 @@ Status options: PLANNED / IN_PROGRESS / IMPLEMENTED / SANDBOX_VERIFIED / CI_VERI
 | 14 | Escrow flows (fund, release, refund, compensation, top-up, reconciliation) | MERGED | PR #18 merged into `main` at `924b67bc`. Migration `0006_escrow_lifecycle`; see Prompt 14 section. |
 | 15 | Per-day work execution | IMPLEMENTED | Branch `arena/aae02a25-mokama-v1` (PR pending). Migration `0007_work_execution`; see Prompt 15 section and `docs/WORK_EXECUTION.md`. |
 | 16 | Hourly work execution | IMPLEMENTED | Branch `arena/568ec0a0-mokama-v1` (PR #20). Migration `0008_hourly_work_execution`; see the Prompt 16 section, `docs/WORK_EXECUTION.md` and decisions D-16-A..H. |
-| 17 | Disputes | PLANNED | — |
+| 17 | Disputes | IMPLEMENTED | Branch `arena/3a7a3498-mokama-v1`. Migration `0009_dispute_adjudication`; see the Prompt 17 section above and decisions D-17-A..I. |
 | 18 | Admin console APIs | PLANNED | — |
 | 19 | AI module | PLANNED | — |
 | 20 | Privacy, consent enforcement, data lifecycle | PLANNED | — |

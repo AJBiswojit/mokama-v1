@@ -24,7 +24,7 @@ from app.db.models.payments import ExternalPaymentRecord, FundingOrder, PaymentO
 from app.modules.admin_auth.permissions import PAYMENTS, PAYMENTS_READ
 from app.modules.admin_auth.router import authorized
 from app.modules.admin_auth.service import Principal
-from app.modules.auth.router import Current
+from app.modules.auth.router import Current, RestrictedCurrent
 from app.modules.payments import service
 from app.modules.payments.schemas import (
     ExternalDeclarationCreate,
@@ -308,7 +308,7 @@ async def declare_work_day_payment(
     work_day_id: uuid.UUID,
     body: ExternalDeclarationCreate,
     request: Request,
-    current: Current,
+    current: RestrictedCurrent,
     idempotency_key: Key = None,
 ) -> JSONResponse:
     return await _declare(work_day_id, "work_day", body, request, current, idempotency_key)
@@ -319,7 +319,7 @@ async def declare_session_payment(
     session_id: uuid.UUID,
     body: ExternalDeclarationCreate,
     request: Request,
-    current: Current,
+    current: RestrictedCurrent,
     idempotency_key: Key = None,
 ) -> JSONResponse:
     return await _declare(session_id, "session", body, request, current, idempotency_key)
@@ -329,7 +329,7 @@ async def _respond(
     declaration_id: uuid.UUID,
     decision: str,
     request: Request,
-    current: Current,
+    current: RestrictedCurrent,
     idempotency_key: Key,
 ) -> JSONResponse:
     user_id = _principal(current)
@@ -354,7 +354,7 @@ async def _respond(
 async def confirm_external_payment(
     declaration_id: uuid.UUID,
     request: Request,
-    current: Current,
+    current: RestrictedCurrent,
     idempotency_key: Key = None,
 ) -> JSONResponse:
     return await _respond(declaration_id, "confirm", request, current, idempotency_key)
@@ -364,7 +364,7 @@ async def confirm_external_payment(
 async def contest_external_payment(
     declaration_id: uuid.UUID,
     request: Request,
-    current: Current,
+    current: RestrictedCurrent,
     idempotency_key: Key = None,
 ) -> JSONResponse:
     return await _respond(declaration_id, "contest", request, current, idempotency_key)
@@ -635,7 +635,7 @@ async def admin_retry(
 
 
 @router.get("/me/payments")
-async def payment_history(request: Request, current: Current) -> JSONResponse:
+async def payment_history(request: Request, current: RestrictedCurrent) -> JSONResponse:
     user_id = _principal(current)
     async with UnitOfWork(request.app.state.sessionmaker) as uow:
         operations = (

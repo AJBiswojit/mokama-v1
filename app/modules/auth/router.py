@@ -220,6 +220,22 @@ async def current_user(
 Current = Annotated[tuple[User, AuthSession, list[UserRoleAssignment]], Depends(current_user)]
 
 
+async def current_user_restricted(
+    request: Request, authorization: Annotated[str | None, Header()] = None
+) -> tuple[User, AuthSession, list[UserRoleAssignment]]:
+    """OD-8 restricted authentication: suspended accounts may reach only the
+    narrow dispute/wage routes that opt into this dependency explicitly."""
+    await _enforce_limit(request, "default")
+    if not authorization or not authorization.startswith("Bearer "):
+        raise Unauthorized(details={"reason": "authentication_required"})
+    return await _runtime(request).authenticate_restricted_access(authorization[7:])
+
+
+RestrictedCurrent = Annotated[
+    tuple[User, AuthSession, list[UserRoleAssignment]], Depends(current_user_restricted)
+]
+
+
 def require_active_role(role: str) -> Callable[..., Any]:
     """Reusable router guard; state-changing services must recheck within their UoW."""
 

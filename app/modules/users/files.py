@@ -9,9 +9,9 @@ from typing import Any, Protocol, cast
 from sqlalchemy import select
 
 from app.core.config import StorageBackend
-from app.core.errors import Conflict, NotFound, ServiceUnavailable, ValidationFailed
+from app.core.errors import Conflict, Forbidden, NotFound, ServiceUnavailable, ValidationFailed
 from app.core.uow import UnitOfWork, assert_no_active_transaction
-from app.db.models.identity import File
+from app.db.models.identity import File, User
 from app.db.models.trust_ops import RiskFlag
 from app.modules.users import repository as repo
 from app.modules.users.storage import LocalStorage, Storage, new_key, validate_content
@@ -21,6 +21,21 @@ class Scanner(Protocol):
     async def scan(self, content: bytes) -> tuple[str, str]:
         """Return (clean|rejected, scanner identity); errors must fail closed."""
         ...
+
+
+async def _account(session: Any, user_id: uuid.UUID, *, lock: bool = False) -> User:
+    """Account load for the upload paths.
+
+    Mirrors ``users.repository.account`` but admits an account-level
+    ``suspended`` status so the OD-8 restricted dispute-evidence path works;
+    deleted/rejected accounts and soft-deleted rows still fail. Callers must
+    additionally confine suspended users to the ``dispute_evidence`` purpose.
+    """
+    stmt = select(User).where(User.id == user_id)
+    row = (await session.execute(stmt.with_for_update() if lock else stmt)).scalar_one_or_none()
+    if row is None or row.deleted_at is not None or row.status in {"deleted", "rejected"}:
+        raise Forbidden(details={"reason": "account_unavailable"})
+    return cast(User, row)
 
 
 class FileService:
@@ -51,7 +66,14 @@ class FileService:
     ) -> dict[str, str]:
         import datetime as dt
 
-        allowed = {"profile_photo", "id_document", "labour_card", "gst_doc", "recovery_evidence"}
+        allowed = {
+            "profile_photo",
+            "id_document",
+            "labour_card",
+            "gst_doc",
+            "recovery_evidence",
+            "dispute_evidence",
+        }
         if (purpose == "recovery_evidence") != (recovery_request_id is not None):
             raise ValidationFailed(details={"reason": "recovery_scope_required"})
         if self.settings.app_env.value == "prod" and self.scanner is None:
@@ -70,12 +92,14 @@ class FileService:
             or any(c not in "0123456789abcdef" for c in checksum)
         ):
             raise ValidationFailed(details={"reason": "invalid_file_metadata"})
-        if purpose == "profile_photo" and content_type == "application/pdf":
+        if purpose in {"profile_photo", "dispute_evidence"} and content_type == "application/pdf":
             raise ValidationFailed(details={"reason": "invalid_photo_type"})
         now = self.clock.now()
         staging, final = new_key("staging"), new_key("final")
         async with UnitOfWork(self.sessions) as uow:
-            await repo.account(uow.session, user_id, lock=True)
+            account_row = await _account(uow.session, user_id, lock=True)
+            if account_row.status == "suspended" and purpose != "dispute_evidence":
+                raise Forbidden(details={"reason": "restricted_access_purpose"})
             row = File(
                 owner_user_id=user_id,
                 purpose=purpose,
@@ -159,12 +183,18 @@ class FileService:
         # Read and scan outside the DB transaction; an upload can be replaced
         # until the immutable final object is created. Only that final copy is trusted.
         async with UnitOfWork(self.sessions) as uow:
-            await repo.account(uow.session, user_id)
+            account_row = await _account(uow.session, user_id)
             row = (
                 await uow.session.execute(
                     select(File).where(File.id == file_id, File.owner_user_id == user_id)
                 )
             ).scalar_one_or_none()
+            if (
+                account_row.status == "suspended"
+                and row is not None
+                and row.purpose != "dispute_evidence"
+            ):
+                raise Forbidden(details={"reason": "restricted_access_purpose"})
             if (
                 row is None
                 or row.purpose != (purpose or row.purpose)
@@ -205,7 +235,7 @@ class FileService:
             raise ServiceUnavailable(details={"reason": "scanner_unavailable"})
         if status == "rejected":
             async with UnitOfWork(self.sessions) as uow:
-                await repo.account(uow.session, user_id, lock=True)
+                await _account(uow.session, user_id, lock=True)
                 row = (
                     await uow.session.execute(
                         select(File)
@@ -232,7 +262,7 @@ class FileService:
             if prior != content:
                 raise Conflict(details={"reason": "final_object_conflict"}) from None
         async with UnitOfWork(self.sessions) as uow:
-            await repo.account(uow.session, user_id, lock=True)
+            await _account(uow.session, user_id, lock=True)
             row = (
                 await uow.session.execute(
                     select(File)

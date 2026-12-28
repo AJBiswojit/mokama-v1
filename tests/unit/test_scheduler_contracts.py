@@ -286,7 +286,10 @@ def test_alias_policy_aliases_are_never_separately_executable() -> None:
     entity. Never both executable."""
     from app.modules.scheduler.manifest import ALIAS_TO_CANONICAL
 
-    assert ALIAS_TO_CANONICAL == {"HOURLY_CLOCK_OUT_REMINDER": "SESSION_REMINDER"}
+    assert ALIAS_TO_CANONICAL == {
+        "HOURLY_CLOCK_OUT_REMINDER": "SESSION_REMINDER",
+        "DISPUTE_DUE_REMINDER": "DISPUTE_RESPONSE_DUE",  # Prompt 17 retired alias
+    }
     registry_types = set(production_registry().action_types())
     for alias, canonical in ALIAS_TO_CANONICAL.items():
         assert alias in BY_TYPE and canonical in BY_TYPE

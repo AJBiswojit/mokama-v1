@@ -280,6 +280,27 @@ class AuthService:
     async def authenticate_access(
         self, token: str
     ) -> tuple[User, AuthSession, list[UserRoleAssignment]]:
+        return await self._authenticate_access(token, suspended_ok=False)
+
+    async def authenticate_restricted_access(
+        self, token: str
+    ) -> tuple[User, AuthSession, list[UserRoleAssignment]]:
+        """Prompt 17 OD-8 restricted access for suspended accounts.
+
+        Identical session, expiry, revocation and deletion checks to
+        :meth:`authenticate_access`; the *only* relaxation is that an
+        account-level ``suspended`` status does not by itself reject. A
+        suspended user must still be phone-verified, so the restricted path
+        never bypasses verification, revocation, expiry or row locks. This
+        entry point is wired only into the narrow dispute/wage routes;
+        booking, discovery, matching and work activation keep using
+        :meth:`authenticate_access` unchanged.
+        """
+        return await self._authenticate_access(token, suspended_ok=True)
+
+    async def _authenticate_access(
+        self, token: str, *, suspended_ok: bool
+    ) -> tuple[User, AuthSession, list[UserRoleAssignment]]:
         claims = decode_access(self.settings, token, now=self._now())
         async with UnitOfWork(self.sessionmaker) as uow:
             session = (
@@ -302,7 +323,9 @@ class AuthService:
                 or session.rotated_at is not None
                 or session.expires_at <= self._now()
                 or user.deleted_at is not None
-                or user.status in {"suspended", "deleted", "rejected"}
+                or user.status in {"deleted", "rejected"}
+                or (user.status == "suspended" and not suspended_ok)
+                or (user.status == "suspended" and user.phone_verified_at is None)
             ):
                 raise _invalid_credentials()
             roles = list(

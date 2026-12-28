@@ -249,3 +249,14 @@ routing minimum (`user_id`) only — no minutes, wage, or location. The deprecat
 `HOURLY_CLOCK_OUT_REMINDER` alias has no event type, no template and no handler.
 No-show, approval-reminder, wage-proposal and external-payment messages reuse the
 existing Prompt 15 types and localized templates unchanged.
+
+## Prompt 17 — dispute notices
+
+Prompt 17 maps dispute lifecycle events onto the existing catalogue:
+`dispute_raised` (counterparty), `dispute_response_due` (counterparty at
++24 h without a response), `dispute_message` (each new party message/evidence
+item; the one new REQUIRED template, en/hi/or), and `dispute_decided` (both
+parties). SLA/digest admin alerts reuse the audited `dispute.admin_alert`
+identity (`new_dispute`, `sla_24h`, `sla_48h`, `sla_72h_overdue`,
+`overdue_digest`, `assigned`) rather than notification rows. Catalogue counts:
+48 required types, 54 total.

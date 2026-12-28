@@ -333,6 +333,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "dispute open, response not yet filed",
         "mark response overdue",
         "dispute_response_due notification; dispute audit",
+        readiness="implemented",
     ),
     _business(
         "DISPUTE_SLA_24H",
@@ -342,6 +343,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "dispute unresolved",
         "admin reminder",
         "dispute_sla_24h admin alert; audit",
+        readiness="implemented",
     ),
     _business(
         "DISPUTE_SLA_48H",
@@ -351,6 +353,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "dispute unresolved",
         "overdue flag, admin reminder",
         "dispute_sla_48h admin alert; audit",
+        readiness="implemented",
     ),
     _business(
         "DISPUTE_SLA_72H",
@@ -360,6 +363,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "dispute unresolved",
         "escalate",
         "dispute_overdue admin alert; audit",
+        readiness="implemented",
     ),
     _business(
         "HOLD_EXPIRY_WARNING",
@@ -569,6 +573,7 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "overdue digest to admins; truncates only after durable digest proof",
         "dispute_overdue admin alert; audit",
         prerequisites="dispute overdue and unresolved",
+        readiness="implemented",
     ),
     _business(
         "EXTERNAL_PAYMENT_REMINDER",
@@ -698,10 +703,12 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "admin alert + audit",
     ),
     _business(
-        # DISPUTE_DUE_REMINDER was legacy-declared for owner prompt 12, but a
-        # dispute timer is a Prompt 17 concern and its identity overlaps the
-        # unresolved DISPUTE_RESPONSE_DUE name. Prompt 12 does not implement or
-        # activate it; the owner is corrected here rather than left misleading.
+        # RETIRED (Prompt 17, OD-11): DISPUTE_DUE_REMINDER was a legacy
+        # duplicate identity for the Prompt 17 response-due timer. It is now
+        # a manifest-only ALIAS of DISPUTE_RESPONSE_DUE (see
+        # ALIAS_TO_CANONICAL): it can never be scheduled or registered, so no
+        # duplicate timers can exist. Any pre-existing rows keep their stored
+        # action type untouched (compatible history, never executed).
         "DISPUTE_DUE_REMINDER",
         "17",
         "dispute",
@@ -880,6 +887,9 @@ IMPLEMENTED: frozenset[str] = frozenset(
 #: re-confirmed by the owning prompt before either name is activated.
 ALIAS_TO_CANONICAL: dict[str, str] = {
     "HOURLY_CLOCK_OUT_REMINDER": "SESSION_REMINDER",
+    # Prompt 17 OD-11: the retired duplicate dispute reminder identity. The
+    # single canonical timer is DISPUTE_RESPONSE_DUE.
+    "DISPUTE_DUE_REMINDER": "DISPUTE_RESPONSE_DUE",
 }
 
 

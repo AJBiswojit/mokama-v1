@@ -72,6 +72,9 @@ class WorkDay(UUIDPrimaryKey, Timestamped, Base):
     agreed_wage_paise: Mapped[int] = mapped_column(BigInteger, nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False, server_default="SCHEDULED")
     payment_state: Mapped[str] = mapped_column(String(32), nullable=False, server_default="NOT_DUE")
+    #: Authoritative final-settlement instant (Prompt 17 complaint window);
+    #: written once by the settlement mirror, never derived from updated_at.
+    payment_settled_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     worker_arrived_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     arrival_confirmed_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     arrival_confirmed_by: Mapped[str | None] = mapped_column(String(16), nullable=True)
@@ -161,6 +164,9 @@ class HourlySession(UUIDPrimaryKey, Timestamped, Base):
     scheduled_end_at: Mapped[dt.datetime] = mapped_column(nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False, server_default="SCHEDULED")
     payment_state: Mapped[str] = mapped_column(String(32), nullable=False, server_default="NOT_DUE")
+    #: Authoritative final-settlement instant (Prompt 17 complaint window);
+    #: written once by the settlement mirror, never derived from updated_at.
+    payment_settled_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     on_the_way_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     clock_in_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     clock_in_confirmed_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)

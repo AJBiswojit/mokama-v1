@@ -6,6 +6,7 @@ import datetime as dt
 import uuid
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     ForeignKey,
@@ -77,6 +78,41 @@ class Dispute(UUIDPrimaryKey, Timestamped, Base):
             "(decision = 'SPLIT' AND split_worker_pct IS NOT NULL) OR "
             "(decision IS DISTINCT FROM 'SPLIT' AND split_worker_pct IS NULL)",
             name="split_pct_matches_decision",
+        ),
+        CheckConstraint(
+            "fault_finding IS NULL OR fault_finding IN ('fault', 'no_fault')",
+            name="fault_finding_valid",
+        ),
+        CheckConstraint(
+            "(fault_attributed_to_user_id IS NULL OR fault_finding = 'fault') AND "
+            "(fault_finding IS DISTINCT FROM 'fault' "
+            "OR fault_attributed_to_user_id IS NOT NULL) AND "
+            "(fault_finding IS DISTINCT FROM 'no_fault' OR fault_attributed_to_user_id IS NULL)",
+            name="fault_coherence",
+        ),
+        CheckConstraint(
+            "fault_attributed_to_user_id IS NULL "
+            "OR fault_attributed_to_user_id IN (raised_by, against_user_id)",
+            name="fault_attributed_to_party",
+        ),
+        CheckConstraint(
+            "decision IS DISTINCT FROM 'NEUTRAL' OR fault_attributed_to_user_id IS NULL",
+            name="neutral_never_attributes_fault",
+        ),
+        CheckConstraint(
+            "neutral_worker_pct IS NULL OR neutral_worker_pct BETWEEN 0 AND 100",
+            name="neutral_pct_range",
+        ),
+        CheckConstraint(
+            "neutral_worker_pct IS NULL OR decision = 'NEUTRAL'",
+            name="neutral_pct_matches_decision",
+        ),
+        CheckConstraint(
+            "(eligible_adjudicable_paise IS NULL OR eligible_adjudicable_paise >= 0) AND "
+            "(worker_allocation_paise IS NULL OR worker_allocation_paise >= 0) AND "
+            "(employer_allocation_paise IS NULL OR employer_allocation_paise >= 0) AND "
+            "(outstanding_paise IS NULL OR outstanding_paise >= 0)",
+            name="decision_amounts_nonnegative",
         ),
         CheckConstraint(
             "response_due_at IS NULL OR response_due_at >= created_at",
@@ -175,6 +211,21 @@ class Dispute(UUIDPrimaryKey, Timestamped, Base):
     )
     pre_dispute_state: Mapped[str | None] = mapped_column(String(40), nullable=True)
     resolution_deadline: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    #: First valid counterparty response instant (OD-12); NULL until then.
+    responded_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    #: Explicit adjudicated fault finding; NULL only on historical rows that
+    #: predate Prompt 17, where the finding is honestly unknown (OD-3).
+    fault_finding: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    fault_attributed_to_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+    )
+    evidence_assessment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    neutral_worker_pct: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    decision_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    eligible_adjudicable_paise: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    worker_allocation_paise: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    employer_allocation_paise: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    outstanding_paise: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
 
 class DisputeMessage(UUIDPrimaryKey, CreatedAt, Base):
@@ -212,4 +263,88 @@ class DisputeEvidence(UUIDPrimaryKey, CreatedAt, Base):
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
-__all__ = ["Dispute", "DisputeEvidence", "DisputeMessage"]
+class DisputeAllocation(UUIDPrimaryKey, Timestamped, Base):
+    """Immutable per-tranche financial provenance of one adjudication (OD-5).
+
+    One row per adjudicated tranche (ESCROW) or one row per RECORD_ONLY
+    decision. Amounts are the decision-time snapshot; settlement progress
+    evolves independently on payment operations and never rewrites this row.
+    """
+
+    __tablename__ = "dispute_allocations"
+    __table_args__ = (
+        CheckConstraint("basis IN ('ESCROW', 'RECORD_ONLY')", name="basis_valid"),
+        CheckConstraint(
+            "(basis = 'ESCROW' AND tranche_id IS NOT NULL AND external_record_id IS NULL) OR "
+            "(basis = 'RECORD_ONLY' AND tranche_id IS NULL)",
+            name="basis_matches_target",
+        ),
+        CheckConstraint(
+            "gross_entitlement_paise >= 0 AND captured_paise >= 0 "
+            "AND confirmed_worker_paise >= 0 AND committed_worker_paise >= 0 "
+            "AND confirmed_employer_paise >= 0 AND committed_employer_paise >= 0 "
+            "AND available_paise >= 0 AND protected_paise >= 0 AND eligible_paise >= 0 "
+            "AND worker_new_paise >= 0 AND employer_refund_paise >= 0 "
+            "AND outstanding_paise >= 0",
+            name="amounts_nonnegative",
+        ),
+        CheckConstraint(
+            "worker_new_paise + employer_refund_paise = protected_paise + eligible_paise",
+            name="allocation_conserves",
+        ),
+        CheckConstraint(
+            "protected_paise + eligible_paise <= available_paise OR basis = 'RECORD_ONLY'",
+            name="allocation_within_available",
+        ),
+        Index(
+            "uq_dispute_allocations_tranche",
+            "dispute_id",
+            "tranche_id",
+            unique=True,
+            postgresql_where=text("tranche_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_dispute_allocations_record_only",
+            "dispute_id",
+            unique=True,
+            postgresql_where=text("basis = 'RECORD_ONLY'"),
+        ),
+        Index("ix_dispute_allocations_dispute", "dispute_id"),
+        Index("ix_dispute_allocations_tranche", "tranche_id"),
+    )
+
+    dispute_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("disputes.id", ondelete="RESTRICT"), nullable=False
+    )
+    tranche_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("escrow_tranches.id", ondelete="RESTRICT"), nullable=True
+    )
+    external_record_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("external_payment_records.id", ondelete="RESTRICT"), nullable=True
+    )
+    basis: Mapped[str] = mapped_column(String(16), nullable=False)
+    gross_entitlement_paise: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    captured_paise: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+    confirmed_worker_paise: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default="0"
+    )
+    committed_worker_paise: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default="0"
+    )
+    confirmed_employer_paise: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default="0"
+    )
+    committed_employer_paise: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default="0"
+    )
+    available_paise: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+    protected_paise: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+    eligible_paise: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+    worker_new_paise: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+    employer_refund_paise: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default="0"
+    )
+    outstanding_paise: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+
+
+__all__ = ["Dispute", "DisputeAllocation", "DisputeEvidence", "DisputeMessage"]

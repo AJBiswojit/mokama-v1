@@ -36,7 +36,7 @@ logger = get_logger(__name__)
 
 #: Prompt 01 remains the ancestor; Prompt 02 owns the current linear head.
 PROMPT_01_REVISION = "0001_idempotency_keys"
-HEAD_REVISION = "0008_hourly_work_execution"
+HEAD_REVISION = "0009_dispute_adjudication"
 #: Prompt 01 alone owns this infrastructure table. Prompt 02 extends, never recreates it.
 PROMPT_01_TABLES = {"idempotency_keys", "alembic_version"}
 
@@ -430,7 +430,7 @@ def test_scratch_table_detection_separates_leaks_from_schema() -> None:
 def test_prompt_02_extends_prompt_01_without_recreating_its_table(alembic_target: str) -> None:
     """Prompt 01's revision/table ownership stays stable as Prompt 02 advances."""
     assert PROMPT_01_REVISION == "0001_idempotency_keys"
-    assert HEAD_REVISION == "0008_hourly_work_execution"
+    assert HEAD_REVISION == "0009_dispute_adjudication"
     assert "0006_auth_sessions" in _output(_alembic("history", database_url=alembic_target))
     assert {"idempotency_keys", "alembic_version"} == PROMPT_01_TABLES
 
@@ -1816,6 +1816,14 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
         for table in payment_identity_tables
         for privilege in ("UPDATE", "DELETE")
     }
+    # Prompt 17: dispute facts are immutable at the grant layer too — the
+    # runtime keeps only the enumerated lifecycle columns on disputes and
+    # append-only INSERT/SELECT on messages, evidence and allocations.
+    expected_removed |= {
+        (table, privilege)
+        for table in ("disputes", "dispute_messages", "dispute_evidence")
+        for privilege in ("UPDATE", "DELETE")
+    }
     assert removed == expected_removed, sorted(removed ^ expected_removed)
     assert added == {("recovery_evidence", p) for p in ("SELECT", "INSERT", "UPDATE", "DELETE")} | {
         # Prompt 11's append-only interest history carries the same runtime
@@ -1827,6 +1835,10 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
         # row in place (UPDATE) but deletion is never granted.
         ("work_finish_requests", p)
         for p in ("SELECT", "INSERT", "UPDATE")
+    } | {
+        # Prompt 17's append-only allocation ledger: read and insert only.
+        ("dispute_allocations", p)
+        for p in ("SELECT", "INSERT")
     } | {
         # Prompt 16's two new ledgers are lifecycle records: table-level
         # SELECT/INSERT only, with UPDATE granted per *mutable* column so an
@@ -1841,8 +1853,8 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
         for p in ("SELECT", "INSERT")
     }, (
         "only recovery evidence, interest history, immutable payment attempts, "
-        "the Prompt 15 finish ledger and the Prompt 16 hourly ledgers get new "
-        "runtime privileges"
+        "the Prompt 15 finish ledger, the Prompt 16 hourly ledgers and the "
+        "Prompt 17 allocation ledger get new runtime privileges"
     )
     assert after_downgrade == before, "downgrade must restore the 0004 grants exactly"
     assert not {priv for _, priv in at_head if priv == "TRUNCATE"}
@@ -1855,6 +1867,7 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
             "work_finish_requests",
             "hourly_additional_work_authorizations",
             "hourly_attendance_corrections",
+            "dispute_allocations",
         }
     ), "existing table reads must be unchanged by 0005/0006"
 

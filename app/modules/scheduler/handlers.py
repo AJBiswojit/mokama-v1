@@ -793,6 +793,30 @@ def production_registry() -> HandlerRegistry:
             )
         )
 
+    from app.modules.disputes.handlers import (
+        dispute_overdue_digest,
+        dispute_response_due,
+        dispute_sla_24h,
+        dispute_sla_48h,
+        dispute_sla_72h,
+    )
+
+    for action_type, handler in {
+        "DISPUTE_RESPONSE_DUE": dispute_response_due,
+        "DISPUTE_SLA_24H": dispute_sla_24h,
+        "DISPUTE_SLA_48H": dispute_sla_48h,
+        "DISPUTE_SLA_72H": dispute_sla_72h,
+        "DISPUTE_OVERDUE_DIGEST": dispute_overdue_digest,
+    }.items():
+        registry.register(
+            Handler(
+                action_type=action_type,
+                mode=HandlerMode.TRANSACTIONAL,
+                run=handler,
+                description="Prompt 17 dispute SLA timers",
+            )
+        )
+
     from app.modules.scheduler.manifest import ALIAS_TO_CANONICAL
 
     registered = registry.action_types()

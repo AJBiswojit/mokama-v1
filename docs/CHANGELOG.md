@@ -1,5 +1,30 @@
 # Changelog
 
+## Prompt 17 — Disputes and adjudication (2026-12-28)
+
+Migration `0009_dispute_adjudication` (sole head, 72 ORM tables): decision and
+fault provenance columns with coherence CHECKs on `disputes`, append-only
+`dispute_allocations`, `payment_settled_at` on work days/hourly sessions,
+`external_payment_records.waived_paise` (totals equality preserved),
+immutability triggers, narrowed runtime grants, guarded downgrade.
+
+- **Raise/freeze** — financial disputes freeze uncommitted tranches, move the
+  unit to `DISPUTED` and cancel `AUTO_APPROVE`; fully committed or settled
+  units are contested via complaints inside the 72 h post-settlement window.
+  Concurrent raises by both parties produce exactly one dispute.
+- **Adjudication** — protected earned floor first (never split), unit-level
+  HALF_UP rounding, sequential multi-tranche fill, explicit fault with
+  fault-only Honour, intent-hash decision idempotency, maker-checker at the
+  manual-release threshold, conflict-of-interest exclusion (party or linked
+  admin). ESCROW executes via dispute-authorized reserves; RECORD_ONLY
+  waivers move balance to `waived_paise` and record the outstanding obligation.
+- **Timers & access** — response-due/SLA 24/48/72 h and the daily overdue
+  digest implemented in the scheduler; silence alerts but never decides.
+  Suspended accounts get a confined dispute surface; support is masked and
+  denied evidence (60-second audited URLs for parties/moderators+).
+- **Evidence** — 45 new tests across service, admin/timer and pure-policy
+  suites, plus the Prompt 16 hourly mandatory-outbox rollback proof.
+
 ## Prompt 16 final policy alignment — hourly cancellation guarantee (2026-12-27)
 
 Owner-approved policy D-16-O replaces the undefined hourly compensation basis of

@@ -635,6 +635,10 @@ async def respond_external_payment(
     if unit is not None and unit.payment_state != "WAIVED_BY_VALID_DECISION":
         if decision == "confirm":
             unit.payment_state = "SETTLED" if record.state == "SETTLED" else "PARTIALLY_PAID"
+            if record.state == "SETTLED" and unit.payment_settled_at is None:
+                # Prompt 17: authoritative settlement anchor for the
+                # post-settlement complaint window (worker-confirmed receipt).
+                unit.payment_settled_at = now
         else:
             unit.payment_state = "CONTESTED"
         unit.updated_at = now
