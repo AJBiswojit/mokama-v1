@@ -3217,3 +3217,252 @@ async def test_recovery_complaint_never_moves_the_unit(
         assert day.status == "PAID"
         assert day.payment_state == "SETTLED"
     assert await _timers_by_type(sessionmaker, day_id) == {}
+
+
+# ---------------------------------------------------------------------------
+# §14 fault injection and the restricted runtime.
+# test_decision_rolls_back_fully_on_honour_failure (test_disputes.py) injects
+# at the Honour step; here injection brackets it (settlement reserve first,
+# scheduler cancel last) with full-state rollback assertions plus a
+# successful retry, and the legitimate lifecycle runs end-to-end under the
+# real mokama_app role.
+# ---------------------------------------------------------------------------
+
+
+async def _assert_decision_rolled_back(
+    sessionmaker: Any, *, dispute_id: uuid.UUID, day_id: uuid.UUID, tranche_id: uuid.UUID
+) -> None:
+    dispute = await _dispute_row(sessionmaker, dispute_id)
+    assert dispute.status == "OPEN"
+    assert dispute.decision is None
+    assert dispute.decided_at is None
+    assert dispute.decision_hash is None
+    async with UnitOfWork(sessionmaker) as uow:
+        assert (
+            await uow.session.scalar(
+                select(DisputeAllocation).where(DisputeAllocation.dispute_id == dispute_id)
+            )
+            is None
+        )
+        assert (
+            await uow.session.scalar(
+                select(PaymentOperation).where(PaymentOperation.tranche_id == tranche_id)
+            )
+            is None
+        )
+        day = await uow.session.raw.get_one(WorkDay, day_id)
+        assert day.status == "DISPUTED"  # restore rolled back with the decision
+        tranche = await uow.session.raw.get_one(EscrowTranche, tranche_id)
+        assert tranche.status == "ON_HOLD_DISPUTE"  # freeze intact, reserve rolled back
+        resolved_events = list(
+            (
+                await uow.session.execute(
+                    select(WorkDayEvent).where(
+                        WorkDayEvent.event_key == f"dispute:resolved:{dispute_id}"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert resolved_events == []
+        decided_audits = list(
+            (
+                await uow.session.execute(
+                    select(AuditLog).where(AuditLog.action == "dispute.decided")
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert decided_audits == []
+    assert await _honour_events(sessionmaker) == []
+    timers = await _timers_by_type(sessionmaker, dispute_id)
+    assert timers["DISPUTE_SLA_24H"][0].status == "pending"  # timer cancel rolled back
+
+
+async def test_decision_rolls_back_on_reserve_failure_then_retry_succeeds(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, monkeypatch: Any
+) -> None:
+    ids = await _od4_booking(sessionmaker, frozen_clock)
+    admin = await _admin(sessionmaker)
+    view = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0])
+    dispute_id = uuid.UUID(view["id"])
+    body = _decide_body(
+        decision="FAVOUR_WORKER",
+        split_worker_pct=None,
+        fault_attributed_to_user_id=ids["employer"],
+    )
+
+    async def boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("settlement reserve unavailable")
+
+    monkeypatch.setattr("app.modules.payments.settlement.reserve", boom)
+    with pytest.raises(RuntimeError, match="settlement reserve unavailable"):
+        await _decide(sessionmaker, frozen_clock, dispute_id, admin, body)
+    monkeypatch.undo()
+    await _assert_decision_rolled_back(
+        sessionmaker,
+        dispute_id=dispute_id,
+        day_id=ids["days"][0],
+        tranche_id=ids["tranches"][0],
+    )
+    assert await _scores(sessionmaker, ids["worker"], ids["employer"]) == (50, 50)
+
+    # The identical decision then executes exactly once.
+    result = await _decide(sessionmaker, frozen_clock, dispute_id, admin, body)
+    assert result["worker_allocation_paise"] == 100_000
+    assert await _scores(sessionmaker, ids["worker"], ids["employer"]) == (52, 45)
+    async with UnitOfWork(sessionmaker) as uow:
+        day = await uow.session.raw.get_one(WorkDay, ids["days"][0])
+        assert day.status == "WORK_FINISHED"
+    timers = await _timers_by_type(sessionmaker, dispute_id)
+    assert timers["DISPUTE_SLA_24H"][0].status == "cancelled"
+
+
+async def test_decision_rolls_back_on_late_timer_cancel_failure(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, monkeypatch: Any
+) -> None:
+    # Injection AFTER honour application (the timer-cancel loop is the last
+    # mutating step): even the Honour events must roll back with the decision.
+    ids = await _od4_booking(sessionmaker, frozen_clock)
+    admin = await _admin(sessionmaker)
+    view = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0])
+    dispute_id = uuid.UUID(view["id"])
+    body = _decide_body(
+        decision="FAVOUR_WORKER",
+        split_worker_pct=None,
+        fault_attributed_to_user_id=ids["employer"],
+    )
+
+    async def boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("scheduler unavailable")
+
+    monkeypatch.setattr("app.modules.scheduler.service.cancel", boom)
+    with pytest.raises(RuntimeError, match="scheduler unavailable"):
+        await _decide(sessionmaker, frozen_clock, dispute_id, admin, body)
+    monkeypatch.undo()
+    await _assert_decision_rolled_back(
+        sessionmaker,
+        dispute_id=dispute_id,
+        day_id=ids["days"][0],
+        tranche_id=ids["tranches"][0],
+    )
+    assert await _scores(sessionmaker, ids["worker"], ids["employer"]) == (50, 50)
+
+    result = await _decide(sessionmaker, frozen_clock, dispute_id, admin, body)
+    assert result["worker_allocation_paise"] == 100_000
+    assert await _scores(sessionmaker, ids["worker"], ids["employer"]) == (52, 45)
+    assert len(await _honour_events(sessionmaker)) == 2
+
+
+async def test_dispute_lifecycle_runs_as_restricted_runtime_role(
+    sessionmaker: Any,
+    truncate_tables: None,
+    frozen_clock: Any,
+    test_settings: Any,
+    test_database_url: str,
+    tmp_path: Any,
+) -> None:
+    """§14: raise -> respond/evidence -> decide -> provider confirmation ->
+    SETTLED, every write authenticated as the real ``mokama_app`` role."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from tests.integration.test_escrow_lifecycle import event, publish
+    from tests.integration.test_honour_merge_gate import _runtime_engine
+
+    ids = await daily_booking(sessionmaker, frozen_clock)
+    admin = await _admin(sessionmaker)
+    file_row = _file_row(ids["worker"], "runtime-life-0")
+    async with UnitOfWork(sessionmaker) as uow:
+        uow.session.raw.add(file_row)
+    settings = settings_for(test_settings, tmp_path)
+
+    owner, runtime, password = await _runtime_engine(test_database_url)
+    runtime_sessions = async_sessionmaker(runtime, expire_on_commit=False, autoflush=False)
+    try:
+        async with UnitOfWork(runtime_sessions) as uow:
+            assert await uow.session.scalar(text("SELECT current_user")) == "mokama_app"
+
+        view = await _raise(
+            runtime_sessions, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0]
+        )
+        dispute_id = uuid.UUID(view["id"])
+        async with UnitOfWork(runtime_sessions) as uow:
+            await disputes.add_message(
+                uow.session,
+                dispute_id,
+                author_id=ids["employer"],
+                author_type="employer",
+                body="Employer statement under runtime role.",
+                now=frozen_clock.now(),
+            )
+            await disputes.attach_evidence(
+                uow.session,
+                dispute_id,
+                actor_id=ids["worker"],
+                file_id=file_row.id,
+                note="runtime evidence",
+                now=frozen_clock.now(),
+                production=False,
+            )
+        result = await _decide(
+            runtime_sessions,
+            frozen_clock,
+            dispute_id,
+            admin,
+            _decide_body(
+                decision="FAVOUR_WORKER",
+                split_worker_pct=None,
+                fault_attributed_to_user_id=ids["employer"],
+            ),
+        )
+        assert result["worker_allocation_paise"] == 60_000
+        assert result["employer_allocation_paise"] == 0
+
+        await publish(runtime_sessions, settings, frozen_clock)
+        async with UnitOfWork(runtime_sessions) as uow:
+            ops = list(
+                (
+                    await uow.session.execute(
+                        select(PaymentOperation).where(
+                            PaymentOperation.tranche_id == ids["tranches"][0],
+                            PaymentOperation.status == "SUBMITTED",
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert [(op.kind, op.requested_amount_paise) for op in ops] == [("RELEASE", 60_000)]
+        for operation in ops:
+            await event(
+                runtime_sessions,
+                settings,
+                frozen_clock,
+                kind="release.settled",
+                operation_key=operation.operation_key,
+                provider_reference=operation.provider_reference,
+                amount_paise=operation.requested_amount_paise,
+            )
+        await publish(runtime_sessions, settings, frozen_clock)
+    finally:
+        async with owner.begin() as connection:
+            command = await connection.scalar(
+                text("SELECT format('ALTER ROLE mokama_app PASSWORD %L', CAST(:password AS text))"),
+                {"password": None},
+            )
+            await connection.execute(text(command))
+        await runtime.dispose()
+        await owner.dispose()
+        del password
+
+    dispute = await _dispute_row(sessionmaker, dispute_id)
+    assert dispute.status == "RESOLVED"
+    assert dispute.settlement_status == "SETTLED"
+    async with UnitOfWork(sessionmaker) as uow:
+        day = await uow.session.raw.get_one(WorkDay, ids["days"][0])
+        assert day.status == "SCHEDULED"  # exact pre-dispute state restored
+        assert day.payment_state == "SETTLED"
+        assert day.payment_settled_at is not None
+    assert await _scores(sessionmaker, ids["worker"], ids["employer"]) == (52, 45)
