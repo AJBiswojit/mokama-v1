@@ -28,7 +28,7 @@ from app.db.models.trust_ops import (
     OutboxEvent,
     ScheduledAction,
 )
-from app.db.models.work import HourlySession, WorkDay
+from app.db.models.work import HourlySession, HourlySessionEvent, WorkDay, WorkDayEvent
 from app.main import create_app
 from app.modules.admin_auth.credentials import HashSlots
 from app.modules.admin_auth.service import AdminAuth
@@ -63,7 +63,7 @@ from tests.integration.test_disputes import (
     daily_booking,
     hourly_booking,
 )
-from tests.integration.test_disputes_admin import _audit_rows, _run_handler
+from tests.integration.test_disputes_admin import _audit_rows, _record_obligation, _run_handler
 from tests.integration.test_escrow_lifecycle import settings_for
 from tests.integration.test_honour_engine import add_assignment, add_workday
 from tests.integration.test_scheduler_runtime_permissions import _FakeRedis
@@ -2920,3 +2920,300 @@ async def test_outbox_publisher_localizes_dispute_events_per_recipient(
             )
         )
     assert count == len(expected)
+
+
+# ---------------------------------------------------------------------------
+# §13 work-state recovery (D-17-G). test_no_deadline_extension_on_recovery
+# (test_disputes.py) already proves daily WORK_FINISHED + AUTO_APPROVE
+# generation-2 re-arm at the original anchor. Here: all three approval
+# timers, the APPROVED exact-restore with no re-arm (daily + hourly),
+# hourly CLOCKED_OUT recovery, RECORD_ONLY recovery, complaint neutrality.
+# ---------------------------------------------------------------------------
+
+
+async def _schedule_approval_timers(
+    sessionmaker: Any, unit_id: uuid.UUID, anchor: dt.datetime
+) -> None:
+    async with UnitOfWork(sessionmaker) as uow:
+        for action_type, offset in (
+            ("APPROVAL_REMINDER_12H", dt.timedelta(hours=12)),
+            ("APPROVAL_REMINDER_22H", dt.timedelta(hours=22)),
+            ("AUTO_APPROVE", dt.timedelta(hours=24)),
+        ):
+            await scheduler_service.schedule(
+                uow.session,
+                action_type=action_type,
+                entity_type="work_unit",
+                entity_id=unit_id,
+                run_at=anchor + offset,
+            )
+
+
+async def _timers_by_type(sessionmaker: Any, unit_id: uuid.UUID) -> dict[str, list[Any]]:
+    async with UnitOfWork(sessionmaker) as uow:
+        rows = list(
+            (
+                await uow.session.execute(
+                    select(ScheduledAction).where(ScheduledAction.entity_id == unit_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    by_type: dict[str, list[Any]] = {}
+    for row in rows:
+        by_type.setdefault(row.action_type, []).append(row)
+    return by_type
+
+
+def _pending(rows: list[Any]) -> list[Any]:
+    return [row for row in rows if row.status == "pending"]
+
+
+async def test_recovery_daily_work_finished_rearms_all_timers_at_original_anchors(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids = await daily_booking(
+        sessionmaker,
+        frozen_clock,
+        day_status="WORK_FINISHED",
+        payment_state="DUE",
+    )
+    day_id = ids["days"][0]
+    async with UnitOfWork(sessionmaker) as uow:
+        finished = (await uow.session.raw.get_one(WorkDay, day_id)).work_finished_at
+    assert finished is not None
+    await _schedule_approval_timers(sessionmaker, day_id, finished)
+    admin = await _admin(sessionmaker)
+
+    frozen_clock.set(finished + dt.timedelta(hours=1))
+    view = await _raise(sessionmaker, frozen_clock, actor=ids["employer"], unit_id=day_id)
+    dispute_id = uuid.UUID(view["id"])
+    dispute = await _dispute_row(sessionmaker, dispute_id)
+    assert dispute.pre_dispute_state == "WORK_FINISHED"
+    timers = await _timers_by_type(sessionmaker, day_id)
+    assert timers["AUTO_APPROVE"][0].status == "cancelled"  # freeze cancels auto-approve
+    assert [row.status for row in timers["APPROVAL_REMINDER_12H"]] == ["pending"]
+
+    # Decision lands after every original deadline: recovery restores the
+    # exact state and re-arms at the ORIGINAL anchors — no fresh window.
+    frozen_clock.set(finished + dt.timedelta(hours=30))
+    await _decide(sessionmaker, frozen_clock, dispute_id, admin, _decide_body())
+    async with UnitOfWork(sessionmaker) as uow:
+        day = await uow.session.raw.get_one(WorkDay, day_id)
+        assert day.status == "WORK_FINISHED"
+        event = (
+            await uow.session.execute(
+                select(WorkDayEvent).where(
+                    WorkDayEvent.event_key == f"dispute:resolved:{dispute_id}"
+                )
+            )
+        ).scalar_one()
+        assert (event.before_status, event.after_status) == ("DISPUTED", "WORK_FINISHED")
+    timers = await _timers_by_type(sessionmaker, day_id)
+    for action_type, offset in (
+        ("APPROVAL_REMINDER_12H", dt.timedelta(hours=12)),
+        ("APPROVAL_REMINDER_22H", dt.timedelta(hours=22)),
+    ):
+        pending = _pending(timers[action_type])
+        assert len(pending) == 1
+        assert pending[0].generation == 1  # never cancelled: the same row survives
+        assert pending[0].run_at == finished + offset
+    auto_pending = _pending(timers["AUTO_APPROVE"])
+    assert len(auto_pending) == 1
+    assert auto_pending[0].generation == 2
+    assert auto_pending[0].run_at == finished + dt.timedelta(hours=24)
+
+
+async def test_recovery_daily_approved_restores_exactly_without_rearm(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids = await daily_booking(
+        sessionmaker,
+        frozen_clock,
+        day_status="APPROVED",
+        payment_state="DUE",
+    )
+    day_id = ids["days"][0]
+    async with UnitOfWork(sessionmaker) as uow:
+        finished = (await uow.session.raw.get_one(WorkDay, day_id)).work_finished_at
+    assert finished is not None
+    await _schedule_approval_timers(sessionmaker, day_id, finished)
+    admin = await _admin(sessionmaker)
+    view = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=day_id)
+    dispute_id = uuid.UUID(view["id"])
+    assert (await _dispute_row(sessionmaker, dispute_id)).pre_dispute_state == "APPROVED"
+    await _decide(sessionmaker, frozen_clock, dispute_id, admin, _decide_body())
+    async with UnitOfWork(sessionmaker) as uow:
+        day = await uow.session.raw.get_one(WorkDay, day_id)
+        assert day.status == "APPROVED"  # exact pre-dispute state, not WORK_FINISHED
+    timers = await _timers_by_type(sessionmaker, day_id)
+    # APPROVED is past the approval window: nothing is re-armed.
+    assert _pending(timers["AUTO_APPROVE"]) == []
+    assert timers["AUTO_APPROVE"][0].status == "cancelled"
+
+
+async def test_recovery_hourly_clocked_out_rearms_at_clock_out_anchor(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids = await hourly_booking(sessionmaker, frozen_clock, status="CLOCKED_OUT")
+    session_id = ids["session"]
+    async with UnitOfWork(sessionmaker) as uow:
+        clocked_out = (await uow.session.raw.get_one(HourlySession, session_id)).clock_out_at
+    assert clocked_out is not None
+    await _schedule_approval_timers(sessionmaker, session_id, clocked_out)
+    admin = await _admin(sessionmaker)
+    view = await _raise(
+        sessionmaker,
+        frozen_clock,
+        actor=ids["worker"],
+        unit_type="session",
+        unit_id=session_id,
+    )
+    dispute_id = uuid.UUID(view["id"])
+    dispute = await _dispute_row(sessionmaker, dispute_id)
+    assert dispute.pre_dispute_state == "CLOCKED_OUT"
+    async with UnitOfWork(sessionmaker) as uow:
+        session_row = await uow.session.raw.get_one(HourlySession, session_id)
+        assert session_row.status == "DISPUTED"
+
+    # Decide five hours after clock-out: before the reminder deadlines, so
+    # recovery must keep their original anchors and re-arm only AUTO_APPROVE
+    # (cancelled at freeze) as generation 2 at clock_out + 24h.
+    frozen_clock.set(clocked_out + dt.timedelta(hours=5))
+    await _decide(sessionmaker, frozen_clock, dispute_id, admin, _decide_body())
+    async with UnitOfWork(sessionmaker) as uow:
+        session_row = await uow.session.raw.get_one(HourlySession, session_id)
+        assert session_row.status == "CLOCKED_OUT"
+        event = (
+            await uow.session.execute(
+                select(HourlySessionEvent).where(
+                    HourlySessionEvent.event_key
+                    == f"hourly:{session_id}:dispute_resolved:{dispute_id}"
+                )
+            )
+        ).scalar_one_or_none()
+        assert event is not None
+        assert (event.before_status, event.after_status) == ("DISPUTED", "CLOCKED_OUT")
+    timers = await _timers_by_type(sessionmaker, session_id)
+    auto_pending = _pending(timers["AUTO_APPROVE"])
+    assert len(auto_pending) == 1
+    assert auto_pending[0].generation == 2
+    assert auto_pending[0].run_at == clocked_out + dt.timedelta(hours=24)
+    for action_type, offset in (
+        ("APPROVAL_REMINDER_12H", dt.timedelta(hours=12)),
+        ("APPROVAL_REMINDER_22H", dt.timedelta(hours=22)),
+    ):
+        pending = _pending(timers[action_type])
+        assert len(pending) == 1
+        assert pending[0].generation == 1
+        assert pending[0].run_at == clocked_out + offset
+
+
+async def test_recovery_hourly_approved_restores_exactly_without_rearm(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids = await hourly_booking(sessionmaker, frozen_clock, status="APPROVED")
+    session_id = ids["session"]
+    async with UnitOfWork(sessionmaker) as uow:
+        clocked_out = (await uow.session.raw.get_one(HourlySession, session_id)).clock_out_at
+    assert clocked_out is not None
+    await _schedule_approval_timers(sessionmaker, session_id, clocked_out)
+    admin = await _admin(sessionmaker)
+    view = await _raise(
+        sessionmaker,
+        frozen_clock,
+        actor=ids["worker"],
+        unit_type="session",
+        unit_id=session_id,
+    )
+    dispute_id = uuid.UUID(view["id"])
+    assert (await _dispute_row(sessionmaker, dispute_id)).pre_dispute_state == "APPROVED"
+    await _decide(sessionmaker, frozen_clock, dispute_id, admin, _decide_body())
+    async with UnitOfWork(sessionmaker) as uow:
+        session_row = await uow.session.raw.get_one(HourlySession, session_id)
+        assert session_row.status == "APPROVED"
+    timers = await _timers_by_type(sessionmaker, session_id)
+    assert _pending(timers["AUTO_APPROVE"]) == []
+    assert timers["AUTO_APPROVE"][0].status == "cancelled"
+
+
+async def test_recovery_record_only_work_finished_restores_and_rearms(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids = await daily_booking(
+        sessionmaker,
+        frozen_clock,
+        mode="RECORD_ONLY",
+        wage=60_000,
+        day_status="WORK_FINISHED",
+        payment_state="DUE",
+    )
+    day_id = ids["days"][0]
+    record_id = await _record_obligation(sessionmaker, ids, agreed=60_000)
+    async with UnitOfWork(sessionmaker) as uow:
+        finished = (await uow.session.raw.get_one(WorkDay, day_id)).work_finished_at
+    assert finished is not None
+    await _schedule_approval_timers(sessionmaker, day_id, finished)
+    admin = await _admin(sessionmaker)
+    view = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=day_id)
+    dispute_id = uuid.UUID(view["id"])
+    assert (await _dispute_row(sessionmaker, dispute_id)).pre_dispute_state == "WORK_FINISHED"
+
+    frozen_clock.set(finished + dt.timedelta(hours=30))
+    await _decide(sessionmaker, frozen_clock, dispute_id, admin, _decide_body())
+    async with UnitOfWork(sessionmaker) as uow:
+        day = await uow.session.raw.get_one(WorkDay, day_id)
+        assert day.status == "WORK_FINISHED"
+        record = await uow.session.raw.get_one(ExternalPaymentRecord, record_id)
+        assert record.balance_paise == 60_000  # floor case: nothing waived or paid
+    timers = await _timers_by_type(sessionmaker, day_id)
+    auto_pending = _pending(timers["AUTO_APPROVE"])
+    assert len(auto_pending) == 1
+    assert auto_pending[0].generation == 2
+    assert auto_pending[0].run_at == finished + dt.timedelta(hours=24)
+
+
+async def test_recovery_complaint_never_moves_the_unit(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids = await daily_booking(
+        sessionmaker,
+        frozen_clock,
+        day_status="PAID",
+        payment_state="SETTLED",
+    )
+    day_id = ids["days"][0]
+    async with UnitOfWork(sessionmaker) as uow:
+        day = await uow.session.raw.get_one(WorkDay, day_id)
+        day.payment_settled_at = NOW - dt.timedelta(hours=2)
+    admin = await _admin(sessionmaker)
+    view = await _raise(
+        sessionmaker,
+        frozen_clock,
+        actor=ids["worker"],
+        unit_id=day_id,
+        kind="COMPLAINT",
+    )
+    dispute_id = uuid.UUID(view["id"])
+    dispute = await _dispute_row(sessionmaker, dispute_id)
+    assert dispute.pre_dispute_state is None  # complaints never freeze the unit
+    async with UnitOfWork(sessionmaker) as uow:
+        day = await uow.session.raw.get_one(WorkDay, day_id)
+        assert day.status == "PAID"
+    await _decide(
+        sessionmaker,
+        frozen_clock,
+        dispute_id,
+        admin,
+        _decide_body(
+            decision="FAVOUR_EMPLOYER",
+            split_worker_pct=None,
+            fault_attributed_to_user_id=ids["worker"],
+        ),
+    )
+    async with UnitOfWork(sessionmaker) as uow:
+        day = await uow.session.raw.get_one(WorkDay, day_id)
+        assert day.status == "PAID"
+        assert day.payment_state == "SETTLED"
+    assert await _timers_by_type(sessionmaker, day_id) == {}
