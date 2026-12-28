@@ -1925,6 +1925,7 @@ def _decision_payload(
     rows: list[dict[str, Any]],
     aggregates: dict[str, int],
     exposure: int,
+    evidence_count: int | None = None,
 ) -> dict[str, Any]:
     return {
         "decision": body.decision,
@@ -1942,6 +1943,10 @@ def _decision_payload(
         "employer_paise": aggregates["employer"],
         "outstanding_paise": aggregates["outstanding"],
         "exposure_paise": exposure,
+        # The checker approves this exact evidence inventory; a material
+        # evidence change after proposal makes execution stale, exactly like
+        # a financial-fact change (decision_facts_changed).
+        "evidence_count": evidence_count,
         "allocations": [
             {
                 "tranche_id": str(r["tranche_id"]) if r["tranche_id"] else None,
@@ -1954,6 +1959,15 @@ def _decision_payload(
             for r in rows
         ],
     }
+
+
+async def _evidence_count(session: TransactionSession, dispute_id: uuid.UUID) -> int:
+    total = await session.scalar(
+        select(func.count())
+        .select_from(DisputeEvidence)
+        .where(DisputeEvidence.dispute_id == dispute_id)
+    )
+    return int(total or 0)
 
 
 def _coi_blocked(admin: AdminUser | None, dispute: Dispute) -> bool:
@@ -2033,7 +2047,14 @@ async def decide(
         rows, aggregates, exposure = compute_allocations(
             snapshot, decision_worker_pct(body.decision, body)
         )
-    payload = _decision_payload(body, fault_finding, rows, aggregates, exposure)
+    payload = _decision_payload(
+        body,
+        fault_finding,
+        rows,
+        aggregates,
+        exposure,
+        evidence_count=await _evidence_count(session, dispute.id),
+    )
     threshold = await _setting_int(settings, "MANUAL_RELEASE_APPROVAL_THRESHOLD_PAISE", 500000)
     cumulative = await _cumulative_exposure(session, assignment.id, now)
     approval = approvals.propose(
@@ -2265,8 +2286,12 @@ async def execute_decision(
         rows,
         aggregates,
         cast(int, payload.get("exposure_paise", 0)),
+        evidence_count=await _evidence_count(session, dispute.id),
     )
-    if fresh["allocations"] != payload.get("allocations") or (
+    if (
+        fresh["evidence_count"] != payload.get("evidence_count")
+        or fresh["allocations"] != payload.get("allocations")
+    ) or (
         fresh["eligible_paise"],
         fresh["worker_new_paise"],
         fresh["employer_paise"],

@@ -12,9 +12,10 @@ import uuid
 from typing import Any
 
 import pytest
-from app.core.errors import Conflict
+from app.core.errors import Conflict, Forbidden
 from app.core.uow import UnitOfWork
 from app.db.models.disputes import Dispute, DisputeAllocation
+from app.db.models.identity import AdminUser, File
 from app.db.models.jobs import BookingAssignment
 from app.db.models.payments import EscrowTranche, ExternalPaymentRecord, PaymentOperation
 from app.db.models.work import HourlySession, WorkDay
@@ -30,6 +31,7 @@ from tests.integration.test_disputes import (
     _confirm_all,
     _decide,
     _decide_body,
+    _dispute_row,
     _raise,
     daily_booking,
     hourly_booking,
@@ -909,3 +911,420 @@ async def test_entitlement_above_captured_records_retrievable_shortfall(
             .all()
         )
         assert [(o.kind, o.requested_amount_paise) for o in ops] == [("RELEASE", 60_000)]
+
+
+# ---------------------------------------------------------------------------
+# §8 maker-checker thresholds, cumulative exposure, checker lifecycle,
+# stale-fact execution guards, disabled/support admin refusals.
+# ---------------------------------------------------------------------------
+
+
+async def _large_booking(sessionmaker: Any, frozen_clock: Any, capture: int) -> dict[str, Any]:
+    return await daily_booking(
+        sessionmaker,
+        frozen_clock,
+        wage=60_000,
+        capture=capture,
+        day_status="WORK_FINISHED",
+        payment_state="DUE",
+    )
+
+
+async def test_threshold_minus_one_paise_executes_without_checker(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids = await _large_booking(sessionmaker, frozen_clock, capture=499_999)
+    moderator = await _admin(sessionmaker)
+    view = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0])
+    result = await _decide(
+        sessionmaker, frozen_clock, uuid.UUID(view["id"]), moderator, _decide_body()
+    )
+    assert result["state"] == "executed"
+    # eligible 439999 at 50%: HALF_UP worker share 220000, employer 219999.
+    assert result["worker_allocation_paise"] == 280_000
+    assert result["employer_allocation_paise"] == 219_999
+
+
+async def test_threshold_exact_and_plus_one_require_checker(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    for capture in (500_000, 500_001):
+        ids = await _large_booking(sessionmaker, frozen_clock, capture=capture)
+        moderator = await _admin(sessionmaker)
+        maker = await _admin(sessionmaker, role="super_admin")
+        view = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0])
+        with pytest.raises(Forbidden) as exc:
+            await _decide(
+                sessionmaker, frozen_clock, uuid.UUID(view["id"]), moderator, _decide_body()
+            )
+        assert exc.value.details["reason"] == "threshold_requires_super_admin"
+        proposed = await _decide(
+            sessionmaker, frozen_clock, uuid.UUID(view["id"]), maker, _decide_body()
+        )
+        assert proposed["state"] == "pending_checker"
+        assert proposed["exposure_paise"] == capture
+
+
+async def test_cumulative_exposure_blocks_sequential_splitting(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids = await daily_booking(
+        sessionmaker,
+        frozen_clock,
+        wage=60_000,
+        capture=300_000,
+        day_status="WORK_FINISHED",
+        payment_state="DUE",
+        days=2,
+    )
+    moderator = await _admin(sessionmaker)
+    maker = await _admin(sessionmaker, role="super_admin")
+    first = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0])
+    executed = await _decide(
+        sessionmaker, frozen_clock, uuid.UUID(first["id"]), moderator, _decide_body()
+    )
+    assert executed["state"] == "executed"  # 300000 alone is below threshold
+    second = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][1])
+    # 300000 (executed) + 300000 (this) crosses 500000 cumulatively.
+    with pytest.raises(Forbidden) as exc:
+        await _decide(
+            sessionmaker, frozen_clock, uuid.UUID(second["id"]), moderator, _decide_body()
+        )
+    assert exc.value.details["reason"] == "threshold_requires_super_admin"
+    proposed = await _decide(
+        sessionmaker, frozen_clock, uuid.UUID(second["id"]), maker, _decide_body()
+    )
+    assert proposed["state"] == "pending_checker"
+    assert proposed["exposure_paise"] == 300_000
+
+
+async def test_checker_rejection_changes_nothing_and_case_continues(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids = await _large_booking(sessionmaker, frozen_clock, capture=660_000)
+    maker = await _admin(sessionmaker, role="super_admin")
+    checker = await _admin(sessionmaker, role="super_admin")
+    checker2 = await _admin(sessionmaker, role="super_admin")
+    view = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0])
+    dispute_id = uuid.UUID(view["id"])
+    proposed = await _decide(sessionmaker, frozen_clock, dispute_id, maker, _decide_body())
+    approval_id = uuid.UUID(proposed["approval_id"])
+    async with UnitOfWork(sessionmaker) as uow:
+        rejected = await disputes.check_decision(
+            uow.session,
+            dispute_id,
+            approval_id,
+            actor_id=checker,
+            accept=False,
+            now=frozen_clock.now(),
+        )
+    assert rejected["state"] == "rejected"
+    dispute = await _dispute_row(sessionmaker, dispute_id)
+    assert dispute.decision is None and dispute.status == "OPEN"
+    async with UnitOfWork(sessionmaker) as uow:
+        assert (
+            await uow.session.scalar(
+                select(PaymentOperation.id).where(PaymentOperation.tranche_id == ids["tranches"][0])
+            )
+            is None
+        )  # rejection reserved nothing
+    # The case continues: a fresh proposal can be checked and executed once.
+    proposed2 = await _decide(sessionmaker, frozen_clock, dispute_id, maker, _decide_body())
+    assert proposed2["state"] == "pending_checker"
+    approval2 = uuid.UUID(proposed2["approval_id"])
+    assert approval2 != approval_id
+    async with UnitOfWork(sessionmaker) as uow:
+        await disputes.check_decision(
+            uow.session,
+            dispute_id,
+            approval2,
+            actor_id=checker2,
+            accept=True,
+            now=frozen_clock.now(),
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        executed = await disputes.execute_decision(
+            uow.session,
+            dispute_id,
+            approval2,
+            actor_id=checker2,
+            now=frozen_clock.now(),
+            settings=_settings(),
+        )
+    assert executed["worker_allocation_paise"] == 360_000
+    async with UnitOfWork(sessionmaker) as uow:
+        ops = list(
+            (
+                await uow.session.execute(
+                    select(PaymentOperation).where(
+                        PaymentOperation.tranche_id == ids["tranches"][0]
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert sorted((o.kind, o.requested_amount_paise) for o in ops) == [
+            ("REFUND", 300_000),
+            ("RELEASE", 360_000),
+        ]
+
+
+async def test_checker_approval_expires_at_thirty_minutes(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids = await _large_booking(sessionmaker, frozen_clock, capture=660_000)
+    maker = await _admin(sessionmaker, role="super_admin")
+    checker = await _admin(sessionmaker, role="super_admin")
+    view = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0])
+    dispute_id = uuid.UUID(view["id"])
+    proposed = await _decide(sessionmaker, frozen_clock, dispute_id, maker, _decide_body())
+    approval_id = uuid.UUID(proposed["approval_id"])
+    frozen_clock.set(NOW + dt.timedelta(minutes=30))
+    async with UnitOfWork(sessionmaker) as uow:
+        with pytest.raises(Conflict):
+            await disputes.check_decision(
+                uow.session,
+                dispute_id,
+                approval_id,
+                actor_id=checker,
+                accept=True,
+                now=frozen_clock.now(),
+            )
+    dispute = await _dispute_row(sessionmaker, dispute_id)
+    assert dispute.decision is None  # expiry released nothing, decided nothing
+
+
+async def _check_and_execute(
+    sessionmaker: Any, frozen_clock: Any, dispute_id: Any, approval_id: Any, checker: uuid.UUID
+) -> dict[str, Any]:
+    async with UnitOfWork(sessionmaker) as uow:
+        await disputes.check_decision(
+            uow.session,
+            dispute_id,
+            approval_id,
+            actor_id=checker,
+            accept=True,
+            now=frozen_clock.now(),
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        executed: dict[str, Any] = await disputes.execute_decision(
+            uow.session,
+            dispute_id,
+            approval_id,
+            actor_id=checker,
+            now=frozen_clock.now(),
+            settings=_settings(),
+        )
+    return executed
+
+
+async def test_evidence_change_after_proposal_blocks_execution(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids = await _large_booking(sessionmaker, frozen_clock, capture=660_000)
+    maker = await _admin(sessionmaker, role="super_admin")
+    checker = await _admin(sessionmaker, role="super_admin")
+    view = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0])
+    dispute_id = uuid.UUID(view["id"])
+    proposed = await _decide(sessionmaker, frozen_clock, dispute_id, maker, _decide_body())
+    approval_id = uuid.UUID(proposed["approval_id"])
+    # Material evidence arrives after proposal, before check/execute.
+    file_row = File(
+        id=uuid.uuid4(),
+        owner_user_id=ids["worker"],
+        purpose="dispute_evidence",
+        storage_key="final/dispute-evidence-new",
+        content_type="image/png",
+        size_bytes=10,
+        sha256="c" * 64,
+        scanned_status="clean",
+        scan_sha256="c" * 64,
+        is_private=True,
+    )
+    async with UnitOfWork(sessionmaker) as uow:
+        uow.session.raw.add(file_row)
+        await uow.session.flush()
+        await disputes.attach_evidence(
+            uow.session,
+            dispute_id,
+            actor_id=ids["worker"],
+            file_id=file_row.id,
+            note="new attendance photo",
+            now=frozen_clock.now(),
+            production=False,
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        await disputes.check_decision(
+            uow.session,
+            dispute_id,
+            approval_id,
+            actor_id=checker,
+            accept=True,
+            now=frozen_clock.now(),
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        with pytest.raises(Conflict) as exc:
+            await disputes.execute_decision(
+                uow.session,
+                dispute_id,
+                approval_id,
+                actor_id=checker,
+                now=frozen_clock.now(),
+                settings=_settings(),
+            )
+    assert exc.value.details["reason"] == "decision_facts_changed"
+    async with UnitOfWork(sessionmaker) as uow:
+        assert (
+            await uow.session.scalar(
+                select(PaymentOperation.id).where(PaymentOperation.tranche_id == ids["tranches"][0])
+            )
+            is None
+        )
+    # Re-proposal binds the new inventory and executes exactly once.
+    reproposed = await _decide(sessionmaker, frozen_clock, dispute_id, maker, _decide_body())
+    assert reproposed["state"] == "pending_checker"
+    executed = await _check_and_execute(
+        sessionmaker, frozen_clock, dispute_id, uuid.UUID(reproposed["approval_id"]), checker
+    )
+    assert executed["worker_allocation_paise"] == 360_000
+
+
+async def test_financial_change_after_proposal_blocks_execution(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """§8: an external confirmation between check and execute stales the deal.
+
+    RECORD_ONLY obligation 1000000 (D-16-O guarantee over a 2000000 base at
+    rate 500000/h) crosses the threshold alone. After proposal and checker
+    approval, a 100000 external confirmation lands through the supported
+    declaration path; execution recomputes different facts and refuses.
+    """
+    employer, worker, job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="RECORD_ONLY", rate=500_000
+    )
+    await _trusted_arrival(sessionmaker, session_id, at=START)
+    await _clock_out(sessionmaker, session_id, START + dt.timedelta(minutes=72))
+    cancel_now = START + dt.timedelta(minutes=73)
+    await _cancel_job(sessionmaker, job_id, employer, cancel_now)
+    record = await _record_of(sessionmaker, session_id)
+    assert record.agreed_due_paise == 1_000_000
+    async with UnitOfWork(sessionmaker) as uow:
+        stored = await uow.session.raw.get_one(ExternalPaymentRecord, record.id)
+        stored.created_at = cancel_now
+
+    frozen_clock.set(cancel_now + dt.timedelta(hours=72))
+    maker = await _admin(sessionmaker, role="super_admin")
+    checker = await _admin(sessionmaker, role="super_admin")
+    view = await _raise(
+        sessionmaker,
+        frozen_clock,
+        actor=worker,
+        unit_type="session",
+        unit_id=session_id,
+    )
+    dispute_id = uuid.UUID(view["id"])
+    proposed = await _decide(sessionmaker, frozen_clock, dispute_id, maker, _decide_body())
+    assert proposed["state"] == "pending_checker"
+    assert proposed["exposure_paise"] == 1_000_000
+    approval_id = uuid.UUID(proposed["approval_id"])
+    async with UnitOfWork(sessionmaker) as uow:
+        await disputes.check_decision(
+            uow.session,
+            dispute_id,
+            approval_id,
+            actor_id=checker,
+            accept=True,
+            now=frozen_clock.now(),
+        )
+
+    # Material financial change after approval: 100000 confirmed externally.
+    async with UnitOfWork(sessionmaker) as uow:
+        declared = await pay_service.declare_external_payment(
+            uow.session,
+            actor_id=employer,
+            unit_id=session_id,
+            unit_type="session",
+            body=ExternalDeclarationCreate(
+                amount_paise=100_000, method="CASH", masked_reference="**cash"
+            ),
+            now=cancel_now + dt.timedelta(hours=80),
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        await pay_service.respond_external_payment(
+            uow.session,
+            actor_id=worker,
+            declaration_id=uuid.UUID(str(declared["id"])),
+            decision="confirm",
+            now=cancel_now + dt.timedelta(hours=81),
+            settings=_settings(),
+        )
+    record = await _record_of(sessionmaker, session_id)
+    assert record.confirmed_total_paise == 100_000 and record.balance_paise == 900_000
+
+    async with UnitOfWork(sessionmaker) as uow:
+        with pytest.raises(Conflict) as exc:
+            await disputes.execute_decision(
+                uow.session,
+                dispute_id,
+                approval_id,
+                actor_id=checker,
+                now=frozen_clock.now(),
+                settings=_settings(),
+            )
+    assert exc.value.details["reason"] == "decision_facts_changed"
+    dispute = await _dispute_row(sessionmaker, dispute_id)
+    assert dispute.decision is None
+    record = await _record_of(sessionmaker, session_id)
+    assert record.balance_paise == 900_000 and record.waived_paise == 0
+
+    # Re-proposal on the new facts executes the corrected amounts once.
+    reproposed = await _decide(sessionmaker, frozen_clock, dispute_id, maker, _decide_body())
+    executed = await _check_and_execute(
+        sessionmaker, frozen_clock, dispute_id, uuid.UUID(reproposed["approval_id"]), checker
+    )
+    assert executed["worker_allocation_paise"] == 900_000
+    assert executed["employer_allocation_paise"] == 0
+
+
+async def _set_admin_status(sessionmaker: Any, admin_id: uuid.UUID, status: str) -> None:
+    async with UnitOfWork(sessionmaker) as uow:
+        admin = await uow.session.raw.get_one(AdminUser, admin_id)
+        admin.status = status
+
+
+async def test_disabled_and_support_admins_cannot_decide_or_check(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids = await _large_booking(sessionmaker, frozen_clock, capture=660_000)
+    support = await _admin(sessionmaker, role="support")
+    disabled_maker = await _admin(sessionmaker, role="super_admin")
+    maker = await _admin(sessionmaker, role="super_admin")
+    checker = await _admin(sessionmaker, role="super_admin")
+    view = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0])
+    dispute_id = uuid.UUID(view["id"])
+
+    # Support holds read-only access: no DISPUTES permission to decide.
+    with pytest.raises(Forbidden):
+        await _decide(sessionmaker, frozen_clock, dispute_id, support, _decide_body())
+    # Disabled administrator: current_approver refuses before any mutation.
+    await _set_admin_status(sessionmaker, disabled_maker, "disabled")
+    with pytest.raises(Forbidden):
+        await _decide(sessionmaker, frozen_clock, dispute_id, disabled_maker, _decide_body())
+
+    proposed = await _decide(sessionmaker, frozen_clock, dispute_id, maker, _decide_body())
+    approval_id = uuid.UUID(proposed["approval_id"])
+    # Checker disabled between proposal and check.
+    await _set_admin_status(sessionmaker, checker, "disabled")
+    async with UnitOfWork(sessionmaker) as uow:
+        with pytest.raises(Forbidden):
+            await disputes.check_decision(
+                uow.session,
+                dispute_id,
+                approval_id,
+                actor_id=checker,
+                accept=True,
+                now=frozen_clock.now(),
+            )
+    dispute = await _dispute_row(sessionmaker, dispute_id)
+    assert dispute.decision is None
