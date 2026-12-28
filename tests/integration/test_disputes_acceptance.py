@@ -7,12 +7,14 @@ complaint closure, mixed committed/uncommitted coexistence, decision replay).
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import uuid
 from typing import Any
 
 import pytest
 from app.core.errors import Conflict, Forbidden
+from app.core.errors import InvalidStateTransition as _InvalidStateTransition
 from app.core.uow import UnitOfWork
 from app.db.models.disputes import Dispute, DisputeAllocation
 from app.db.models.identity import AdminUser, File
@@ -1328,3 +1330,400 @@ async def test_disabled_and_support_admins_cannot_decide_or_check(
             )
     dispute = await _dispute_row(sessionmaker, dispute_id)
     assert dispute.decision is None
+
+
+# ---------------------------------------------------------------------------
+# §7 dispute concurrency: barrier-released independent transactions.
+# ---------------------------------------------------------------------------
+
+
+async def _race(*coroutines: Any) -> list[Any]:
+    """Release all coroutines simultaneously from one barrier."""
+    barrier = asyncio.Barrier(len(coroutines))
+
+    async def wrap(coroutine: Any) -> Any:
+        await barrier.wait()
+        return await coroutine
+
+    return list(await asyncio.gather(*(wrap(c) for c in coroutines), return_exceptions=True))
+
+
+async def test_race_raise_vs_release_reservation_exactly_one_wins(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids = await daily_booking(sessionmaker, frozen_clock, capture=60_000)
+
+    async def reserve_release() -> Any:
+        async with UnitOfWork(sessionmaker) as uow:
+            return await settlement.reserve(
+                uow.session,
+                tranche_id=ids["tranches"][0],
+                kind="RELEASE",
+                amount_paise=60_000,
+                occurrence="race-release",
+                actor_id=ids["employer"],
+                now=NOW,
+            )
+
+    results = await _race(
+        _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0]),
+        reserve_release(),
+    )
+    wins = [r for r in results if not isinstance(r, Exception)]
+    conflicts = [r for r in results if isinstance(r, Conflict)]
+    assert len(wins) + len(conflicts) == 2
+    assert len(wins) == 1 and len(conflicts) == 1
+    disputes_won = wins if isinstance(wins[0], dict) else []
+    async with UnitOfWork(sessionmaker) as uow:
+        tranche = await uow.session.raw.get_one(EscrowTranche, ids["tranches"][0])
+        ops = list(
+            (
+                await uow.session.execute(
+                    select(PaymentOperation).where(
+                        PaymentOperation.tranche_id == ids["tranches"][0]
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        dispute_rows = list((await uow.session.execute(select(Dispute))).scalars().all())
+        if disputes_won:
+            # Raise won: frozen, and the reservation was refused.
+            assert len(dispute_rows) == 1
+            assert tranche.status == "ON_HOLD_DISPUTE"
+            assert ops == []
+            assert isinstance(conflicts[0], Conflict)
+            assert conflicts[0].details["reason"] == "financial_dispute_freeze"
+        else:
+            # Reservation won: fully committed, raise refused to complaint.
+            assert dispute_rows == []
+            assert [(o.kind, o.requested_amount_paise) for o in ops] == [("RELEASE", 60_000)]
+            assert conflicts[0].details["reason"] == "financial_fully_committed_use_complaint"
+
+
+async def test_race_raise_vs_employer_cancellation_single_outcome(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    from app.modules.payments.cancellation import cancel_with_settlement
+
+    employer, _worker, job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="ESCROW", fund=True
+    )
+    cancel_now = START - dt.timedelta(hours=1)
+
+    async def cancel() -> Any:
+        async with UnitOfWork(sessionmaker) as uow:
+            return await cancel_with_settlement(
+                uow.session,
+                job_id=job_id,
+                actor=employer,
+                worker_cancel=False,
+                reason="Employer cancelled the hourly shift",
+                now=cancel_now,
+                settings=_settings(),
+            )
+
+    results = await _race(
+        _raise(
+            sessionmaker,
+            frozen_clock,
+            actor=_worker,
+            unit_type="session",
+            unit_id=session_id,
+        ),
+        cancel(),
+    )
+    async with UnitOfWork(sessionmaker) as uow:
+        dispute_rows = list((await uow.session.execute(select(Dispute))).scalars().all())
+        ops = list(
+            (
+                await uow.session.execute(
+                    select(PaymentOperation).where(PaymentOperation.assignment_id.is_not(None))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        refund_ops = [o for o in ops if o.kind == "REFUND"]
+        session_row = await uow.session.raw.get_one(HourlySession, session_id)
+    # Exactly one authoritative outcome: a freeze OR a cancellation refund.
+    assert (len(dispute_rows) == 1) != (len(refund_ops) == 1)
+    if dispute_rows:
+        assert session_row.status == "DISPUTED"
+        assert isinstance(results[1], Exception) or results[1] is not None
+    else:
+        assert session_row.status == "CANCELLED"
+        # Late-cancel split of the 40000 base: 25% worker compensation
+        # release (10000) + 30000 refund; exactly one refund operation row.
+        assert refund_ops[0].requested_amount_paise == 30_000
+        release_ops = [o for o in ops if o.kind == "RELEASE"]
+        assert sum(o.requested_amount_paise for o in release_ops) == 10_000
+
+
+async def test_race_two_admins_deciding_one_decision_wins(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids = await daily_booking(
+        sessionmaker,
+        frozen_clock,
+        capture=100_000,
+        wage=60_000,
+        day_status="WORK_FINISHED",
+        payment_state="DUE",
+    )
+    admin_a = await _admin(sessionmaker)
+    admin_b = await _admin(sessionmaker)
+    view = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0])
+    dispute_id = uuid.UUID(view["id"])
+    results = await _race(
+        _decide(sessionmaker, frozen_clock, dispute_id, admin_a, _decide_body()),
+        _decide(
+            sessionmaker,
+            frozen_clock,
+            dispute_id,
+            admin_b,
+            _decide_body(decision="FAVOUR_WORKER", split_worker_pct=None),
+        ),
+    )
+    successes = [r for r in results if isinstance(r, dict)]
+    conflicts = [r for r in results if isinstance(r, Conflict)]
+    assert len(successes) == 1 and len(conflicts) == 1
+    assert conflicts[0].details["reason"] == "dispute_decision_conflict"
+    dispute = await _dispute_row(sessionmaker, dispute_id)
+    async with UnitOfWork(sessionmaker) as uow:
+        rows = list(
+            (
+                await uow.session.execute(
+                    select(DisputeAllocation).where(DisputeAllocation.dispute_id == dispute_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        ops = list(
+            (
+                await uow.session.execute(
+                    select(PaymentOperation).where(
+                        PaymentOperation.tranche_id == ids["tranches"][0]
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert len(rows) == 1
+    assert sum(o.requested_amount_paise for o in ops) == (
+        (dispute.worker_allocation_paise or 0) + (dispute.employer_allocation_paise or 0)
+    )
+
+
+async def test_race_concurrent_below_threshold_decisions_hit_cumulative_gate(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    ids = await daily_booking(
+        sessionmaker,
+        frozen_clock,
+        wage=60_000,
+        capture=300_000,
+        day_status="WORK_FINISHED",
+        payment_state="DUE",
+        days=2,
+    )
+    moderator_a = await _admin(sessionmaker)
+    moderator_b = await _admin(sessionmaker)
+    first = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0])
+    second = await _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][1])
+    results = await _race(
+        _decide(sessionmaker, frozen_clock, uuid.UUID(first["id"]), moderator_a, _decide_body()),
+        _decide(sessionmaker, frozen_clock, uuid.UUID(second["id"]), moderator_b, _decide_body()),
+    )
+    successes = [r for r in results if isinstance(r, dict)]
+    refusals = [r for r in results if isinstance(r, Forbidden)]
+    # Serialize-by-lock: one executes at 300000, the other sees cumulative
+    # 300000 + 300000 >= threshold and is refused to the checker path.
+    assert len(successes) == 1 and len(refusals) == 1
+    assert refusals[0].details["reason"] == "threshold_requires_super_admin"
+
+
+async def test_race_raise_vs_provider_confirmation_preserves_both_facts(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any, tmp_path: Any, test_settings: Any
+) -> None:
+    from tests.integration.test_escrow_lifecycle import event, publish
+
+    ids = await daily_booking(sessionmaker, frozen_clock, capture=60_000)
+    settings = settings_for(test_settings, tmp_path)
+    async with UnitOfWork(sessionmaker) as uow:
+        await settlement.reserve(
+            uow.session,
+            tranche_id=ids["tranches"][0],
+            kind="RELEASE",
+            amount_paise=30_000,
+            occurrence="race-inflight-release",
+            actor_id=ids["employer"],
+            now=NOW,
+        )
+    await publish(sessionmaker, settings, frozen_clock)
+    async with UnitOfWork(sessionmaker) as uow:
+        op = (
+            await uow.session.execute(
+                select(PaymentOperation).where(
+                    PaymentOperation.tranche_id == ids["tranches"][0],
+                    PaymentOperation.status == "SUBMITTED",
+                )
+            )
+        ).scalar_one()
+        op_key, op_ref = op.operation_key, op.provider_reference
+
+    async def confirm() -> Any:
+        await event(
+            sessionmaker,
+            settings,
+            frozen_clock,
+            kind="release.settled",
+            operation_key=op_key,
+            provider_reference=op_ref,
+            amount_paise=30_000,
+        )
+        return await publish(sessionmaker, settings, frozen_clock)
+
+    results = await _race(
+        _raise(sessionmaker, frozen_clock, actor=ids["worker"], unit_id=ids["days"][0]),
+        confirm(),
+    )
+    assert not any(isinstance(r, Exception) for r in results), results
+    async with UnitOfWork(sessionmaker) as uow:
+        settled = await uow.session.raw.get_one(PaymentOperation, op.id)
+        assert settled.status == "CONFIRMED"  # committed money never reversed
+        assert settled.confirmed_amount_paise == 30_000
+        tranche = await uow.session.raw.get_one(EscrowTranche, ids["tranches"][0])
+        assert tranche.status == "ON_HOLD_DISPUTE"  # remainder frozen either order
+        dispute_rows = list((await uow.session.execute(select(Dispute))).scalars().all())
+        assert len(dispute_rows) == 1
+
+
+async def test_race_raise_vs_external_confirmation_exactly_once(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    employer, worker, job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="RECORD_ONLY"
+    )
+    await _trusted_arrival(sessionmaker, session_id, at=START)
+    await _clock_out(sessionmaker, session_id, START + dt.timedelta(minutes=60))
+    cancel_now = START + dt.timedelta(minutes=61)
+    await _cancel_job(sessionmaker, job_id, employer, cancel_now)
+    record = await _record_of(sessionmaker, session_id)
+    async with UnitOfWork(sessionmaker) as uow:
+        stored = await uow.session.raw.get_one(ExternalPaymentRecord, record.id)
+        stored.created_at = cancel_now
+    declare_now = cancel_now + dt.timedelta(hours=71)
+    async with UnitOfWork(sessionmaker) as uow:
+        declared = await pay_service.declare_external_payment(
+            uow.session,
+            actor_id=employer,
+            unit_id=session_id,
+            unit_type="session",
+            body=ExternalDeclarationCreate(
+                amount_paise=5_000, method="CASH", masked_reference="**cash"
+            ),
+            now=declare_now,
+        )
+    declaration_id = uuid.UUID(str(declared["id"]))
+    frozen_clock.set(cancel_now + dt.timedelta(hours=72))
+
+    async def respond() -> Any:
+        async with UnitOfWork(sessionmaker) as uow:
+            return await pay_service.respond_external_payment(
+                uow.session,
+                actor_id=worker,
+                declaration_id=declaration_id,
+                decision="confirm",
+                now=frozen_clock.now(),
+                settings=_settings(),
+            )
+
+    results = await _race(
+        _raise(
+            sessionmaker,
+            frozen_clock,
+            actor=worker,
+            unit_type="session",
+            unit_id=session_id,
+        ),
+        respond(),
+    )
+    assert not any(isinstance(r, Exception) for r in results), results
+    record = await _record_of(sessionmaker, session_id)
+    assert record.confirmed_total_paise == 5_000  # exactly once, either order
+    assert record.balance_paise == 15_000
+    async with UnitOfWork(sessionmaker) as uow:
+        dispute_rows = list((await uow.session.execute(select(Dispute))).scalars().all())
+        assert len(dispute_rows) == 1
+        assert (
+            await uow.session.scalar(
+                select(PaymentOperation.id).where(
+                    PaymentOperation.assignment_id == dispute_rows[0].assignment_id
+                )
+            )
+            is None
+        )
+
+
+async def test_race_raise_vs_manual_approval_no_double_commitment(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    from app.modules.work import hourly_lifecycle
+
+    ids = await hourly_booking(
+        sessionmaker,
+        frozen_clock,
+        rate=60_000,
+        payable_minutes=60,
+        captures=[80_000],
+    )
+    frozen_clock.set(NOW)
+
+    async def approve() -> Any:
+        async with UnitOfWork(sessionmaker) as uow:
+            return await hourly_lifecycle.approve(
+                uow.session,
+                session_id=ids["session"],
+                actor_id=ids["employer"],
+                actor_type="employer",
+                now=NOW,
+                settings=_settings(),
+            )
+
+    results = await _race(
+        _raise(
+            sessionmaker,
+            frozen_clock,
+            actor=ids["worker"],
+            unit_type="session",
+            unit_id=ids["session"],
+        ),
+        approve(),
+    )
+    allowed = (Conflict, _InvalidStateTransition, Forbidden)
+    assert all(not isinstance(r, Exception) or isinstance(r, allowed) for r in results), results
+    async with UnitOfWork(sessionmaker) as uow:
+        dispute_rows = list((await uow.session.execute(select(Dispute))).scalars().all())
+        ops = list(
+            (
+                await uow.session.execute(
+                    select(PaymentOperation).where(
+                        PaymentOperation.tranche_id == ids["tranches"][0]
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        session_row = await uow.session.raw.get_one(HourlySession, ids["session"])
+    release_ops = [o for o in ops if o.kind == "RELEASE"]
+    # Approval reserves at most the 60000 earned amount, exactly once.
+    assert sum(o.requested_amount_paise for o in release_ops) <= 60_000
+    if dispute_rows:
+        assert session_row.status == "DISPUTED"
+    else:
+        assert session_row.status in {"AUTO_APPROVED", "APPROVED"}
