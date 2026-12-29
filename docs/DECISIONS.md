@@ -2622,3 +2622,90 @@ unconditional vulnerability-free audit: results are stated as
   available, upgrade within the approved major version, regenerate both
   lockfiles, and delete the ignore. Renewal past the deadline requires a
   fresh owner approval recorded in a successor entry; silence is not renewal.
+
+---
+
+## Prompt 18 Decisions — Admin Console, Operations & Safety (2026-12-28)
+
+Owner-approved implementation decisions for Prompt 18 (`0010_admin_ops`).
+
+### D-18-A — Admin RBAC & Permission Extensions
+- Extend `app/modules/admin_auth/permissions.py` with explicit server-side permissions while keeping unknown roles/permissions denied:
+  - `JOBS_READ = "jobs.read"` (`support`, `moderator`, `super_admin`)
+  - `JOBS_FORCE_CLOSE = "jobs.force_close"` (`moderator`, `super_admin`) — subject to cumulative-exposure maker-checker split
+  - `USERS_READ = "users.read"` (`support`, `moderator`, `super_admin`)
+  - `USERS_MODERATE = "users.moderate"` (`moderator`, `super_admin`) — suspension/restoration and user-report resolution
+  - `DASHBOARD_READ = "dashboard.read"` (`support`, `moderator`, `super_admin`)
+  - `RISK_READ = "risk.read"` (`support`, `moderator`, `super_admin`)
+  - `RISK_MANAGE = "risk.manage"` (`moderator`, `super_admin`)
+  - `DATA_REQUESTS_READ = "data_requests.read"` (`support`, `moderator`, `super_admin`)
+  - `DATA_REQUESTS_MANAGE = "data_requests.manage"` (`super_admin`)
+- Maker/checker semantics reuse `app/modules/admin_console/approvals.py`: `approvals.check()` revalidates the maker's current active/TOTP/role/permission state.
+
+### D-18-B — Admin Force-Close Transition Identity
+- The jobs state machine has no `admin` actor kind; `edge_for(Transition.CANCEL)` must **not** be bypassed or reused for admin force-close.
+- Force-close executes through an admin-specific authorized transition path with its own audit occurrence event kind `ADMIN_FORCE_CLOSE`.
+- Cumulative related-exposure threshold mirrors manual settlement: `related_assignment_id` + `OPERATIONS` values across `pending`/`approved`/`executed` (non-expired pending). Sub-threshold executions persist an approval row pre-marked `executed` (no checker).
+
+### D-18-C — Restricted-Session Read-Only Views (OD-8 / E-10)
+- Do **not** widen `Current` for suspended accounts.
+- Expose restricted-session read-only views using `RestrictedCurrent` on `/work-days/{id}` and `/sessions/{id}` (reusing existing party-only service checks) so suspended phone-verified users can inspect dispute/wage context without gaining marketplace mutation privileges.
+
+### D-18-D — Settings Write Surface Remains Read-Mostly
+- `app/modules/admin_console/settings.py` `EDITABLE` stays constrained to `frozenset({"REQUEST_TTL_SECONDS"})`, and `public.admin_write_setting` remains the sole DML path. No expansion of `EDITABLE` or DML grants without an explicit owner decision.
+
+### D-18-E — Safety, Reports & Blocks
+- `user_blocks` already has bidirectional active exclusion in discovery (`_blocks_predicate`) and requests (`blocked_between`). Prompt 18 adds authenticated user block/unblock/list endpoints and user report submission (`user_reports`), plus admin moderation queues for `user_reports`, `risk_flags`, and `data_requests`.
+- Reconciliation listing already exists at `GET /api/v1/admin/payments/reconciliation` and is reused/extended rather than duplicated.
+
+### D-18-F — Unchanged Guardrails
+- No new dependencies without approval.
+- D-17-L Pillow temporary exception remains untouched (`PASS WITH ONE APPROVED TEMPORARY EXCEPTION`).
+- Coverage floor stays 85% with unchanged CI config.
+- `0009_dispute_adjudication` is the base revision for `0010_admin_ops`.
+
+### D-18-G — Completion Decisions (baseline-corrected implementation)
+Recorded after the clean Prompt 17 baseline was reproduced on the exact merged
+tree (`ed8a656`: 928 integration / 623 unit / 1,551 full, 85.85% coverage,
+72 application tables, head `0009_dispute_adjudication`) and the preserved
+Prompt 18 draft was restored byte-identical.
+
+- **Additional permissions.** `USERS_DELETE = "users.delete"` and
+  `AUDIT_READ = "audit.read"` extend D-18-A, both `super_admin` only (G8:
+  user delete and the audit viewer/CSV are super_admin surfaces). No other
+  role gains them; unknown roles/permissions still deny.
+- **No migration `0010_admin_ops` is required.** Verification against the
+  `0009` schema showed every Prompt 18 write fits existing constraints:
+  `WorkActor` already includes `admin` (job/work event `actor_type` checks),
+  `jobs.cancelled_by` already allows `'admin'`, `admin_action_approvals.operation_type`
+  is a free `String(64)`, and `user_reports`/`user_blocks`/`risk_flags`/
+  `data_requests`/`audit_log`/`ai_suggestions` tables already exist. The
+  application-table count therefore stays at 72 and the head stays `0009`.
+- **Safety paths follow the normative M6/G9 shape**:
+  `POST /me/blocks/{user_id}`, `DELETE /me/blocks/{user_id}`, `GET /me/blocks`
+  (the preserved draft's `POST /blocks` body shape is superseded by Part M,
+  which takes precedence). Reports stay `POST /reports` + `GET /me/reports`
+  on `RestrictedCurrent` per M6/G9 wording; blocks stay on `Current`.
+- **User lifecycle semantics.** Suspend sets `status='suspended'` with
+  reason/actor/timestamp, revokes every live auth session, writes an audit
+  row and queues the existing `account.suspended` notification type through
+  the outbox. Restore returns the account to `active` when any role assignment
+  is active, else `phone_verified`. Delete is a soft delete
+  (`status='deleted'`, `deleted_at` set, sessions revoked) because every
+  financial/identity FK is `RESTRICT`; it is refused with `409` while money
+  is pending (held escrow principal, reserved/unconfirmed operations, or an
+  outstanding external-payment balance for an assignment the user is party to).
+- **Force-close semantics.** `mode='policy'` runs the E9 settlement exactly
+  as employer cancellation does (earned wages protected, guarantee/compensation
+  percentages carved from unearned funds). `mode='refund_all'` still protects
+  established earned wages (M3: earned obligations are never forfeited by an
+  admin choice) but pays no guarantee/compensation percentage; every remaining
+  paise is refunded to the employer. Neither mode applies an Honour penalty:
+  fault is not attributed by a force-close. Jobs with an open financial dispute
+  are refused (`409`) because the dispute freeze owns their adjudication.
+- **Dashboard honesty.** AI usage aggregates the real `ai_suggestions` table
+  (count + `cost_estimate_paise`); scheduler lag counts overdue
+  `scheduled_actions`; failed notifications count `notification_deliveries`
+  in `failed`. Responses are cached in-process for 45 seconds using the
+  injected clock (spec: 30-60s).
+
