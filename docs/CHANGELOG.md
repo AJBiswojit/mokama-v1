@@ -1,5 +1,27 @@
 # Changelog
 
+## Prompt 18 — Admin console APIs + corrective gate (2026-12-28)
+
+Migration `0010_admin_ops` (sole head, 72 tables, no new tables): explicit
+`risk_flags.escalated` status, `auth_sessions.restricted` marker,
+`reconciliation_items` disposition lifecycle columns; guarded downgrade.
+
+- **Console surfaces** — RBAC-extended dashboard (shared-Redis 45 s role-isolated
+  cache), user moderation with session revocation and closure-blocker inventory,
+  job force-close (`policy`/`refund_all`; protected-entitlement refusal with
+  structured breakdown; positive-exposure super_admin maker-checker), risk queue
+  with persisted escalation, payments console, read-mostly settings editor, audit
+  viewer and gated CSV export (recent TOTP + reason + bounded all-or-nothing),
+  data-requests queue, safety blocks/reports with OD-8 restricted sessions, and a
+  consolidated permission-filtered support queue.
+- **Honour** — appeal timers honour `HONOUR_APPEAL_SLA_SECONDS`; historical timer
+  reconciliation command (D-15-08 pattern: cursor, dry-run, review-required).
+- **Evidence** — full gate 976 integration / 626 unit / 1,602 passed, 85.86%
+  coverage; real-`mokama_app` runtime-grant suite for every 0010-altered table;
+  fresh-install + guarded-downgrade migration proof on scratch PostgreSQL.
+  Blocked-on-policy (unchanged): safety category catalogue / report quotas have
+  no contract values and were not invented.
+
 ## Prompt 17 — Disputes and adjudication (2026-12-28)
 
 Migration `0009_dispute_adjudication` (sole head, 72 ORM tables): decision and

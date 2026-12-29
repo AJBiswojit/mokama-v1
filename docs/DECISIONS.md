@@ -2709,3 +2709,43 @@ Prompt 18 draft was restored byte-identical.
   in `failed`. Responses are cached in-process for 45 seconds using the
   injected clock (spec: 30-60s).
 
+### D-18-H — Corrective Gate Supersessions (2026-12-28)
+
+Recorded after the Prompt 18 corrective review. Where D-18-G claimed the
+delivery fit the 0009 schema unchanged, the approved E-decisions require
+explicit contracts; migration `0010_admin_ops` therefore exists (sole head,
+no new tables) and supersedes D-18-G's "no migration required" bullet:
+
+- **E-5 Option B.** Risk escalation persists an explicit `escalated` status
+  (0010 CHECK) with its evidence; it is never an audit marker on a `reviewed`
+  row and never auto-suspends. Review requires a reason.
+- **E-10 / OD-8.** `auth_sessions.restricted` marks sessions minted only at
+  suspended+phone-verified login. The marker is sticky across refresh rotation
+  and account restore; ordinary auth rejects restricted sessions
+  unconditionally, so an old restricted token can never gain ordinary
+  privileges. (D-18-C's read-only views stand.)
+- **E-12.** `reconciliation_items` carries an operational disposition
+  (`acknowledged`/`investigated`/`resolved`) distinct from economic
+  settlement; the legacy resolve endpoint stamps the same terminal state.
+- **Dashboard cache.** The in-process cache is superseded by shared Redis
+  (`mokama:admin:dashboard:v1:{role}`, 45 s TTL, role-isolated); cache failure
+  degrades to fresh compute. The honesty aggregates are unchanged.
+- **E-3.** `refund_all` force-close refuses (`409` with a structured
+  settlement breakdown) whenever it would destroy protected earned/guarantee
+  entitlement; positive-exposure force-close is super_admin-only maker-checker.
+- **E-11.** User deletion is refused by a capture-based closure-blocker
+  inventory (held principal, in-flight operations, record-only balances,
+  live assignments, open disputes) evaluated before any mutation.
+- **Audit export.** CSV export requires recent TOTP plus a mandatory reason,
+  is explicitly bounded and all-or-nothing, and audits itself
+  (`admin.audit_log_exported`); snapshots stay out of the CSV (interactive
+  viewer only) and the formula-injection guard is retained.
+- **Appeal timers.** `HONOUR_APPEAL_OVERDUE` scheduling reads the registered
+  `HONOUR_APPEAL_SLA_SECONDS` setting (no hardcoded 72 h); historical timers
+  are restored by the D-15-08-pattern reconciliation command, never by
+  resurrecting terminal actions.
+- **Runtime grants (§17).** 0010 issues no GRANTs: migration-created tables
+  already carry table-level `mokama_app` privileges (0003), verified on a
+  fresh-install scratch database and by a permanent real-role test. No
+  `0011` grant migration is required.
+
