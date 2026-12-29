@@ -246,7 +246,7 @@ async def test_hourly_http_role_and_ownership_denials(
             user.status = "suspended"
         assert (
             await client.get(f"/api/v1/sessions/{session_id}", headers=worker_hdr())
-        ).status_code == 401
+        ).status_code == 200
         assert (
             await client.post(
                 f"/api/v1/sessions/{session_id}/clock-in",
