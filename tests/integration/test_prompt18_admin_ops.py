@@ -43,7 +43,14 @@ from app.db.models.payments import (
     ReconciliationItem,
     ReconciliationRun,
 )
-from app.db.models.trust_ops import AISuggestion, AuditLog, DataRequest, OutboxEvent, RiskFlag
+from app.db.models.trust_ops import (
+    AISuggestion,
+    AuditLog,
+    DataRequest,
+    OutboxEvent,
+    RiskFlag,
+    UserReport,
+)
 from app.main import create_app
 from app.modules.admin_auth.credentials import HashSlots
 from app.modules.admin_auth.service import AdminAuth
@@ -1636,3 +1643,65 @@ async def test_user_delete_blocked_live_assignment_then_succeeds(
         select(User.status, User.deleted_at).where(User.id == booking["employer"]),
     )
     assert row[0] == "deleted" and row[1] is not None
+
+
+# ---------------------------------------------------------------------------
+# Corrective gate §9 (mechanism): urgent safety categories route to support
+# immediately; non-urgent categories do not. Catalogue/quota *values* are
+# not specified in any contract doc (PROMPT_18/PART_M M6) — recorded as
+# blocked-on-policy in the gate matrix rather than invented here.
+# ---------------------------------------------------------------------------
+
+
+async def _urgent_alerts_for(ops_env: OpsEnv, report_id: uuid.UUID) -> list[Any]:
+    rows = await _all(
+        ops_env.sessions,
+        select(AuditLog).where(AuditLog.action == "user_report.urgent"),
+    )
+    return [r for r in rows if (r.after or {}).get("report_id") == str(report_id)]
+
+
+async def test_safety_urgent_categories_route_immediately(ops_env: OpsEnv) -> None:
+    reporter_id, reporter = await ops_env.user()
+
+    urgent_subject_id, _urgent_headers = await ops_env.user()
+    urgent = await ops_env.client.post(
+        "/api/v1/reports",
+        headers=reporter,
+        json={"subject_user_id": str(urgent_subject_id), "category": "safety_urgent"},
+    )
+    assert urgent.status_code == 201, urgent.text
+    alerts = await _urgent_alerts_for(ops_env, uuid.UUID(urgent.json()["id"]))
+    assert len(alerts) == 1
+    assert alerts[0].entity_id == urgent_subject_id
+
+    loud_subject_id, _loud_headers = await ops_env.user()
+    loud = await ops_env.client.post(
+        "/api/v1/reports",
+        headers=reporter,
+        json={"subject_user_id": str(loud_subject_id), "category": "UNSAFE_WORKPLACE"},
+    )
+    assert loud.status_code == 201, loud.text
+    assert len(await _urgent_alerts_for(ops_env, uuid.UUID(loud.json()["id"]))) == 1
+
+    calm_subject_id, _calm_headers = await ops_env.user()
+    calm = await ops_env.client.post(
+        "/api/v1/reports",
+        headers=reporter,
+        json={"subject_user_id": str(calm_subject_id), "category": "fraud"},
+    )
+    assert calm.status_code == 201, calm.text
+    assert await _urgent_alerts_for(ops_env, uuid.UUID(calm.json()["id"])) == []
+    calm_row = await _first(
+        ops_env.sessions,
+        select(UserReport.status).where(UserReport.id == uuid.UUID(calm.json()["id"])),
+    )
+    assert calm_row[0] == "open"
+
+    self_report = await ops_env.client.post(
+        "/api/v1/reports",
+        headers=reporter,
+        json={"subject_user_id": str(reporter_id), "category": "fraud"},
+    )
+    assert self_report.status_code == 409, self_report.text
+    assert self_report.json()["error"]["details"]["reason"] == "cannot_report_self"
