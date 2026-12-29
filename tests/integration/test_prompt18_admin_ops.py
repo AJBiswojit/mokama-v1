@@ -1381,3 +1381,153 @@ async def test_honour_appeal_overdue_timer_alerts_and_decision_cancels(ops_env: 
         ),
     )
     assert action2 == "cancelled"
+
+
+# ---------------------------------------------------------------------------
+# Corrective gate §6: suspension notification materializes through the real
+# OutboxPublisher and reaches a suspended recipient on opted-in channels.
+# ---------------------------------------------------------------------------
+
+
+class _CapturingSmsAdapter:
+    provider_name = "fake-sms"
+    test_only = True
+    timeout_seconds = 2
+
+    def __init__(self) -> None:
+        self.submissions: list[dict[str, str]] = []
+
+    async def estimate_cost_paise(self, *, channel: str, body: str) -> int:
+        return 25
+
+    async def submit(
+        self, *, channel: str, recipient: str, title: str, body: str, operation_key: str
+    ) -> Any:
+        from app.modules.notifications.providers.base import SubmissionResult
+
+        self.submissions.append(
+            {
+                "channel": channel,
+                "recipient": recipient,
+                "title": title,
+                "body": body,
+                "operation_key": operation_key,
+            }
+        )
+        return SubmissionResult(
+            accepted=True, provider_name=self.provider_name, provider_message_id="msg-test"
+        )
+
+
+async def _suspend_via_service(ops_env: OpsEnv, user_id: uuid.UUID) -> None:
+    from app.modules.admin_console import operations as admin_operations
+
+    admin_id, _headers = await ops_env.admin("moderator")
+    async with UnitOfWork(ops_env.sessions) as uow:
+        await admin_operations.suspend_user(
+            uow.session,
+            actor=admin_id,
+            user_id=user_id,
+            reason="gate_six_probe",
+            now=ops_env.clock.now(),
+        )
+
+
+async def _run_publisher(ops_env: OpsEnv) -> dict[str, int]:
+    from app.core.redis import create_redis
+    from app.workers.outbox_publisher import OutboxPublisher
+
+    redis_client = create_redis(ops_env.settings)
+    try:
+        publisher = OutboxPublisher(ops_env.sessions, ops_env.settings, ops_env.clock, redis_client)
+        return await publisher.run_once()
+    finally:
+        await redis_client.aclose()
+
+
+async def test_suspension_notification_materializes_via_real_publisher(
+    ops_env: OpsEnv,
+) -> None:
+    from app.db.models.trust_ops import Notification, NotificationDelivery
+
+    user_id, _headers = await ops_env.user()
+    await _suspend_via_service(ops_env, user_id)
+
+    result = await _run_publisher(ops_env)
+    assert result["processed"] == 1 and result["failed"] == 0
+
+    events = await _all(
+        ops_env.sessions, select(OutboxEvent).where(OutboxEvent.aggregate_id == user_id)
+    )
+    assert [(e.event_type, e.status) for e in events] == [("account.suspended", "processed")]
+
+    notes = await _all(
+        ops_env.sessions, select(Notification).where(Notification.user_id == user_id)
+    )
+    assert [n.notification_type for n in notes] == ["account_suspended"]
+    deliveries = await _all(
+        ops_env.sessions,
+        select(NotificationDelivery).where(NotificationDelivery.notification_id == notes[0].id),
+    )
+    assert [(d.channel, d.status) for d in deliveries] == [("in_app", "delivered")]
+    audit_id = await _scalar(
+        ops_env.sessions,
+        select(AuditLog.id).where(AuditLog.action == "admin.user_suspended"),
+    )
+    assert audit_id is not None
+
+
+async def test_suspension_sms_delivery_reaches_suspended_recipient(
+    ops_env: OpsEnv,
+) -> None:
+    from app.core.redis import create_redis
+    from app.db.models.trust_ops import (
+        Notification,
+        NotificationDelivery,
+        NotificationPreference,
+    )
+    from app.modules.notifications.delivery import DeliveryWorker
+
+    from tests.integration.test_notifications import QuotaSettings
+
+    user_id, _headers = await ops_env.user()
+    async with UnitOfWork(ops_env.sessions) as uow:
+        uow.session.raw.add(
+            NotificationPreference(
+                user_id=user_id, channel="sms", event_class="account_suspended", enabled=True
+            )
+        )
+    await _suspend_via_service(ops_env, user_id)
+    publisher_result = await _run_publisher(ops_env)
+    assert publisher_result["processed"] == 1
+
+    notes = await _all(
+        ops_env.sessions, select(Notification).where(Notification.user_id == user_id)
+    )
+    assert [n.notification_type for n in notes] == ["account_suspended"]
+
+    adapter = _CapturingSmsAdapter()
+    redis_client = create_redis(ops_env.settings)
+    try:
+        worker = DeliveryWorker(
+            ops_env.sessions,
+            ops_env.settings,
+            ops_env.clock,
+            redis_client,
+            QuotaSettings(),
+            adapters={"sms": adapter},
+        )
+        result = await worker.run_once()
+    finally:
+        await redis_client.aclose()
+    assert result["submitted"] == 1 and result["blocked"] == 0, result
+    assert len(adapter.submissions) == 1
+    phone = await _scalar(ops_env.sessions, select(User.phone_e164).where(User.id == user_id))
+    assert adapter.submissions[0]["recipient"] == phone
+    deliveries = await _all(
+        ops_env.sessions,
+        select(NotificationDelivery).where(NotificationDelivery.notification_id == notes[0].id),
+    )
+    by_channel = {d.channel: (d.status, d.outcome) for d in deliveries}
+    assert by_channel["sms"] == ("sent", "accepted")
+    assert by_channel["in_app"] == ("delivered", "confirmed")
