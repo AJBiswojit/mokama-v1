@@ -488,6 +488,7 @@ class ReconciliationItem(UUIDPrimaryKey, CreatedAt, Base):
     __table_args__ = (
         Index("ix_reconciliation_items_run_type", "run_id", "item_type"),
         Index("ix_reconciliation_items_tranche", "tranche_id"),
+        Index("ix_reconciliation_items_disposition", "disposition", "created_at"),
         enum_check(ReconciliationItemType, column="item_type", name="item_type_valid"),
     )
 

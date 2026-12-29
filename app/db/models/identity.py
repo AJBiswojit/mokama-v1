@@ -421,7 +421,12 @@ class AuthSession(UUIDPrimaryKey, CreatedAt, Base):
     # 0010_admin_ops (OD-8): sessions minted while the account was suspended.
     # Sticky across refresh rotation and account restore — the ordinary
     # dependency rejects restricted sessions unconditionally.
-    restricted: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    restricted: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        server_default=text("false"),
+        comment="Sessions minted while suspended (OD-8); sticky across refresh/restore.",
+    )
 
 
 class OTPEvent(UUIDPrimaryKey, CreatedAt, Base):
