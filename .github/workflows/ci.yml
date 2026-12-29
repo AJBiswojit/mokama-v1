@@ -215,6 +215,12 @@ jobs:
         timeout-minutes: 1
         run: python scripts/report_test_diagnostics.py --phase full --output-dir ci-diagnostics
 
+      # Same sanitized annotations for gate 3 (previously integration-only,
+      # which left full-suite failures undiagnosable from the check run).
+      - name: Annotate full-suite failures (sanitized)
+        if: always()
+        run: python scripts/report_pytest_failures.py junit-${{ matrix.python }}.xml
+
       # The periodic watchdog persists aggregate-only service data while tests
       # run; this final bounded snapshot is supplementary and always-run.
       - name: PostgreSQL activity diagnostics
