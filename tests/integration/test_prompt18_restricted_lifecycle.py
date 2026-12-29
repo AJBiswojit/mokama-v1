@@ -438,13 +438,15 @@ async def _seed_notification(
         rendered_body="Seeded notification",
         stream_seq=sequence,
     )
-    row_id = row.id
+    row_id: uuid.UUID | None = None
     async with UnitOfWork(env.sessions) as uow:
         uow.session.raw.add(row)
         user = await uow.session.scalar(select(User).where(User.id == user_id))
         assert user is not None
         user.notification_stream_seq = max(user.notification_stream_seq or 0, sequence)
         await uow.session.flush()
+        row_id = row.id  # only assigned at flush; capture inside the tx
+    assert row_id is not None
     return row_id
 
 
