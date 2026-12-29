@@ -1884,3 +1884,147 @@ async def test_dashboard_cache_shared_redis_role_isolated(ops_env: OpsEnv) -> No
     assert usage.json()["by_feature"] == [
         {"feature": "dispute_summary", "requests": 1, "cost_paise": 500}
     ]
+
+
+# ---------------------------------------------------------------------------
+# Corrective gate §12: reconciliation disposition lifecycle
+# (unset -> acknowledged -> investigated -> resolved; legacy resolve is the
+# same terminal step).
+# ---------------------------------------------------------------------------
+
+
+async def _recon_item(ops_env: OpsEnv) -> uuid.UUID:
+    async with UnitOfWork(ops_env.sessions) as uow:
+        run = ReconciliationRun(
+            run_date=NOW.date(), provider="mock", status="completed", matched=0, mismatched=1
+        )
+        uow.session.raw.add(run)
+        await uow.session.flush()
+        item = ReconciliationItem(
+            run_id=run.id, tranche_id=None, item_type="amount_mismatch", details={"expected": 1}
+        )
+        uow.session.raw.add(item)
+        await uow.session.flush()
+        result = item.id
+    return result
+
+
+async def test_reconciliation_disposition_lifecycle(ops_env: OpsEnv) -> None:
+    item_id = await _recon_item(ops_env)
+    _sa, super_admin = await ops_env.admin("super_admin")
+    base = f"/api/v1/admin/payments/reconciliation/items/{item_id}"
+
+    premature = await ops_env.client.post(
+        f"{base}/disposition",
+        headers=idem(super_admin),
+        json={"disposition": "investigated", "reason": "skipping acknowledgement"},
+    )
+    assert premature.status_code == 409, premature.text
+    details = premature.json()["error"]["details"]
+    assert details["reason"] == "reconciliation_disposition_conflict"
+    assert details["disposition"] is None and details["requested"] == "investigated"
+
+    acknowledged = await ops_env.client.post(
+        f"{base}/disposition",
+        headers=idem(super_admin),
+        json={"disposition": "acknowledged", "reason": "owned by payments desk"},
+    )
+    assert acknowledged.status_code == 200, acknowledged.text
+    body = acknowledged.json()
+    assert body["disposition"] == "acknowledged"
+    assert body["disposition_by"] == str(_sa)
+    assert body["resolved_at"] is None
+
+    repeated = await ops_env.client.post(
+        f"{base}/disposition",
+        headers=idem(super_admin),
+        json={"disposition": "acknowledged", "reason": "again"},
+    )
+    assert repeated.status_code == 409, repeated.text
+
+    investigated = await ops_env.client.post(
+        f"{base}/disposition",
+        headers=idem(super_admin),
+        json={"disposition": "investigated", "reason": "provider queried"},
+    )
+    assert investigated.status_code == 200, investigated.text
+    assert investigated.json()["disposition"] == "investigated"
+
+    # Legacy resolve is the same terminal step and stamps both lifecycles.
+    resolved = await ops_env.client.post(
+        f"{base}/resolve", headers=idem(super_admin), json={"reason": "provider confirmed"}
+    )
+    assert resolved.status_code == 200, resolved.text
+    resolved_body = resolved.json()
+    assert resolved_body["disposition"] == "resolved"
+    assert resolved_body["resolved_by"] == str(_sa)
+    assert resolved_body["resolved_at"] is not None
+
+    late = await ops_env.client.post(
+        f"{base}/disposition",
+        headers=idem(super_admin),
+        json={"disposition": "acknowledged", "reason": "too late"},
+    )
+    assert late.status_code == 409, late.text
+    assert late.json()["error"]["details"]["reason"] == "reconciliation_item_already_resolved"
+
+    actions = await _all(
+        ops_env.sessions,
+        select(AuditLog.action)
+        .where(AuditLog.entity_id == item_id)
+        .order_by(AuditLog.created_at.asc()),
+    )
+    assert actions == [
+        "payment.reconciliation_disposition",
+        "payment.reconciliation_disposition",
+        "payment.reconciliation_resolved",
+    ]
+
+
+async def test_reconciliation_disposition_resolve_shortcut_and_permissions(
+    ops_env: OpsEnv,
+) -> None:
+    item_id = await _recon_item(ops_env)
+    _sa, super_admin = await ops_env.admin("super_admin")
+    _m, moderator = await ops_env.admin("moderator")
+    _s, support = await ops_env.admin("support")
+    base = f"/api/v1/admin/payments/reconciliation/items/{item_id}"
+
+    for headers in (moderator, support):
+        denied = await ops_env.client.post(
+            f"{base}/disposition",
+            headers=idem(headers),
+            json={"disposition": "acknowledged", "reason": "ownership"},
+        )
+        assert denied.status_code == 403, denied.text
+
+    bogus = await ops_env.client.post(
+        f"{base}/disposition",
+        headers=idem(super_admin),
+        json={"disposition": "ignored", "reason": "nope"},
+    )
+    assert bogus.status_code == 422, bogus.text
+
+    missing = await ops_env.client.post(
+        f"/api/v1/admin/payments/reconciliation/items/{uuid.uuid4()}/disposition",
+        headers=idem(super_admin),
+        json={"disposition": "acknowledged", "reason": "ghost"},
+    )
+    assert missing.status_code == 404, missing.text
+
+    # acknowledged -> resolved directly (investigate is optional).
+    ack = await ops_env.client.post(
+        f"{base}/disposition",
+        headers=idem(super_admin),
+        json={"disposition": "acknowledged", "reason": "owned"},
+    )
+    assert ack.status_code == 200, ack.text
+    done = await ops_env.client.post(
+        f"{base}/disposition",
+        headers=idem(super_admin),
+        json={"disposition": "resolved", "reason": "duplicate of provider advice"},
+    )
+    assert done.status_code == 200, done.text
+    assert done.json()["disposition"] == "resolved"
+    assert done.json()["resolved_at"] is not None
+    assert done.json()["resolved_by"] == str(_sa)

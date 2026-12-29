@@ -127,6 +127,11 @@ class ReasonBody(StrictModel):
     reason: str = Field(min_length=1, max_length=2000)
 
 
+class ReconDispositionBody(StrictModel):
+    disposition: Literal["acknowledged", "investigated", "resolved"]
+    reason: str = Field(min_length=1, max_length=2000)
+
+
 class ForceCloseBody(StrictModel):
     reason: str = Field(min_length=1, max_length=2000)
     settlement_mode: Literal["policy", "refund_all"] = "policy"
@@ -1597,10 +1602,16 @@ async def resolve_reconciliation_item(
         )
         if row is None:
             raise NotFound()
-        if row.resolved_at is not None:
+        if row.resolved_at is not None or row.disposition == "resolved":
             raise Conflict(details={"reason": "reconciliation_item_already_resolved"})
+        # §12: legacy resolve is the terminal disposition step; it writes
+        # the disposition columns (0010) alongside resolved_by/resolved_at
+        # so both lifecycles stay consistent.
         row.resolved_by = principal.actor
         row.resolved_at = now
+        row.disposition = "resolved"
+        row.disposition_by = principal.actor
+        row.disposition_at = now
         audit(
             session,
             actor=principal.actor,
@@ -1609,7 +1620,7 @@ async def resolve_reconciliation_item(
             target=item_id,
             now=now,
             reason=body.reason.strip(),
-            after={"item_type": row.item_type},
+            after={"item_type": row.item_type, "disposition": "resolved"},
         )
         await session.flush()
         return {
@@ -1617,6 +1628,9 @@ async def resolve_reconciliation_item(
             "item_type": row.item_type,
             "resolved_by": str(row.resolved_by),
             "resolved_at": row.resolved_at.isoformat(),
+            "disposition": row.disposition,
+            "disposition_by": str(row.disposition_by),
+            "disposition_at": row.disposition_at.isoformat(),
         }
 
     return await _mutate(
@@ -1625,6 +1639,83 @@ async def resolve_reconciliation_item(
         idempotency_key,
         body.model_dump(),
         "admin.payments.reconciliation_resolve",
+        work,
+    )
+
+
+@router.post("/payments/reconciliation/items/{item_id}/disposition")
+async def disposition_reconciliation_item(
+    item_id: uuid.UUID,
+    body: ReconDispositionBody,
+    request: Request,
+    principal: PaymentsManageRecent,
+    idempotency_key: Key = None,
+) -> dict[str, Any]:
+    """§12/E-11 lifecycle: unset -> acknowledged -> investigated -> resolved.
+
+    ``resolved`` is terminal and also stamps resolved_by/resolved_at, so
+    the legacy resolve endpoint and this endpoint observe one lifecycle.
+    Out-of-order transitions refuse with the current disposition named.
+    """
+    target_disposition = body.disposition
+
+    async def work(session: TransactionSession) -> dict[str, Any]:
+        now: dt.datetime = request.app.state.clock.now()
+        row = await session.scalar(
+            select(ReconciliationItem).where(ReconciliationItem.id == item_id).with_for_update()
+        )
+        if row is None:
+            raise NotFound()
+        current = row.disposition
+        if row.resolved_at is not None or current == "resolved":
+            raise Conflict(details={"reason": "reconciliation_item_already_resolved"})
+        allowed = {
+            "acknowledged": current is None,
+            "investigated": current == "acknowledged",
+            "resolved": current in ("acknowledged", "investigated"),
+        }[target_disposition]
+        if not allowed:
+            raise Conflict(
+                details={
+                    "reason": "reconciliation_disposition_conflict",
+                    "disposition": current,
+                    "requested": target_disposition,
+                }
+            )
+        row.disposition = target_disposition
+        row.disposition_by = principal.actor
+        row.disposition_at = now
+        if target_disposition == "resolved":
+            row.resolved_by = principal.actor
+            row.resolved_at = now
+        audit(
+            session,
+            actor=principal.actor,
+            action="payment.reconciliation_disposition",
+            entity="reconciliation_item",
+            target=item_id,
+            now=now,
+            reason=body.reason.strip(),
+            before={"disposition": current},
+            after={"disposition": target_disposition, "item_type": row.item_type},
+        )
+        await session.flush()
+        return {
+            "id": str(row.id),
+            "item_type": row.item_type,
+            "disposition": row.disposition,
+            "disposition_by": str(row.disposition_by),
+            "disposition_at": row.disposition_at.isoformat(),
+            "resolved_by": str(row.resolved_by) if row.resolved_by else None,
+            "resolved_at": row.resolved_at.isoformat() if row.resolved_at else None,
+        }
+
+    return await _mutate(
+        request,
+        principal,
+        idempotency_key,
+        body.model_dump(),
+        "admin.payments.reconciliation_disposition",
         work,
     )
 
