@@ -35,6 +35,7 @@ from app.db.models.identity import (
 )
 from app.db.models.jobs import Job, JobStatusEvent
 from app.db.models.payments import (
+    EscrowTranche,
     LedgerEntry,
     LedgerGroup,
     PaymentCapture,
@@ -53,7 +54,7 @@ from app.modules.reference.seed import run_seed
 from app.modules.scheduler.handlers import honour_appeal_overdue
 from sqlalchemy import select
 
-from tests.integration.test_disputes import NOW, _settings, daily_booking, hourly_booking
+from tests.integration.test_disputes import NOW, _raise, _settings, daily_booking, hourly_booking
 from tests.integration.test_disputes_admin import _run_handler
 from tests.integration.test_honour_api import StubSettings
 from tests.integration.test_honour_engine import add_job
@@ -374,7 +375,11 @@ async def test_user_delete_blocked_with_pending_money(ops_env: OpsEnv) -> None:
         json={"reason": "closure"},
     )
     assert resp.status_code == 409, resp.text
-    assert resp.json()["error"]["details"]["reason"] == "pending_money"
+    details = resp.json()["error"]["details"]
+    assert details["reason"] == "closure_blocked"
+    categories = {b["category"] for b in details["blockers"]}
+    assert "escrow_principal_held" in categories
+    assert "assignment_live" in categories
 
 
 async def test_user_list_and_detail_are_masked_and_audited(ops_env: OpsEnv) -> None:
@@ -1531,3 +1536,103 @@ async def test_suspension_sms_delivery_reaches_suspended_recipient(
     by_channel = {d.channel: (d.status, d.outcome) for d in deliveries}
     assert by_channel["sms"] == ("sent", "accepted")
     assert by_channel["in_app"] == ("delivered", "confirmed")
+
+
+# ---------------------------------------------------------------------------
+# Corrective gate §7/E-11: closure blocker inventory — every outstanding
+# obligation category refuses admin soft-delete with an enumerated reason.
+# ---------------------------------------------------------------------------
+
+
+async def _delete_user(ops_env: OpsEnv, user_id: uuid.UUID) -> Any:
+    _sa, super_admin = await ops_env.admin("super_admin")
+    return await ops_env.client.post(
+        f"/api/v1/admin/users/{user_id}/delete",
+        headers=idem(super_admin),
+        json={"reason": "closure_gate"},
+    )
+
+
+async def _update_tranche(ops_env: OpsEnv, tranche_id: uuid.UUID, **fields: Any) -> None:
+    async with UnitOfWork(ops_env.sessions) as uow:
+        tranche = await uow.session.raw.get_one(EscrowTranche, tranche_id)
+        for key, value in fields.items():
+            setattr(tranche, key, value)
+
+
+async def test_user_delete_blocked_partially_released_residual(ops_env: OpsEnv) -> None:
+    """PARTIALLY_RELEASED with undisposed principal blocks (the §7 gap the
+    old status list missed)."""
+    booking = await daily_booking(ops_env.sessions, ops_env.clock, wage=60_000, capture=60_000)
+    await _update_tranche(
+        ops_env,
+        booking["tranches"][0],
+        status="PARTIALLY_RELEASED",
+        released_to_worker_paise=10_000,
+        refunded_to_employer_paise=0,
+    )
+    resp = await _delete_user(ops_env, booking["worker"])
+    assert resp.status_code == 409, resp.text
+    categories = {b["category"] for b in resp.json()["error"]["details"]["blockers"]}
+    assert "escrow_principal_held" in categories
+
+
+async def test_user_delete_blocked_partially_captured_pending_funding(
+    ops_env: OpsEnv,
+) -> None:
+    """A PENDING_FUNDING tranche holding a partial capture blocks: captured
+    principal exists even though the tranche never reached FUNDED."""
+    booking = await daily_booking(ops_env.sessions, ops_env.clock, wage=60_000, capture=30_000)
+    await _update_tranche(
+        ops_env,
+        booking["tranches"][0],
+        status="PENDING_FUNDING",
+        released_to_worker_paise=0,
+        refunded_to_employer_paise=0,
+    )
+    resp = await _delete_user(ops_env, booking["employer"])
+    assert resp.status_code == 409, resp.text
+    categories = {b["category"] for b in resp.json()["error"]["details"]["blockers"]}
+    assert "escrow_principal_held" in categories
+
+
+async def test_user_delete_blocked_open_dispute(ops_env: OpsEnv) -> None:
+    booking = await daily_booking(ops_env.sessions, ops_env.clock)
+    await _raise(
+        ops_env.sessions,
+        ops_env.clock,
+        actor=booking["worker"],
+        unit_type="work_day",
+        unit_id=booking["days"][0],
+    )
+    resp = await _delete_user(ops_env, booking["worker"])
+    assert resp.status_code == 409, resp.text
+    categories = {b["category"] for b in resp.json()["error"]["details"]["blockers"]}
+    assert "dispute_open" in categories
+
+
+async def test_user_delete_blocked_live_assignment_then_succeeds(
+    ops_env: OpsEnv,
+) -> None:
+    """A money-free live booking still blocks (the engagement itself is
+    outstanding); once handled, closure proceeds."""
+    booking = await daily_booking(ops_env.sessions, ops_env.clock, mode="RECORD_ONLY")
+    assert booking["tranches"] == []
+    resp = await _delete_user(ops_env, booking["employer"])
+    assert resp.status_code == 409, resp.text
+    blockers = resp.json()["error"]["details"]["blockers"]
+    assert blockers == [{"category": "assignment_live", "count": 1}]
+
+    async with UnitOfWork(ops_env.sessions) as uow:
+        from app.db.models.jobs import BookingAssignment
+
+        assignment = await uow.session.raw.get_one(BookingAssignment, booking["assignment"])
+        assignment.status = "cancelled"
+
+    closed = await _delete_user(ops_env, booking["employer"])
+    assert closed.status_code == 200, closed.text
+    row = await _first(
+        ops_env.sessions,
+        select(User.status, User.deleted_at).where(User.id == booking["employer"]),
+    )
+    assert row[0] == "deleted" and row[1] is not None

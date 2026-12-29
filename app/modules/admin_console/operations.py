@@ -13,11 +13,12 @@ import datetime as dt
 import uuid
 from typing import Any, cast
 
-from sqlalchemy import exists, func, select, update
+from sqlalchemy import exists, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from app.core.errors import Conflict, Forbidden, NotFound
 from app.core.uow import TransactionSession
+from app.db.models.disputes import Dispute
 from app.db.models.identity import (
     AdminActionApproval,
     AuthSession,
@@ -25,7 +26,12 @@ from app.db.models.identity import (
     UserRoleAssignment,
 )
 from app.db.models.jobs import BookingAssignment, Job, JobStatusEvent
-from app.db.models.payments import EscrowTranche, ExternalPaymentRecord, PaymentOperation
+from app.db.models.payments import (
+    EscrowTranche,
+    ExternalPaymentRecord,
+    PaymentCapture,
+    PaymentOperation,
+)
 from app.db.models.trust_ops import OutboxEvent
 from app.modules.admin_auth import repository as admin_repo
 from app.modules.admin_auth.audit import audit
@@ -151,56 +157,119 @@ async def restore_user(
     return {"id": str(user_id), "status": restored}
 
 
-async def _pending_money(session: TransactionSession, user_id: uuid.UUID) -> bool:
-    """True while any assignment the user is party to still holds money."""
-    held_tranche = await session.scalar(
-        select(
-            exists().where(
-                EscrowTranche.assignment_id.in_(
-                    select(BookingAssignment.id).where(
-                        (BookingAssignment.worker_id == user_id)
-                        | (BookingAssignment.employer_id == user_id)
-                    )
-                ),
-                EscrowTranche.status.in_(("FUNDED", "RELEASING", "REFUNDING", "ON_HOLD_DISPUTE")),
-                EscrowTranche.amount_paise
+async def _user_assignment_ids(session: TransactionSession, user_id: uuid.UUID) -> Any:
+    return select(BookingAssignment.id).where(
+        or_(BookingAssignment.worker_id == user_id, BookingAssignment.employer_id == user_id)
+    )
+
+
+async def _closure_blockers(
+    session: TransactionSession, user_id: uuid.UUID
+) -> list[dict[str, Any]]:
+    """E-11 closure blocker inventory for ``delete_user``.
+
+    Account closure (admin soft-delete) is refused while any outstanding
+    obligation remains; the refusal enumerates every blocking category
+    with counts so support can explain the status:
+
+    - ``escrow_principal_held``: captured principal not yet disposed
+      (captured APPLIED sum minus released/refunded counters > 0) on any
+      non-terminal tranche of the user's assignments. Capture-based, not
+      amount-based, so partially captured ``PENDING_FUNDING`` tranches
+      and ``PARTIALLY_RELEASED`` residuals block exactly like ``FUNDED``.
+    - ``payment_operation_in_flight``: operations neither CONFIRMED nor
+      FAILED (REQUESTED/SUBMITTED/UNKNOWN provider outcomes included).
+    - ``record_only_balance_outstanding``: external payment records with
+      an undisposed balance.
+    - ``assignment_live``: bookings in accepted_awaiting_funding/booked/
+      in_progress — the counterparty's engagement is itself outstanding.
+    - ``dispute_open``: disputes in OPEN/AWAITING_RESPONSE/UNDER_REVIEW/
+      ESCALATED where the user is raiser or respondent.
+
+    Terminal tranche states (RELEASED/REFUNDED/EXPIRED) never block on
+    principal: by the settlement invariant their captured principal is
+    fully disposed, and any genuinely stuck capture surfaces through the
+    in-flight-operation category while its refund is pending.
+    """
+    assignment_ids = await _user_assignment_ids(session, user_id)
+    blockers: list[dict[str, Any]] = []
+
+    captured = (
+        select(func.coalesce(func.sum(PaymentCapture.actual_paise), 0))
+        .where(
+            PaymentCapture.tranche_id == EscrowTranche.id,
+            PaymentCapture.disposition == "APPLIED",
+        )
+        .correlate(EscrowTranche)
+        .scalar_subquery()
+    )
+    held_count = int(
+        await session.scalar(
+            select(func.count(EscrowTranche.id)).where(
+                EscrowTranche.assignment_id.in_(assignment_ids),
+                EscrowTranche.status.notin_(("RELEASED", "REFUNDED", "EXPIRED")),
+                captured
                 - EscrowTranche.released_to_worker_paise
                 - EscrowTranche.refunded_to_employer_paise
                 > 0,
             )
         )
+        or 0
     )
-    if held_tranche:
-        return True
-    pending_operation = await session.scalar(
-        select(
-            exists().where(
-                PaymentOperation.assignment_id.in_(
-                    select(BookingAssignment.id).where(
-                        (BookingAssignment.worker_id == user_id)
-                        | (BookingAssignment.employer_id == user_id)
-                    )
-                ),
+    if held_count:
+        blockers.append({"category": "escrow_principal_held", "count": held_count})
+
+    operation_count = int(
+        await session.scalar(
+            select(func.count(PaymentOperation.id)).where(
+                PaymentOperation.assignment_id.in_(assignment_ids),
                 PaymentOperation.status.notin_(("CONFIRMED", "FAILED")),
             )
         )
+        or 0
     )
-    if pending_operation:
-        return True
-    outstanding = await session.scalar(
-        select(
-            exists().where(
-                ExternalPaymentRecord.assignment_id.in_(
-                    select(BookingAssignment.id).where(
-                        (BookingAssignment.worker_id == user_id)
-                        | (BookingAssignment.employer_id == user_id)
-                    )
-                ),
+    if operation_count:
+        blockers.append({"category": "payment_operation_in_flight", "count": operation_count})
+
+    record_count = int(
+        await session.scalar(
+            select(func.count(ExternalPaymentRecord.id)).where(
+                ExternalPaymentRecord.assignment_id.in_(assignment_ids),
                 ExternalPaymentRecord.balance_paise > 0,
             )
         )
+        or 0
     )
-    return bool(outstanding)
+    if record_count:
+        blockers.append({"category": "record_only_balance_outstanding", "count": record_count})
+
+    live_count = int(
+        await session.scalar(
+            select(func.count(BookingAssignment.id)).where(
+                BookingAssignment.id.in_(assignment_ids),
+                BookingAssignment.status.in_(
+                    ("accepted_awaiting_funding", "booked", "in_progress")
+                ),
+            )
+        )
+        or 0
+    )
+    if live_count:
+        blockers.append({"category": "assignment_live", "count": live_count})
+
+    dispute_count = int(
+        await session.scalar(
+            select(func.count(Dispute.id)).where(
+                Dispute.status.in_(("OPEN", "AWAITING_RESPONSE", "UNDER_REVIEW", "ESCALATED")),
+                or_(Dispute.raised_by == user_id, Dispute.against_user_id == user_id),
+            )
+        )
+        or 0
+    )
+    if dispute_count:
+        blockers.append({"category": "dispute_open", "count": dispute_count})
+
+    return blockers
 
 
 async def delete_user(
@@ -211,10 +280,11 @@ async def delete_user(
     reason: str,
     now: dt.datetime,
 ) -> dict[str, Any]:
-    """Soft-delete (D-18-G); refused while money is pending for the user."""
+    """Soft-delete (D-18-G); refused while any E-11 obligation blocks."""
     user = await _lock_user(session, user_id)
-    if await _pending_money(session, user_id):
-        raise Conflict(details={"reason": "pending_money"})
+    blockers = await _closure_blockers(session, user_id)
+    if blockers:
+        raise Conflict(details={"reason": "closure_blocked", "blockers": blockers})
     before = user.status
     user.status = "deleted"
     user.deleted_at = now
