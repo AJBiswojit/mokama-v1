@@ -352,7 +352,7 @@ async def force_close_propose(
 ) -> dict[str, Any]:
     """Propose a force-close; execute immediately below the cumulative gate."""
     await admin_repo.lock_admin_changes(session)
-    await approvals.current_approver(session, actor, JOBS_FORCE_CLOSE)
+    actor_row = await approvals.current_approver(session, actor, JOBS_FORCE_CLOSE)
     job = await session.scalar(select(Job).where(Job.id == job_id).with_for_update())
     if job is None:
         raise NotFound()
@@ -409,7 +409,17 @@ async def force_close_propose(
         amount_paise=exposure,
         related_assignment_id=assignment_id,
     )
-    if exposure >= threshold or cumulative + exposure >= threshold:
+    # §3: a financial force-close (positive exposure) is super_admin-only.
+    # A moderator maker never executes positive exposure directly at any
+    # amount — the proposal always routes to a super_admin checker. The
+    # threshold/cumulative gate above remains the anti-splitting backstop
+    # for super_admin makers; zero-exposure closes stay executable by any
+    # JOBS_FORCE_CLOSE holder below the cumulative gate.
+    if (
+        exposure >= threshold
+        or cumulative + exposure >= threshold
+        or (exposure > 0 and actor_row.role != "super_admin")
+    ):
         await session.flush()
         audit(
             session,
@@ -432,8 +442,10 @@ async def force_close_propose(
             "exposure_paise": exposure,
             "operations": [],
         }
-    # Below the cumulative gate there is no checker transition: persist the
-    # direct decision as executed from its first INSERT (payments.admin parity).
+    # Only super_admins (any exposure below the cumulative gate) and
+    # moderators at exactly zero exposure reach here: no checker transition
+    # exists on this path, so persist the direct decision as executed from
+    # its first INSERT (payments.admin parity).
     approval.state = "executed"
     approval.executed_by = actor
     approval.executed_at = now
@@ -480,7 +492,7 @@ async def force_close_decision(
     if action not in {"approve", "reject", "execute"}:
         raise Conflict(details={"reason": "invalid_force_close_approval"})
     await admin_repo.lock_admin_changes(session)
-    await approvals.current_approver(session, actor, JOBS_FORCE_CLOSE)
+    actor_row = await approvals.current_approver(session, actor, JOBS_FORCE_CLOSE)
     peek = await session.scalar(
         select(AdminActionApproval.target_id).where(
             AdminActionApproval.id == approval_id,
@@ -499,6 +511,11 @@ async def force_close_decision(
         state="approved" if action == "execute" else "pending",
         now=now,
     )
+    # §3: approve/reject/execute of a financial (positive-exposure)
+    # force-close are super_admin-only — a moderator neither checks nor
+    # executes money-committing settlements, whatever the threshold.
+    if int(approval.amount_paise or 0) > 0 and actor_row.role != "super_admin":
+        raise Forbidden()
     operations: list[Any] = []
     if action == "execute":
         if actor == approval.maker_admin_id:

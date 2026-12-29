@@ -223,6 +223,188 @@ async def _already_released(session: TransactionSession, tranche_id: uuid.UUID) 
     return int(total or 0)
 
 
+async def _refund_all_conflicts(
+    session: TransactionSession,
+    *,
+    assignment: BookingAssignment,
+    work: list[Any],
+    prior: str,
+    now: dt.datetime,
+    start: dt.datetime,
+    arrived: Any,
+    tranches: list[EscrowTranche],
+) -> list[dict[str, Any]]:
+    """Policy-protected worker entitlement a ``refund_all`` would destroy.
+
+    E-3: an administrator's refund-all instruction may refund only
+    principal beyond the protected entitlement — established earned wages
+    **and** applicable cancellation guarantees. Where the policy-mode
+    entitlement exceeds the earned-only entitlement for any unit, the
+    instruction conflicts and must be refused with this breakdown; it is
+    never silently downgraded. Mirrors the settlement loop's branch rules
+    read-only (same skip rules, same protected = max(earned, guarantee)).
+    """
+    free_hours = int(assignment.terms_snapshot.get("cancel_free_window_hours", 12))
+    rows: list[dict[str, Any]] = []
+
+    def _policy_pct(unit: Any) -> int:
+        return _guarantee_percent(
+            assignment,
+            now=now,
+            start=start,
+            arrived=arrived is not None and unit.id == arrived.id,
+            free_hours=free_hours,
+        )
+
+    if assignment.payment_mode == "RECORD_ONLY":
+        records = list(
+            (
+                await session.execute(
+                    select(ExternalPaymentRecord).where(
+                        ExternalPaymentRecord.assignment_id == assignment.id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for unit in work:
+            if not isinstance(unit, HourlySession) or unit.status == "CANCELLED":
+                continue
+            earned = _earned(unit)
+            pct = _policy_pct(unit)
+            base_value = _hourly_base_value(unit)
+            guarantee = min(split(base_value, pct)[0], base_value) if pct else 0
+            protected = max(earned, guarantee)
+            primary = next(
+                (r for r in records if r.session_id == unit.id and r.kind == "primary"), None
+            )
+            already_agreed = int(primary.agreed_due_paise) if primary is not None else 0
+            if protected > max(earned, already_agreed):
+                rows.append(
+                    {
+                        "unit_id": str(unit.id),
+                        "tranche_id": None,
+                        "earned_paise": earned,
+                        "guarantee_paise": guarantee,
+                        "protected_paise": protected,
+                        "already_released_paise": 0,
+                        "available_paise": None,
+                        "existing_agreed_paise": already_agreed,
+                    }
+                )
+        return rows
+
+    for tranche in tranches:
+        if tranche.kind == "compensation":
+            continue
+        unit = next(
+            (
+                row
+                for row in work
+                if row.id
+                == (tranche.work_day_id if isinstance(row, WorkDay) else tranche.session_id)
+            ),
+            None,
+        )
+        if unit is None or unit.status in {"PAID", "CANCELLED", "DISPUTED"}:
+            continue
+        if tranche.status == "ON_HOLD_DISPUTE":
+            continue
+        # In-progress hourly hold: policy records max(earned, guarantee).
+        if (
+            isinstance(unit, HourlySession)
+            and tranche.kind in {"hourly", "topup"}
+            and unit.clock_in_at is not None
+            and unit.clock_out_at is None
+            and unit.status not in {"APPROVED", "AUTO_APPROVED", "DISPUTED"}
+        ):
+            pct = _policy_pct(unit)
+            base_value = _hourly_base_value(unit)
+            guarantee = min(split(base_value, pct)[0], base_value) if pct else 0
+            earned = _earned(unit)
+            if guarantee > earned:
+                rows.append(
+                    {
+                        "unit_id": str(unit.id),
+                        "tranche_id": str(tranche.id),
+                        "earned_paise": earned,
+                        "guarantee_paise": guarantee,
+                        "protected_paise": max(earned, guarantee),
+                        "already_released_paise": 0,
+                        "available_paise": None,
+                    }
+                )
+            continue
+        if tranche.kind == "topup" and _completed(unit):
+            continue
+        captured, reserved = await capacity(session, tranche.id)
+        available = captured - reserved
+        if available <= 0:
+            continue
+        earned = _earned(unit) if tranche.kind in {"day", "hourly"} else 0
+        guarantee = 0
+        if (
+            isinstance(unit, HourlySession)
+            and tranche.kind == "hourly"
+            and prior != "accepted_awaiting_funding"
+        ):
+            pct = _policy_pct(unit)
+            if pct > 0:
+                base_value = _hourly_base_value(unit)
+                guarantee = min(split(base_value, pct)[0], base_value)
+        already = await _already_released(session, tranche.id)
+        if earned or guarantee:
+            worker_policy = min(max(0, max(earned, guarantee) - already), available)
+            worker_earned = min(max(0, earned - already), available)
+            protected_gross = max(earned, guarantee)
+        elif (
+            tranche.kind in {"day", "hourly"}
+            and prior != "accepted_awaiting_funding"
+            and (unit.id == work[0].id or (arrived is not None and unit.id == arrived.id))
+        ):
+            pct = (
+                int(assignment.terms_snapshot.get("cancel_after_arrival_pct", 50))
+                if arrived is not None and unit.id == arrived.id
+                else (
+                    int(assignment.terms_snapshot.get("cancel_late_comp_pct", 25))
+                    if unit.id == work[0].id and now >= start - dt.timedelta(hours=free_hours)
+                    else 0
+                )
+            )
+            guarantee = split(int(tranche.amount_paise), pct)[0] if pct else 0
+            worker_policy = min(guarantee, available)
+            worker_earned = 0
+            protected_gross = guarantee
+        else:
+            continue
+        if worker_policy > worker_earned:
+            rows.append(
+                {
+                    "unit_id": str(unit.id),
+                    "tranche_id": str(tranche.id),
+                    "earned_paise": earned,
+                    "guarantee_paise": guarantee,
+                    "protected_paise": protected_gross,
+                    "already_released_paise": already,
+                    "available_paise": available,
+                    "worker_entitlement_paise": worker_policy,
+                    "max_refundable_paise": available - worker_policy,
+                }
+            )
+    return rows
+
+
+def refund_all_conflict_error(breakdown: list[dict[str, Any]]) -> Conflict:
+    """Structured refusal for a refund-all that hits protected entitlement."""
+    return Conflict(
+        details={
+            "reason": "refund_all_conflicts_with_protected_entitlement",
+            "settlement_breakdown": breakdown,
+        }
+    )
+
+
 async def cancel_with_settlement(
     session: TransactionSession,
     *,
@@ -241,8 +423,11 @@ async def cancel_with_settlement(
     administrator, never a party — the party-identity check, the Honour
     consequence and the ``CANCEL`` state-machine edge are all bypassed in
     favour of the dedicated ``ADMIN_FORCE_CLOSE`` edge and audit identity.
-    ``settlement_mode='refund_all'`` still protects established earned wages
-    (they are never forfeited) but pays no guarantee/compensation percentage.
+    ``settlement_mode='refund_all'`` (E-3) is refused with a structured
+    breakdown whenever the policy-mode protected entitlement (earned wages
+    or the applicable cancellation guarantee, whichever is greater) exceeds
+    the earned-only entitlement — it never silently downgrades a protected
+    amount. With no such conflict it refunds everything beyond earned.
     An open financial dispute refuses an admin force-close outright: the
     freeze owns adjudication and a settlement must not race it.
     """
@@ -280,8 +465,9 @@ async def cancel_with_settlement(
     free_hours = int(assignment.terms_snapshot.get("cancel_free_window_hours", 12))
 
     def _guarantee_pct(*, arrived_flag: bool) -> int:
-        # refund_all (D-18-G): earned wages stay protected, but no guarantee
-        # or compensation percentage is carved from unearned funds.
+        # refund_all (E-3): conflicts with protected entitlement are refused
+        # up front (see _refund_all_conflicts); absent a conflict it pays
+        # earned only and carves no guarantee/compensation percentage.
         if settlement_mode == "refund_all":
             return 0
         return _guarantee_percent(
@@ -309,6 +495,19 @@ async def cancel_with_settlement(
         .scalars()
         .all()
     )
+    if admin_force_close and settlement_mode == "refund_all":
+        conflicts = await _refund_all_conflicts(
+            session,
+            assignment=assignment,
+            work=work,
+            prior=prior,
+            now=now,
+            start=start,
+            arrived=arrived,
+            tranches=tranches,
+        )
+        if conflicts:
+            raise refund_all_conflict_error(conflicts)
     operations: list[uuid.UUID] = []
     held: list[str] = []
     for tranche in tranches:
@@ -781,6 +980,33 @@ async def force_close_exposure(
         if row.status not in {"CANCELLED", "DISPUTED"} and await _arrived(session, row, now):
             arrived = row
             break
+    if settlement_mode == "refund_all":
+        # E-3: exposure never prices a refund-all that would destroy
+        # policy-protected entitlement; the instruction is refused with
+        # the same structured breakdown settlement would raise.
+        check_tranches: list[EscrowTranche] = []
+        if assignment.payment_mode != "RECORD_ONLY":
+            check_tranches = list(
+                (
+                    await session.execute(
+                        select(EscrowTranche).where(EscrowTranche.assignment_id == assignment.id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        conflicts = await _refund_all_conflicts(
+            session,
+            assignment=assignment,
+            work=work,
+            prior=prior,
+            now=now,
+            start=start,
+            arrived=arrived,
+            tranches=check_tranches,
+        )
+        if conflicts:
+            raise refund_all_conflict_error(conflicts)
     if assignment.payment_mode == "RECORD_ONLY":
         exposure = 0
         records = list(

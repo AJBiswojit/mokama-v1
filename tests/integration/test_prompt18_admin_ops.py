@@ -25,6 +25,7 @@ from app.core.config import Settings
 from app.core.security import generate_token, hash_password
 from app.core.uow import UnitOfWork
 from app.db.models.identity import (
+    AdminActionApproval,
     AdminSession,
     AdminUser,
     AuthSession,
@@ -451,8 +452,10 @@ async def _operations(ops_env: OpsEnv, tranche_ids: list[uuid.UUID]) -> list[Pay
 
 
 async def test_force_close_policy_settlement_below_threshold(ops_env: OpsEnv) -> None:
+    # Corrective gate §3: below-threshold immediate execution of positive
+    # exposure is super_admin-only (a moderator maker routes to checker).
     booking = await _booked_job(ops_env, wage=60_000, capture=60_000)
-    _m, moderator = await ops_env.admin("moderator")
+    _m, moderator = await ops_env.admin("super_admin")
     resp = await ops_env.client.post(
         f"/api/v1/admin/jobs/{booking['job']}/force-close",
         headers=idem(moderator),
@@ -481,7 +484,13 @@ async def test_force_close_policy_settlement_below_threshold(ops_env: OpsEnv) ->
     assert "admin_force_close" in event[1]
 
 
-async def test_force_close_refund_all_protects_no_compensation(ops_env: OpsEnv) -> None:
+async def test_force_close_refund_all_refused_on_protected_guarantee(
+    ops_env: OpsEnv,
+) -> None:
+    # Corrective gate §2/E-3 (replaces the delivered earned-only refund_all
+    # expectation): the same late-cancel facts carry a 15_000 policy
+    # guarantee above the 0 earned entitlement, so refund_all conflicts
+    # and is refused with a structured breakdown — nothing settles.
     booking = await _booked_job(ops_env, wage=60_000, capture=60_000)
     _m, moderator = await ops_env.admin("moderator")
     resp = await ops_env.client.post(
@@ -489,18 +498,27 @@ async def test_force_close_refund_all_protects_no_compensation(ops_env: OpsEnv) 
         headers=idem(moderator),
         json={"reason": "fraud_suspected", "settlement_mode": "refund_all"},
     )
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["exposure_paise"] == 0  # nothing earned, no compensation carved
-    ops = await _operations(ops_env, booking["tranches"])
-    assert {o.kind for o in ops} == {"REFUND"}
-    assert int(ops[0].requested_amount_paise) == 60_000
+    assert resp.status_code == 409, resp.text
+    details = resp.json()["error"]["details"]
+    assert details["reason"] == "refund_all_conflicts_with_protected_entitlement"
+    row = details["settlement_breakdown"][0]
+    assert row["earned_paise"] == 0
+    assert row["guarantee_paise"] == 15_000
+    assert row["protected_paise"] == 15_000
+    assert row["available_paise"] == 60_000
+    assert row["worker_entitlement_paise"] == 15_000
+    assert row["max_refundable_paise"] == 45_000
+    assert await _operations(ops_env, booking["tranches"]) == []
+    job_status = await _scalar(ops_env.sessions, select(Job.status).where(Job.id == booking["job"]))
+    assert job_status == "BOOKED"
 
 
 async def test_force_close_above_threshold_maker_checker(ops_env: OpsEnv) -> None:
     # 25% of 3_000_000 = 750_000 > the seeded 500_000 maker-checker threshold.
     booking = await _booked_job(ops_env, wage=3_000_000, capture=3_000_000)
     _a, maker = await ops_env.admin("moderator")
-    _b, checker = await ops_env.admin("moderator")
+    # §3: positive-exposure dispositions are super_admin-only.
+    _b, checker = await ops_env.admin("super_admin")
     body = {"reason": "site_closed_by_authority", "settlement_mode": "policy"}
 
     proposed = await ops_env.client.post(
@@ -556,7 +574,7 @@ async def test_force_close_above_threshold_maker_checker(ops_env: OpsEnv) -> Non
 async def test_force_close_checker_rejection_changes_nothing(ops_env: OpsEnv) -> None:
     booking = await _booked_job(ops_env, wage=3_000_000, capture=3_000_000)
     _a, maker = await ops_env.admin("moderator")
-    _b, checker = await ops_env.admin("moderator")
+    _b, checker = await ops_env.admin("super_admin")  # §3: super_admin-only
     body = {"reason": "under_review", "settlement_mode": "policy"}
     proposed = await ops_env.client.post(
         f"/api/v1/admin/jobs/{booking['job']}/force-close", headers=idem(maker), json=body
@@ -572,6 +590,246 @@ async def test_force_close_checker_rejection_changes_nothing(ops_env: OpsEnv) ->
     assert await _operations(ops_env, booking["tranches"]) == []
     job_status = await _scalar(ops_env.sessions, select(Job.status).where(Job.id == booking["job"]))
     assert job_status == "BOOKED"
+
+
+# ---------------------------------------------------------------------------
+# Corrective gate §2/§3: protected-entitlement refund refusal, the mandatory
+# 80_000/10_000/20_000/60_000 example, 12h boundaries, RECORD_ONLY parity and
+# super_admin-only financial force-close authority.
+# ---------------------------------------------------------------------------
+
+
+async def test_force_close_refund_all_early_no_conflict_executes(ops_env: OpsEnv) -> None:
+    """Early cancel: no guarantee, nothing earned — refund_all is clean.
+
+    Also proves the §3 zero-exposure moderator path executes immediately.
+    """
+    booking = await _booked_job(ops_env, wage=60_000, capture=60_000)
+    # Factory start is NOW-26h, so the free window opens at NOW-38h.
+    ops_env.clock.set(NOW - dt.timedelta(hours=39))
+    _m, moderator = await ops_env.admin("moderator")
+    resp = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{booking['job']}/force-close",
+        headers=idem(moderator),
+        json={"reason": "listing_duplicate", "settlement_mode": "refund_all"},
+    )
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()
+    assert payload["state"] == "executed" and payload["exposure_paise"] == 0
+    ops = await _operations(ops_env, booking["tranches"])
+    assert [(o.kind, int(o.requested_amount_paise)) for o in ops] == [("REFUND", 60_000)]
+
+
+async def _hourly_booked(ops_env: OpsEnv, **kwargs: Any) -> dict[str, Any]:
+    booking = await hourly_booking(ops_env.sessions, ops_env.clock, **kwargs)
+    await _set_job_status(ops_env.sessions, booking["job"], "BOOKED")
+    return booking
+
+
+async def test_force_close_mandatory_example_policy_and_refund_all_refusal(
+    ops_env: OpsEnv,
+) -> None:
+    """Gate §2 mandatory example over an 80_000 hourly capture: 10_000
+    earned, 20_000 late guarantee (25%), 60_000 refundable under policy;
+    refund_all conflicts because the guarantee exceeds earned."""
+    booking = await _hourly_booked(ops_env, rate=20_000, payable_minutes=30, max_minutes=240)
+    _s, super_admin = await ops_env.admin("super_admin")
+    resp = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{booking['job']}/force-close",
+        headers=idem(super_admin),
+        json={"reason": "site_closed", "settlement_mode": "policy"},
+    )
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()
+    assert payload["state"] == "executed"
+    assert payload["exposure_paise"] == 20_000
+    ops = await _operations(ops_env, booking["tranches"])
+    by_kind: dict[str, int] = {}
+    for o in ops:
+        by_kind[o.kind] = by_kind.get(o.kind, 0) + int(o.requested_amount_paise)
+    assert by_kind == {"RELEASE": 20_000, "REFUND": 60_000}
+
+    booking2 = await _hourly_booked(ops_env, rate=20_000, payable_minutes=30, max_minutes=240)
+    refused = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{booking2['job']}/force-close",
+        headers=idem(super_admin),
+        json={"reason": "site_closed", "settlement_mode": "refund_all"},
+    )
+    assert refused.status_code == 409, refused.text
+    details = refused.json()["error"]["details"]
+    assert details["reason"] == "refund_all_conflicts_with_protected_entitlement"
+    row = details["settlement_breakdown"][0]
+    assert row["earned_paise"] == 10_000
+    assert row["guarantee_paise"] == 20_000
+    assert row["protected_paise"] == 20_000
+    assert row["available_paise"] == 80_000
+    assert row["worker_entitlement_paise"] == 20_000
+    assert row["max_refundable_paise"] == 60_000
+    assert await _operations(ops_env, booking2["tranches"]) == []
+    approvals = await _all(
+        ops_env.sessions,
+        select(AdminActionApproval).where(AdminActionApproval.target_id == booking2["job"]),
+    )
+    assert approvals == []  # refusal precedes any approval persistence
+    job_status = await _scalar(
+        ops_env.sessions, select(Job.status).where(Job.id == booking2["job"])
+    )
+    assert job_status == "BOOKED"
+
+
+async def test_force_close_refund_all_allowed_when_earned_covers_guarantee(
+    ops_env: OpsEnv,
+) -> None:
+    """Earned 30_000 ≥ guarantee 20_000: refund_all pays earned only."""
+    booking = await _hourly_booked(ops_env, rate=20_000, payable_minutes=90, max_minutes=240)
+    _s, super_admin = await ops_env.admin("super_admin")
+    resp = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{booking['job']}/force-close",
+        headers=idem(super_admin),
+        json={"reason": "fraud_suspected", "settlement_mode": "refund_all"},
+    )
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()
+    assert payload["state"] == "executed" and payload["exposure_paise"] == 30_000
+    ops = await _operations(ops_env, booking["tranches"])
+    by_kind: dict[str, int] = {}
+    for o in ops:
+        by_kind[o.kind] = by_kind.get(o.kind, 0) + int(o.requested_amount_paise)
+    assert by_kind == {"RELEASE": 30_000, "REFUND": 50_000}
+
+
+async def test_force_close_twelve_hour_boundary(ops_env: OpsEnv) -> None:
+    """§2: the late-compensation window opens exactly at start-12h."""
+    boundary = NOW - dt.timedelta(hours=38)  # factory start is NOW-26h
+    cases = [
+        (boundary - dt.timedelta(seconds=1), 0, {"REFUND": 80_000}),
+        (boundary, 20_000, {"RELEASE": 20_000, "REFUND": 60_000}),
+        (boundary + dt.timedelta(seconds=1), 20_000, {"RELEASE": 20_000, "REFUND": 60_000}),
+    ]
+    for instant, exposure_paise, expected_ops in cases:
+        booking = await _booked_job(ops_env, wage=80_000, capture=80_000)
+        ops_env.clock.set(instant)
+        _s, super_admin = await ops_env.admin("super_admin")
+        resp = await ops_env.client.post(
+            f"/api/v1/admin/jobs/{booking['job']}/force-close",
+            headers=idem(super_admin),
+            json={"reason": "boundary_probe", "settlement_mode": "policy"},
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["exposure_paise"] == exposure_paise
+        ops = await _operations(ops_env, booking["tranches"])
+        by_kind = {o.kind: int(o.requested_amount_paise) for o in ops}
+        assert by_kind == expected_ops
+
+
+async def test_moderator_positive_exposure_requires_super_admin_checker(
+    ops_env: OpsEnv,
+) -> None:
+    """§3: below-threshold positive exposure never executes by a moderator;
+    only a super_admin checks and executes it."""
+    booking = await _booked_job(ops_env, wage=60_000, capture=60_000)
+    _a, maker = await ops_env.admin("moderator")
+    _b, other_moderator = await ops_env.admin("moderator")
+    _c, super_admin = await ops_env.admin("super_admin")
+    body = {"reason": "employer_unreachable", "settlement_mode": "policy"}
+
+    proposed = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{booking['job']}/force-close", headers=idem(maker), json=body
+    )
+    assert proposed.status_code == 200, proposed.text
+    payload = proposed.json()
+    assert payload["state"] == "pending" and payload["requires_approval"] is True
+    assert payload["exposure_paise"] == 15_000
+    approval_id = payload["approval_id"]
+    assert await _operations(ops_env, booking["tranches"]) == []
+
+    for action in ("approve", "reject"):
+        denied = await ops_env.client.post(
+            f"/api/v1/admin/jobs/{booking['job']}/force-close/approvals/{approval_id}/{action}",
+            headers=idem(other_moderator),
+            json=body,
+        )
+        assert denied.status_code == 403, (action, denied.text)
+
+    approved = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{booking['job']}/force-close/approvals/{approval_id}/approve",
+        headers=idem(super_admin),
+        json=body,
+    )
+    assert approved.status_code == 200, approved.text
+
+    mod_execute = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{booking['job']}/force-close/approvals/{approval_id}/execute",
+        headers=idem(other_moderator),
+        json=body,
+    )
+    assert mod_execute.status_code == 403, mod_execute.text
+
+    executed = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{booking['job']}/force-close/approvals/{approval_id}/execute",
+        headers=idem(super_admin),
+        json=body,
+    )
+    assert executed.status_code == 200, executed.text
+    ops = await _operations(ops_env, booking["tranches"])
+    by_kind = {o.kind: int(o.requested_amount_paise) for o in ops}
+    assert by_kind == {"RELEASE": 15_000, "REFUND": 45_000}
+
+
+async def test_force_close_record_only_policy_supplement_and_refund_all_refusal(
+    ops_env: OpsEnv,
+) -> None:
+    """§2 RECORD_ONLY parity: the guarantee above the agreed obligation is
+    a supplement under policy and a structured refusal under refund_all."""
+    from app.modules.work import hourly_lifecycle
+
+    from tests.integration.test_work_hourly_cancellation_policy import (
+        _clock_out,
+        _records_of,
+        _trusted_arrival,
+    )
+    from tests.integration.test_work_hourly_execution import START, _seed_hourly, _settings
+
+    employer, _worker, job_id, session_id = await _seed_hourly(ops_env.sessions)
+    await _trusted_arrival(ops_env.sessions, session_id, at=START)
+    await _clock_out(ops_env.sessions, session_id, START + dt.timedelta(minutes=60))
+    async with UnitOfWork(ops_env.sessions) as uow:
+        await hourly_lifecycle.approve(
+            uow.session,
+            session_id=session_id,
+            actor_id=employer,
+            actor_type="employer",
+            now=START + dt.timedelta(minutes=61),
+            settings=_settings(),
+        )
+    ops_env.clock.set(START + dt.timedelta(hours=2))
+    _s, super_admin = await ops_env.admin("super_admin")
+
+    refused = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{job_id}/force-close",
+        headers=idem(super_admin),
+        json={"reason": "site_closed", "settlement_mode": "refund_all"},
+    )
+    assert refused.status_code == 409, refused.text
+    row = refused.json()["error"]["details"]["settlement_breakdown"][0]
+    assert row["earned_paise"] == 10_000
+    assert row["guarantee_paise"] == 20_000
+    assert row["protected_paise"] == 20_000
+    assert row["existing_agreed_paise"] == 10_000
+    assert len(await _records_of(ops_env.sessions, session_id)) == 1
+
+    executed = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{job_id}/force-close",
+        headers=idem(super_admin),
+        json={"reason": "site_closed", "settlement_mode": "policy"},
+    )
+    assert executed.status_code == 200, executed.text
+    assert executed.json()["exposure_paise"] == 20_000
+    records = await _records_of(ops_env.sessions, session_id)
+    assert [r.kind for r in records] == ["primary", "cancellation_supplement"]
+    assert records[1].balance_paise == 10_000
+    job_status = await _scalar(ops_env.sessions, select(Job.status).where(Job.id == job_id))
+    assert job_status == "CANCELLED"
 
 
 # ---------------------------------------------------------------------------
