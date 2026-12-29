@@ -1067,6 +1067,19 @@ async def test_every_protected_route_checks_current_permission(admin_env: Enviro
             "workers",
             "payments",
             "disputes",
+            # Prompt 18 operations console (D-18-A/G): super_admin holds
+            # every permission behind these sections, including the
+            # super_admin-only delete / data-request manage / audit read.
+            "dashboard",
+            "stats",
+            "ai",
+            "users",
+            "jobs",
+            "reports",
+            "risk-flags",
+            "data-requests",
+            "audit-log",
+            "audit-log.csv",
             *QUEUES,
         },
     }
@@ -1090,6 +1103,13 @@ async def test_every_protected_route_checks_current_permission(admin_env: Enviro
                 "appeal_id",
                 "tranche_id",
                 "operation_id",
+                # Prompt 18 operations console path params.
+                "user_id",
+                "job_id",
+                "report_id",
+                "flag_id",
+                "request_id",
+                "item_id",
             ]:
                 path = path.replace("{" + name + "}", random_id)
             for method in methods:
@@ -1109,6 +1129,24 @@ async def test_every_protected_route_checks_current_permission(admin_env: Enviro
                     # permission (masked queue/detail/alerts) but never the
                     # management permission behind mutations.
                     or (section == "disputes" and method == "get" and role == "support")
+                    # Prompt 18 (D-18-A/G) operations console reach.
+                    or (section in {"dashboard", "stats"} and method == "get")
+                    or (section == "ai" and role in {"moderator", "super_admin"})
+                    or (
+                        section in {"users", "jobs", "reports", "risk-flags", "data-requests"}
+                        and method == "get"
+                    )
+                    or (
+                        section == "users"
+                        and method == "post"
+                        and role == "moderator"
+                        and "delete" not in suffix
+                    )
+                    or (
+                        section in {"jobs", "reports", "risk-flags"}
+                        and method == "post"
+                        and role in {"moderator", "super_admin"}
+                    )
                 )
                 assert (response.status_code != 403) == permitted, (
                     role,

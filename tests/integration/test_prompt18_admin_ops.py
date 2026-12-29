@@ -1,0 +1,1057 @@
+"""Prompt 18 admin console: permission matrix, user/job moderation,
+force-close money outcomes with maker-checker, safety blocks/reports,
+restricted-session read-only views, audit viewer/CSV, settings editor,
+payments-console reuse and the honour-appeal overdue timer.
+
+Drives the real ASGI app over real PostgreSQL/Redis with real admin
+(TOTP-enrolled, recent-auth) and user sessions — the same machinery the
+Prompt 06/08/17 suites use, not mocked authorization.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import uuid
+from base64 import urlsafe_b64encode
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+import pyotp
+import pytest
+from app.core.clock import FrozenClock, SystemClock
+from app.core.config import Settings
+from app.core.security import generate_token, hash_password
+from app.core.uow import UnitOfWork
+from app.db.models.identity import (
+    AdminSession,
+    AdminUser,
+    AuthSession,
+    User,
+    UserRoleAssignment,
+    WorkerProfile,
+)
+from app.db.models.jobs import Job, JobStatusEvent
+from app.db.models.payments import (
+    LedgerEntry,
+    LedgerGroup,
+    PaymentCapture,
+    PaymentOperation,
+    ReconciliationItem,
+    ReconciliationRun,
+)
+from app.db.models.trust_ops import AISuggestion, AuditLog, DataRequest, OutboxEvent, RiskFlag
+from app.main import create_app
+from app.modules.admin_auth.credentials import HashSlots
+from app.modules.admin_auth.service import AdminAuth
+from app.modules.auth.tokens import issue_access
+from app.modules.honour import service as honour_service
+from app.modules.honour.events import label_for
+from app.modules.reference.seed import run_seed
+from app.modules.scheduler.handlers import honour_appeal_overdue
+from sqlalchemy import select
+
+from tests.integration.test_disputes import NOW, _settings, daily_booking, hourly_booking
+from tests.integration.test_disputes_admin import _run_handler
+from tests.integration.test_honour_api import StubSettings
+from tests.integration.test_honour_engine import add_job
+
+pytestmark = pytest.mark.integration
+
+PASSWORD = "stable river marsh canoe"
+
+
+@dataclass
+class OpsEnv:
+    settings: Settings
+    clock: FrozenClock
+    sessions: Any
+    client: httpx.AsyncClient
+    app: Any
+
+    @property
+    def admin_service(self) -> AdminAuth:
+        return AdminAuth(self.sessions, self.settings, self.clock, HashSlots())
+
+    async def admin(self, role: str = "super_admin") -> tuple[uuid.UUID, dict[str, str]]:
+        actor = uuid.uuid4()
+        secret = pyotp.random_base32()
+        async with UnitOfWork(self.sessions) as uow:
+            admin = AdminUser(
+                id=actor,
+                email=f"{actor}@example.test",
+                full_name="Prompt18 Admin",
+                role=role,
+                password_hash=hash_password(PASSWORD),
+                totp_enabled=True,
+                totp_secret_encrypted=self.admin_service.cipher.encrypt(
+                    secret, f"admin-totp:{actor}"
+                ),
+                review_identity_attested=True,
+                status="active",
+            )
+            uow.session.raw.add(admin)
+            await uow.session.flush()
+            pair = await self.admin_service._issue(uow.session, admin, self.clock.now())
+            await uow.session.flush()
+            record = await uow.session.raw.get(
+                AdminSession, self.admin_service.parse(str(pair["access_token"])).session
+            )
+            assert record is not None
+            record.recent_totp_at = self.clock.now()
+        return actor, {"Authorization": f"Bearer {pair['access_token']}"}
+
+    async def user(
+        self, roles: tuple[str, ...] = ("worker",), *, status: str = "active"
+    ) -> tuple[uuid.UUID, dict[str, str]]:
+        user_id = uuid.uuid4()
+        session_id = uuid.uuid4()
+        now = self.clock.now()
+        async with UnitOfWork(self.sessions) as uow:
+            uow.session.raw.add(
+                User(
+                    id=user_id,
+                    phone_e164=f"+919{(int.from_bytes(user_id.bytes[:4], 'big') % 10**9):09d}",
+                    phone_verified_at=now,
+                    language="en",
+                    status=status,
+                )
+            )
+            await uow.session.flush()
+            for role in roles:
+                uow.session.raw.add(
+                    UserRoleAssignment(user_id=user_id, role=role, role_status="active")
+                )
+            uow.session.raw.add(
+                AuthSession(
+                    id=session_id,
+                    user_id=user_id,
+                    family_id=uuid.uuid4(),
+                    token_hash=f"auth-token-hash:{session_id}",
+                    auth_method="otp",
+                    issued_at=now,
+                    expires_at=now + dt.timedelta(days=1),
+                )
+            )
+        token = issue_access(
+            self.settings, user_id=user_id, session_id=session_id, roles=list(roles), now=now
+        )
+        return user_id, {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture
+async def ops_env(
+    test_settings: Settings,
+    sessionmaker: Any,
+    truncate_tables: None,
+    frozen_clock: FrozenClock,
+) -> AsyncIterator[OpsEnv]:
+    settings = test_settings.model_copy(
+        update={
+            "admin_jwt_secrets": [generate_token()],
+            "jwt_secrets": [generate_token()],
+            "identity_encryption_keys": [
+                urlsafe_b64encode(uuid.uuid4().bytes + uuid.uuid4().bytes).decode()
+            ],
+        }
+    )
+    frozen_clock.set(NOW)
+    await run_seed(sessionmaker)
+    app = create_app(settings, clock=frozen_clock)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        yield OpsEnv(settings, frozen_clock, sessionmaker, client, app)
+
+
+def idem(headers: dict[str, str]) -> dict[str, str]:
+    return {**headers, "Idempotency-Key": uuid.uuid4().hex}
+
+
+async def _scalar(sessions: Any, stmt: Any) -> Any:
+    async with UnitOfWork(sessions) as uow:
+        return await uow.session.scalar(stmt)
+
+
+async def _first(sessions: Any, stmt: Any) -> Any:
+    async with UnitOfWork(sessions) as uow:
+        row = (await uow.session.execute(stmt)).first()
+    return row
+
+
+async def _all(sessions: Any, stmt: Any) -> list[Any]:
+    async with UnitOfWork(sessions) as uow:
+        rows = list((await uow.session.execute(stmt)).scalars().all())
+    return rows
+
+
+async def _set_job_status(sessions: Any, job_id: uuid.UUID, status: str) -> None:
+    async with UnitOfWork(sessions) as uow:
+        job = await uow.session.raw.get_one(Job, job_id)
+        job.status = status
+
+
+# ---------------------------------------------------------------------------
+# Dashboard + AI usage
+# ---------------------------------------------------------------------------
+
+
+async def test_dashboard_counts_and_role_gate(ops_env: OpsEnv) -> None:
+    async with UnitOfWork(ops_env.sessions) as uow:
+        uow.session.raw.add(
+            AISuggestion(
+                feature="dispute_summary",
+                input_ref="prompt18-test",
+                output={},
+                model="test-model",
+                cost_estimate_paise=123,
+            )
+        )
+    unauth = await ops_env.client.get("/api/v1/admin/dashboard")
+    assert unauth.status_code == 401
+    _actor, support = await ops_env.admin("support")
+    _mod, moderator = await ops_env.admin("moderator")
+    for headers in (support, moderator):
+        resp = await ops_env.client.get("/api/v1/admin/dashboard", headers=headers)
+        assert resp.status_code == 200, resp.text
+        payload = resp.json()
+        assert payload["users_total"] >= 0
+        assert payload["queue_sizes"]["reports_open"] == 0
+        assert payload["ai_usage_30d"]["cost_paise"] == 123
+        assert payload["cache_ttl_seconds"] == 45
+    # G8 alias serves the same surface.
+    alias = await ops_env.client.get("/api/v1/admin/stats", headers=support)
+    assert alias.status_code == 200
+    usage = await ops_env.client.get("/api/v1/admin/ai/usage", headers=moderator)
+    assert usage.status_code == 200
+    assert usage.json()["total_cost_paise"] == 123
+    support_usage = await ops_env.client.get("/api/v1/admin/ai/usage", headers=support)
+    assert support_usage.status_code == 403  # AI console is moderator+ (G8)
+
+
+# ---------------------------------------------------------------------------
+# Permission matrix (allowed/denied per role across new admin endpoints)
+# ---------------------------------------------------------------------------
+
+
+async def test_permission_matrix_denials(ops_env: OpsEnv) -> None:
+    target_id, _target_headers = await ops_env.user()
+    job_id = uuid.uuid4()
+    employer_id, _e = await ops_env.user(roles=("employer",))
+    await add_job(ops_env.sessions, job_id=job_id, employer_id=employer_id)
+    async with UnitOfWork(ops_env.sessions) as uow:
+        flag = RiskFlag(user_id=target_id, flag_type="rapid_cancellations", score=10, status="open")
+        request_row = DataRequest(user_id=target_id, request_type="export", status="requested")
+        uow.session.raw.add_all([flag, request_row])
+        await uow.session.flush()
+        flag_id, request_id = flag.id, request_row.id
+
+    _s, support = await ops_env.admin("support")
+    _m, moderator = await ops_env.admin("moderator")
+    _sa, super_admin = await ops_env.admin("super_admin")
+    reason = {"reason": "matrix check"}
+    denied_cases = [
+        # support: read-only operations roles
+        ("post", f"/api/v1/admin/users/{target_id}/suspend", support, reason),
+        ("post", f"/api/v1/admin/users/{target_id}/restore", support, reason),
+        ("post", f"/api/v1/admin/jobs/{job_id}/hide", support, reason),
+        ("post", f"/api/v1/admin/jobs/{job_id}/force-close", support, {"reason": "x"}),
+        ("post", f"/api/v1/admin/risk-flags/{flag_id}/review", support, {"status": "dismissed"}),
+        (
+            "post",
+            f"/api/v1/admin/data-requests/{request_id}/update",
+            support,
+            {"status": "completed"},
+        ),
+        ("get", "/api/v1/admin/audit-log", support, None),
+        ("get", "/api/v1/admin/audit-log.csv", support, None),
+        # moderator: super_admin-only surfaces stay denied
+        ("get", "/api/v1/admin/audit-log", moderator, None),
+        ("get", "/api/v1/admin/audit-log.csv", moderator, None),
+        (
+            "post",
+            f"/api/v1/admin/data-requests/{request_id}/update",
+            moderator,
+            {"status": "completed"},
+        ),
+        ("post", f"/api/v1/admin/users/{target_id}/delete", moderator, reason),
+    ]
+    for method, path, headers, body in denied_cases:
+        call = getattr(ops_env.client, method)
+        if method == "post":
+            resp = await call(path, headers=idem(headers), json=body)
+        else:
+            resp = await call(path, headers=idem(headers))
+        assert resp.status_code == 403, (method, path, resp.status_code, resp.text)
+
+    # super_admin reaches the audit surface; moderator reaches moderation reads.
+    assert (
+        await ops_env.client.get("/api/v1/admin/audit-log", headers=super_admin)
+    ).status_code == 200
+    assert (await ops_env.client.get("/api/v1/admin/users", headers=moderator)).status_code == 200
+    assert (await ops_env.client.get("/api/v1/admin/jobs", headers=support)).status_code == 200
+    assert (
+        await ops_env.client.get("/api/v1/admin/risk-flags", headers=support)
+    ).status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# User lifecycle: suspend/restore/delete
+# ---------------------------------------------------------------------------
+
+
+async def test_user_suspend_restore_delete_lifecycle(ops_env: OpsEnv) -> None:
+    target_id, _h = await ops_env.user()
+    _m, moderator = await ops_env.admin("moderator")
+    _sa, super_admin = await ops_env.admin("super_admin")
+
+    suspended = await ops_env.client.post(
+        f"/api/v1/admin/users/{target_id}/suspend",
+        headers=idem(moderator),
+        json={"reason": "policy_violation"},
+    )
+    assert suspended.status_code == 200, suspended.text
+    assert suspended.json()["status"] == "suspended"
+    status = await _scalar(ops_env.sessions, select(User.status).where(User.id == target_id))
+    assert status == "suspended"
+    revoked = await _scalar(
+        ops_env.sessions,
+        select(AuthSession.revoked_at).where(AuthSession.user_id == target_id),
+    )
+    assert revoked is not None  # every live session revoked on suspension
+    assert (
+        await _scalar(
+            ops_env.sessions,
+            select(AuditLog.id).where(AuditLog.action == "admin.user_suspended"),
+        )
+        is not None
+    )
+    assert (
+        await _scalar(
+            ops_env.sessions,
+            select(OutboxEvent.id).where(OutboxEvent.event_type == "account.suspended"),
+        )
+        is not None
+    )
+
+    again = await ops_env.client.post(
+        f"/api/v1/admin/users/{target_id}/suspend",
+        headers=idem(moderator),
+        json={"reason": "policy_violation"},
+    )
+    assert again.status_code == 409
+
+    restored = await ops_env.client.post(
+        f"/api/v1/admin/users/{target_id}/restore",
+        headers=idem(moderator),
+        json={"reason": "appeal_accepted"},
+    )
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["status"] == "active"  # active role assignment present
+
+    deleted = await ops_env.client.post(
+        f"/api/v1/admin/users/{target_id}/delete",
+        headers=idem(super_admin),
+        json={"reason": "account_closure"},
+    )
+    assert deleted.status_code == 200, deleted.text
+    row = await _first(
+        ops_env.sessions,
+        select(User.status, User.deleted_at).where(User.id == target_id),
+    )
+    assert row[0] == "deleted" and row[1] is not None
+
+
+async def test_user_delete_blocked_with_pending_money(ops_env: OpsEnv) -> None:
+    booking = await daily_booking(ops_env.sessions, ops_env.clock)
+    _sa, super_admin = await ops_env.admin("super_admin")
+    resp = await ops_env.client.post(
+        f"/api/v1/admin/users/{booking['worker']}/delete",
+        headers=idem(super_admin),
+        json={"reason": "closure"},
+    )
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["error"]["details"]["reason"] == "pending_money"
+
+
+async def test_user_list_and_detail_are_masked_and_audited(ops_env: OpsEnv) -> None:
+    target_id, _h = await ops_env.user()
+    _s, support = await ops_env.admin("support")
+    listing = await ops_env.client.get(
+        f"/api/v1/admin/users?phone_suffix={target_id.hex[:0] or ''}4", headers=support
+    )
+    # phone suffix search exercised below with the real suffix instead.
+    async with UnitOfWork(ops_env.sessions) as uow:
+        phone = await uow.session.scalar(select(User.phone_e164).where(User.id == target_id))
+    listing = await ops_env.client.get(
+        f"/api/v1/admin/users?phone_suffix={phone[-4:]}", headers=support
+    )
+    assert listing.status_code == 200
+    items = listing.json()["items"]
+    assert any(i["id"] == str(target_id) for i in items)
+    assert all(
+        i["phone_masked"].endswith(phone[-4:]) and phone not in i["phone_masked"] for i in items
+    )
+
+    detail = await ops_env.client.get(f"/api/v1/admin/users/{target_id}", headers=support)
+    assert detail.status_code == 200, detail.text
+    payload = detail.json()
+    assert payload["id"] == str(target_id)
+    assert "roles" in payload and "risk_flags" in payload
+    assert (
+        await _scalar(
+            ops_env.sessions,
+            select(AuditLog.id).where(AuditLog.action == "admin.user_detail_read"),
+        )
+        is not None
+    )
+
+
+# ---------------------------------------------------------------------------
+# Jobs: hide/unhide, force-close
+# ---------------------------------------------------------------------------
+
+
+async def test_job_hide_unhide_admin_toggle(ops_env: OpsEnv) -> None:
+    job_id = uuid.uuid4()
+    employer_id, _e = await ops_env.user(roles=("employer",))
+    await add_job(ops_env.sessions, job_id=job_id, employer_id=employer_id)
+    _m, moderator = await ops_env.admin("moderator")
+
+    hidden = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{job_id}/hide",
+        headers=idem(moderator),
+        json={"reason": "spam_listing"},
+    )
+    assert hidden.status_code == 200, hidden.text
+    assert hidden.json()["is_hidden"] is True
+    listed = await ops_env.client.get("/api/v1/admin/jobs?is_hidden=true", headers=moderator)
+    assert any(j["id"] == str(job_id) for j in listed.json()["items"])
+
+    shown = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{job_id}/unhide", headers=idem(moderator), json={"reason": "restored"}
+    )
+    assert shown.status_code == 200
+    assert shown.json()["is_hidden"] is False
+
+
+async def _booked_job(ops_env: OpsEnv, **kwargs: Any) -> dict[str, Any]:
+    booking = await daily_booking(ops_env.sessions, ops_env.clock, **kwargs)
+    await _set_job_status(ops_env.sessions, booking["job"], "BOOKED")
+    return booking
+
+
+async def _operations(ops_env: OpsEnv, tranche_ids: list[uuid.UUID]) -> list[PaymentOperation]:
+    return await _all(
+        ops_env.sessions,
+        select(PaymentOperation).where(PaymentOperation.tranche_id.in_(tranche_ids)),
+    )
+
+
+async def test_force_close_policy_settlement_below_threshold(ops_env: OpsEnv) -> None:
+    booking = await _booked_job(ops_env, wage=60_000, capture=60_000)
+    _m, moderator = await ops_env.admin("moderator")
+    resp = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{booking['job']}/force-close",
+        headers=idem(moderator),
+        json={"reason": "employer_unreachable", "settlement_mode": "policy"},
+    )
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()
+    assert payload["state"] == "executed" and payload["requires_approval"] is False
+    assert payload["exposure_paise"] == 15_000  # E9 late compensation 25% of 60_000
+    ops = await _operations(ops_env, booking["tranches"])
+    by_kind = {o.kind: int(o.requested_amount_paise) for o in ops}
+    assert by_kind.get("RELEASE") == 15_000
+    assert by_kind.get("REFUND") == 45_000
+    job = await _first(
+        ops_env.sessions,
+        select(Job.status, Job.cancelled_by).where(Job.id == booking["job"]),
+    )
+    assert tuple(job) == ("CANCELLED", "admin")
+    event = await _first(
+        ops_env.sessions,
+        select(JobStatusEvent.actor_type, JobStatusEvent.occurrence_key).where(
+            JobStatusEvent.job_id == booking["job"]
+        ),
+    )
+    assert event[0] == "admin"
+    assert "admin_force_close" in event[1]
+
+
+async def test_force_close_refund_all_protects_no_compensation(ops_env: OpsEnv) -> None:
+    booking = await _booked_job(ops_env, wage=60_000, capture=60_000)
+    _m, moderator = await ops_env.admin("moderator")
+    resp = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{booking['job']}/force-close",
+        headers=idem(moderator),
+        json={"reason": "fraud_suspected", "settlement_mode": "refund_all"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["exposure_paise"] == 0  # nothing earned, no compensation carved
+    ops = await _operations(ops_env, booking["tranches"])
+    assert {o.kind for o in ops} == {"REFUND"}
+    assert int(ops[0].requested_amount_paise) == 60_000
+
+
+async def test_force_close_above_threshold_maker_checker(ops_env: OpsEnv) -> None:
+    # 25% of 3_000_000 = 750_000 > the seeded 500_000 maker-checker threshold.
+    booking = await _booked_job(ops_env, wage=3_000_000, capture=3_000_000)
+    _a, maker = await ops_env.admin("moderator")
+    _b, checker = await ops_env.admin("moderator")
+    body = {"reason": "site_closed_by_authority", "settlement_mode": "policy"}
+
+    proposed = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{booking['job']}/force-close", headers=idem(maker), json=body
+    )
+    assert proposed.status_code == 200, proposed.text
+    payload = proposed.json()
+    assert payload["state"] == "pending" and payload["requires_approval"] is True
+    assert payload["exposure_paise"] == 750_000
+    approval_id = payload["approval_id"]
+    # Nothing settled while the checker gate is pending.
+    assert await _operations(ops_env, booking["tranches"]) == []
+    job_status = await _scalar(ops_env.sessions, select(Job.status).where(Job.id == booking["job"]))
+    assert job_status == "BOOKED"
+
+    # The maker cannot approve (or execute) their own proposal.
+    self_approve = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{booking['job']}/force-close/approvals/{approval_id}/approve",
+        headers=idem(maker),
+        json=body,
+    )
+    assert self_approve.status_code == 403, self_approve.text
+
+    approved = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{booking['job']}/force-close/approvals/{approval_id}/approve",
+        headers=idem(checker),
+        json=body,
+    )
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["state"] == "approved"
+
+    self_execute = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{booking['job']}/force-close/approvals/{approval_id}/execute",
+        headers=idem(maker),
+        json=body,
+    )
+    assert self_execute.status_code == 403, self_execute.text
+
+    executed = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{booking['job']}/force-close/approvals/{approval_id}/execute",
+        headers=idem(checker),
+        json=body,
+    )
+    assert executed.status_code == 200, executed.text
+    assert executed.json()["state"] == "executed"
+    ops = await _operations(ops_env, booking["tranches"])
+    releases = [o for o in ops if o.kind == "RELEASE"]
+    assert len(releases) == 1 and int(releases[0].requested_amount_paise) == 750_000
+    job_status = await _scalar(ops_env.sessions, select(Job.status).where(Job.id == booking["job"]))
+    assert job_status == "CANCELLED"
+
+
+async def test_force_close_checker_rejection_changes_nothing(ops_env: OpsEnv) -> None:
+    booking = await _booked_job(ops_env, wage=3_000_000, capture=3_000_000)
+    _a, maker = await ops_env.admin("moderator")
+    _b, checker = await ops_env.admin("moderator")
+    body = {"reason": "under_review", "settlement_mode": "policy"}
+    proposed = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{booking['job']}/force-close", headers=idem(maker), json=body
+    )
+    approval_id = proposed.json()["approval_id"]
+    rejected = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{booking['job']}/force-close/approvals/{approval_id}/reject",
+        headers=idem(checker),
+        json=body,
+    )
+    assert rejected.status_code == 200, rejected.text
+    assert rejected.json()["state"] == "rejected"
+    assert await _operations(ops_env, booking["tranches"]) == []
+    job_status = await _scalar(ops_env.sessions, select(Job.status).where(Job.id == booking["job"]))
+    assert job_status == "BOOKED"
+
+
+# ---------------------------------------------------------------------------
+# Safety: blocks + reports over HTTP
+# ---------------------------------------------------------------------------
+
+
+async def test_safety_blocks_reports_and_urgent_alert(ops_env: OpsEnv) -> None:
+    user_a, headers_a = await ops_env.user()
+    user_b, headers_b = await ops_env.user()
+
+    self_block = await ops_env.client.post(f"/api/v1/me/blocks/{user_a}", headers=headers_a)
+    assert self_block.status_code == 422, self_block.text
+
+    blocked = await ops_env.client.post(f"/api/v1/me/blocks/{user_b}", headers=headers_a)
+    assert blocked.status_code == 201, blocked.text
+    replay = await ops_env.client.post(f"/api/v1/me/blocks/{user_b}", headers=headers_a)
+    assert replay.status_code == 201
+    assert replay.json()["id"] == blocked.json()["id"]  # idempotent active pair
+
+    listing = await ops_env.client.get("/api/v1/me/blocks", headers=headers_a)
+    assert [i["subject_user_id"] for i in listing.json()["items"]] == [str(user_b)]
+
+    both_scopes = await ops_env.client.post(
+        "/api/v1/reports",
+        headers=headers_a,
+        json={
+            "subject_user_id": str(user_b),
+            "category": "harassment",
+            "job_id": str(uuid.uuid4()),
+            "assignment_id": str(uuid.uuid4()),
+        },
+    )
+    assert both_scopes.status_code == 422, both_scopes.text
+
+    report = await ops_env.client.post(
+        "/api/v1/reports",
+        headers=headers_a,
+        json={"subject_user_id": str(user_b), "category": "unsafe_workplace", "reason": "no shade"},
+    )
+    assert report.status_code == 201, report.text
+    assert (
+        await _scalar(
+            ops_env.sessions,
+            select(AuditLog.id).where(AuditLog.action == "user_report.urgent"),
+        )
+        is not None
+    )  # urgent category routed to support immediately (M6)
+    mine = await ops_env.client.get("/api/v1/me/reports", headers=headers_a)
+    assert any(r["id"] == report.json()["id"] for r in mine.json()["items"])
+
+    unblocked = await ops_env.client.delete(f"/api/v1/me/blocks/{user_b}", headers=headers_a)
+    assert unblocked.status_code == 200, unblocked.text
+    assert unblocked.json()["unblocked_at"] is not None
+    assert (await ops_env.client.get("/api/v1/me/blocks", headers=headers_a)).json()["items"] == []
+    assert (
+        await ops_env.client.delete(f"/api/v1/me/blocks/{user_b}", headers=headers_a)
+    ).status_code == 404
+
+    # Admin queue + decision.
+    _m, moderator = await ops_env.admin("moderator")
+    queue = await ops_env.client.get("/api/v1/admin/reports?status=open", headers=moderator)
+    assert queue.status_code == 200
+    assert any(r["id"] == report.json()["id"] for r in queue.json()["items"])
+    resolved = await ops_env.client.post(
+        f"/api/v1/admin/reports/{report.json()['id']}/resolve",
+        headers=idem(moderator),
+        json={"status": "resolved", "reason": "site_inspected"},
+    )
+    assert resolved.status_code == 200, resolved.text
+    assert resolved.json()["status"] == "resolved"
+    _ = headers_b
+
+
+async def test_suspended_user_reports_but_cannot_mutate_marketplace(ops_env: OpsEnv) -> None:
+    user_a, headers_a = await ops_env.user()
+    user_b, _headers_b = await ops_env.user()
+    async with UnitOfWork(ops_env.sessions) as uow:
+        user = await uow.session.raw.get_one(User, user_a)
+        user.status = "suspended"  # session deliberately left live (OD-8)
+    # Restricted path: reporting still works for a suspended account.
+    report = await ops_env.client.post(
+        "/api/v1/reports",
+        headers=headers_a,
+        json={"subject_user_id": str(user_b), "category": "non_payment"},
+    )
+    assert report.status_code == 201, report.text
+    # Full Current path: marketplace mutation is refused (401 invalid credentials).
+    block = await ops_env.client.post(f"/api/v1/me/blocks/{user_b}", headers=headers_a)
+    assert block.status_code == 401, block.text
+
+
+async def test_restricted_workday_and_session_read_only_views(ops_env: OpsEnv) -> None:
+    booking = await _booked_job(ops_env)
+    hourly = await hourly_booking(ops_env.sessions, ops_env.clock)
+    worker_id = booking["worker"]
+    # Worker token over a live session (created post-suspension for OD-8 shape).
+    async with UnitOfWork(ops_env.sessions) as uow:
+        user = await uow.session.raw.get_one(User, worker_id)
+        user.status = "suspended"
+        session_id = uuid.uuid4()
+        uow.session.raw.add(
+            AuthSession(
+                id=session_id,
+                user_id=worker_id,
+                family_id=uuid.uuid4(),
+                token_hash=f"auth-token-hash:{session_id}",
+                auth_method="otp",
+                issued_at=NOW,
+                expires_at=NOW + dt.timedelta(days=1),
+            )
+        )
+    token = issue_access(
+        ops_env.settings, user_id=worker_id, session_id=session_id, roles=["worker"], now=NOW
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    day = await ops_env.client.get(f"/api/v1/work-days/{booking['days'][0]}", headers=headers)
+    assert day.status_code == 200, day.text  # restricted read-only view (D-18-C)
+    # Hourly session of a *different* booking is not theirs: party check hides it.
+    other = await ops_env.client.get(f"/api/v1/sessions/{hourly['session']}", headers=headers)
+    assert other.status_code == 404
+    # Mutation stays on Current: suspended token is refused.
+    finish = await ops_env.client.post(
+        f"/api/v1/work-days/{booking['days'][0]}/finish",
+        headers={**headers, "Idempotency-Key": uuid.uuid4().hex},
+        json={},
+    )
+    assert finish.status_code == 401, finish.text
+
+
+# ---------------------------------------------------------------------------
+# Risk flags, data requests, audit, settings, payments reuse
+# ---------------------------------------------------------------------------
+
+
+async def test_risk_flag_review_and_escalate_to_suspension(ops_env: OpsEnv) -> None:
+    user_id, _h = await ops_env.user()
+    _m, moderator = await ops_env.admin("moderator")
+    async with UnitOfWork(ops_env.sessions) as uow:
+        first = RiskFlag(user_id=user_id, flag_type="rapid_cancellations", score=40, status="open")
+        second = RiskFlag(
+            user_id=user_id, flag_type="suspicious_otp_pattern", score=90, status="open"
+        )
+        uow.session.raw.add_all([first, second])
+        await uow.session.flush()
+        first_id, second_id = first.id, second.id
+
+    dismissed = await ops_env.client.post(
+        f"/api/v1/admin/risk-flags/{first_id}/review",
+        headers=idem(moderator),
+        json={"status": "dismissed"},
+    )
+    assert dismissed.status_code == 200, dismissed.text
+    assert dismissed.json()["status"] == "dismissed"
+
+    escalated = await ops_env.client.post(
+        f"/api/v1/admin/risk-flags/{second_id}/escalate",
+        headers=idem(moderator),
+        json={"reason": "coordinated_fraud_pattern"},
+    )
+    assert escalated.status_code == 200, escalated.text
+    assert escalated.json()["user_suspended"] is True
+    status = await _scalar(ops_env.sessions, select(User.status).where(User.id == user_id))
+    assert status == "suspended"
+
+
+async def test_data_requests_queue_super_admin_update(ops_env: OpsEnv) -> None:
+    user_id, _h = await ops_env.user()
+    async with UnitOfWork(ops_env.sessions) as uow:
+        row = DataRequest(user_id=user_id, request_type="export", status="requested")
+        uow.session.raw.add(row)
+        await uow.session.flush()
+        request_id = row.id
+    _s, support = await ops_env.admin("support")
+    _sa, super_admin = await ops_env.admin("super_admin")
+    listing = await ops_env.client.get("/api/v1/admin/data-requests", headers=support)
+    assert listing.status_code == 200
+    assert any(r["id"] == str(request_id) for r in listing.json()["items"])
+    updated = await ops_env.client.post(
+        f"/api/v1/admin/data-requests/{request_id}/update",
+        headers=idem(super_admin),
+        json={"status": "completed", "notes": "export_delivered"},
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["completed_at"] is not None
+
+
+async def test_audit_log_viewer_and_csv_export(ops_env: OpsEnv) -> None:
+    job_id = uuid.uuid4()
+    employer_id, _e = await ops_env.user(roles=("employer",))
+    await add_job(ops_env.sessions, job_id=job_id, employer_id=employer_id)
+    _m, moderator = await ops_env.admin("moderator")
+    _sa, super_admin = await ops_env.admin("super_admin")
+    hide = await ops_env.client.post(
+        f"/api/v1/admin/jobs/{job_id}/hide", headers=idem(moderator), json={"reason": "spam"}
+    )
+    assert hide.status_code == 200
+    async with UnitOfWork(ops_env.sessions) as uow:
+        uow.session.raw.add(
+            AuditLog(
+                actor_type="system",
+                actor_id=None,
+                action="probe.formula",
+                entity_type="probe",
+                entity_id=job_id,
+                reason="=cmd|calc",
+                created_at=NOW,
+            )
+        )
+
+    listing = await ops_env.client.get(
+        f"/api/v1/admin/audit-log?entity_type=job&entity_id={job_id}", headers=super_admin
+    )
+    assert listing.status_code == 200, listing.text
+    actions = {i["action"] for i in listing.json()["items"]}
+    assert "admin.job_hidden" in actions
+
+    csv_resp = await ops_env.client.get("/api/v1/admin/audit-log.csv", headers=super_admin)
+    assert csv_resp.status_code == 200
+    assert csv_resp.headers["content-type"].startswith("text/csv")
+    assert "admin.job_hidden" in csv_resp.text
+    assert "'=cmd|calc" in csv_resp.text  # formula-injection guard
+
+
+async def test_settings_editor_typed_ranges_validation_and_audit(ops_env: OpsEnv) -> None:
+    # admin_write_setting validates recency against database time (0008), so
+    # this test runs on a real-now frozen clock like test_admin_security.
+    ops_env.clock.set(SystemClock().now())
+    _m, moderator = await ops_env.admin("moderator")
+    _sa, super_admin = await ops_env.admin("super_admin")
+    listing = await ops_env.client.get("/api/v1/admin/settings", headers=super_admin)
+    assert listing.status_code == 200, listing.text
+    ttl = next(i for i in listing.json()["items"] if i["key"] == "REQUEST_TTL_SECONDS")
+    assert ttl["editable"] is True
+    assert ttl["kind"] == "int" and ttl["minimum"] == 60 and ttl["maximum"] == 604800
+    current = int(ttl["value"])
+
+    denied = await ops_env.client.put(
+        "/api/v1/admin/settings/REQUEST_TTL_SECONDS",
+        headers=idem(moderator),
+        json={"value": current + 60, "reason_code": "ops_tuning"},
+    )
+    assert denied.status_code == 403, denied.text
+
+    invalid = await ops_env.client.put(
+        "/api/v1/admin/settings/REQUEST_TTL_SECONDS",
+        headers=idem(super_admin),
+        json={"value": 59, "reason_code": "ops_tuning"},
+    )
+    assert invalid.status_code in (400, 422), invalid.text
+
+    updated = await ops_env.client.put(
+        "/api/v1/admin/settings/REQUEST_TTL_SECONDS",
+        headers=idem(super_admin),
+        json={"value": current + 60, "reason_code": "ops_tuning"},
+    )
+    assert updated.status_code == 200, updated.text
+    # Live effect without restart: the same app's settings service sees it.
+    value = await ops_env.app.state.settings_service.get("REQUEST_TTL_SECONDS")
+    assert int(value) == current + 60
+    # The DB-function write path audits the change (0008 admin_write_setting).
+    assert (
+        await _scalar(
+            ops_env.sessions,
+            select(AuditLog.id).where(AuditLog.entity_type == "setting"),
+        )
+        is not None
+    )
+
+
+async def test_payments_tranches_reconciliation_resolve_and_job_ledger(ops_env: OpsEnv) -> None:
+    booking = await _booked_job(ops_env)
+    _s, support = await ops_env.admin("support")
+    _sa, super_admin = await ops_env.admin("super_admin")
+
+    tranches = await ops_env.client.get(
+        f"/api/v1/admin/payments/tranches?assignment_id={booking['assignment']}", headers=support
+    )
+    assert tranches.status_code == 200, tranches.text
+    assert any(t["id"] == str(booking["tranches"][0]) for t in tranches.json()["items"])
+
+    async with UnitOfWork(ops_env.sessions) as uow:
+        run = ReconciliationRun(
+            run_date=NOW.date(), provider="mock", status="completed", matched=1, mismatched=1
+        )
+        uow.session.raw.add(run)
+        await uow.session.flush()
+        item = ReconciliationItem(
+            run_id=run.id,
+            tranche_id=booking["tranches"][0],
+            item_type="amount_mismatch",
+            details={"expected": 1},
+        )
+        uow.session.raw.add(item)
+        await uow.session.flush()
+        item_id = item.id
+        capture = await uow.session.scalar(
+            select(PaymentCapture).where(PaymentCapture.tranche_id == booking["tranches"][0])
+        )
+        group = LedgerGroup(
+            tranche_id=booking["tranches"][0],
+            assignment_id=booking["assignment"],
+            capture_id=capture.id,
+            operation_event_key=f"prompt18-ledger:{capture.id}",
+            phase="P1",
+            reason="capture_applied",
+            status="draft",
+            occurred_at=NOW,
+        )
+        uow.session.raw.add(group)
+        await uow.session.flush()
+        uow.session.raw.add_all(
+            [
+                LedgerEntry(
+                    entry_group_id=group.id,
+                    tranche_id=booking["tranches"][0],
+                    account="EMPLOYER_PAID_IN",
+                    direction="debit",
+                    amount_paise=60_000,
+                    reason="capture_applied",
+                    line_no=0,
+                ),
+                LedgerEntry(
+                    entry_group_id=group.id,
+                    tranche_id=booking["tranches"][0],
+                    account="ESCROW_HELD",
+                    direction="credit",
+                    amount_paise=60_000,
+                    reason="capture_applied",
+                    line_no=1,
+                ),
+            ]
+        )
+        await uow.session.flush()
+        group.status = "posted"  # entries first (draft-only trigger), then post
+        group.posted_at = NOW
+
+    resolved = await ops_env.client.post(
+        f"/api/v1/admin/payments/reconciliation/items/{item_id}/resolve",
+        headers=idem(super_admin),
+        json={"reason": "amount_confirmed_with_provider"},
+    )
+    assert resolved.status_code == 200, resolved.text
+    assert resolved.json()["resolved_by"] == str(_sa)
+    again = await ops_env.client.post(
+        f"/api/v1/admin/payments/reconciliation/items/{item_id}/resolve",
+        headers=idem(super_admin),
+        json={"reason": "amount_confirmed_with_provider"},
+    )
+    assert again.status_code == 409
+
+    ledger = await ops_env.client.get(
+        f"/api/v1/admin/jobs/{booking['job']}/ledger", headers=support
+    )
+    assert ledger.status_code == 200, ledger.text
+    entries = ledger.json()["entries"]
+    assert len(entries) == 2
+    assert any(e["account"] == "ESCROW_HELD" and e["amount_paise"] == 60_000 for e in entries)
+
+
+# ---------------------------------------------------------------------------
+# Honour appeal overdue timer (Prompt 18 owner in M8)
+# ---------------------------------------------------------------------------
+
+
+async def _seed_appealable_event(ops_env: OpsEnv) -> tuple[uuid.UUID, uuid.UUID]:
+    user_id, _h = await ops_env.user()
+    admin_id = uuid.uuid4()
+    async with UnitOfWork(ops_env.sessions) as uow:
+        uow.session.raw.add(
+            AdminUser(
+                id=admin_id,
+                email=f"{admin_id}@example.test",
+                full_name="Appeal Fixture Admin",
+                role="moderator",
+                password_hash="x" * 60,
+                totp_enabled=True,
+                review_identity_attested=True,
+                status="active",
+            )
+        )
+        uow.session.raw.add(
+            WorkerProfile(user_id=user_id, honour_score=50, honour_label=label_for(50))
+        )
+        await uow.session.flush()
+        applied = await honour_service.admin_adjust(
+            uow.session,
+            admin=honour_service.AdminActor(actor_id=admin_id, session_id=uuid.uuid4()),
+            user_id=user_id,
+            role="worker",
+            delta=-4,
+            reason="documented penalty under review",
+            operation_ref=f"p18appeal{uuid.uuid4().hex[:8]}",
+            now=NOW,
+            settings=StubSettings(),
+        )
+    return user_id, applied.id
+
+
+async def test_honour_appeal_overdue_timer_alerts_and_decision_cancels(ops_env: OpsEnv) -> None:
+    from app.db.models.trust_ops import HonourAppeal, ScheduledAction
+
+    user_id, event_id = await _seed_appealable_event(ops_env)
+    async with UnitOfWork(ops_env.sessions) as uow:
+        submitted = await honour_service.submit_appeal(
+            uow.session,
+            user_id=user_id,
+            event_id=event_id,
+            statement="The finding is not accurate",
+            now=NOW,
+        )
+    appeal_id = uuid.UUID(submitted["id"])
+    action = await _scalar(
+        ops_env.sessions,
+        select(ScheduledAction).where(
+            ScheduledAction.action_type == "HONOUR_APPEAL_OVERDUE",
+            ScheduledAction.entity_id == appeal_id,
+        ),
+    )
+    assert action is not None
+    assert action.run_at == NOW + dt.timedelta(hours=72)
+
+    # Past the SLA with the appeal still open: support alert, no decision.
+    ops_env.clock.set(NOW + dt.timedelta(hours=73))
+    await _run_handler(
+        ops_env.sessions,
+        ops_env.clock,
+        action_type="HONOUR_APPEAL_OVERDUE",
+        entity_id=appeal_id,
+        handler=honour_appeal_overdue,
+    )
+    assert (
+        await _scalar(
+            ops_env.sessions,
+            select(AuditLog.id).where(AuditLog.action == "scheduler.honour_appeal_overdue"),
+        )
+        is not None
+    )
+    appeal_state = await _scalar(
+        ops_env.sessions, select(HonourAppeal.state).where(HonourAppeal.id == appeal_id)
+    )
+    assert appeal_state == "open"  # the timer never decides (M8)
+
+    # A second appeal decided in time has its timer cancelled atomically.
+    user2, event2 = await _seed_appealable_event(ops_env)
+    ops_env.clock.set(NOW)
+    decider_id = uuid.uuid4()
+    async with UnitOfWork(ops_env.sessions) as uow:
+        uow.session.raw.add(
+            AdminUser(
+                id=decider_id,
+                email=f"{decider_id}@example.test",
+                full_name="Appeal Decider",
+                role="moderator",
+                password_hash="x" * 60,
+                totp_enabled=True,
+                review_identity_attested=True,
+                status="active",
+            )
+        )
+        await uow.session.flush()
+        submitted2 = await honour_service.submit_appeal(
+            uow.session, user_id=user2, event_id=event2, statement="wrong", now=NOW
+        )
+        appeal2 = uuid.UUID(submitted2["id"])
+        decided = await honour_service.decide_appeal(
+            uow.session,
+            admin=honour_service.AdminActor(actor_id=decider_id, session_id=uuid.uuid4()),
+            appeal_id=appeal2,
+            decision="reject",
+            reason="evidence reviewed",
+            now=NOW,
+            settings=_settings(),
+        )
+    assert decided["state"] == "rejected"
+    action2 = await _scalar(
+        ops_env.sessions,
+        select(ScheduledAction.status).where(
+            ScheduledAction.action_type == "HONOUR_APPEAL_OVERDUE",
+            ScheduledAction.entity_id == appeal2,
+        ),
+    )
+    assert action2 == "cancelled"
