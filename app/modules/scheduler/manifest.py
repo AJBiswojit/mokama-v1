@@ -627,6 +627,9 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "appeal still open after the documented SLA",
         "support alert only",
         "admin alert + audit; never an automatic decision",
+        # Prompt 18 implements the handler (scheduler.handlers) and schedules
+        # it atomically on appeal submission; deciding the appeal cancels it.
+        readiness="implemented",
     ),
     # ---- Prompt 09 §28 canonical inventory (binding action-type names) ----
     # Future workflow types from the owned action-type inventory. They are

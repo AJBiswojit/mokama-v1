@@ -397,6 +397,45 @@ async def _approval_sla(ctx: HandlerContext, *, reminder: bool) -> HandlerResult
     return ctx.done(alert=alert)
 
 
+async def honour_appeal_overdue(ctx: HandlerContext) -> HandlerResult:
+    """Prompt 18 appeal SLA: alert support at submission + 72h, never decide.
+
+    Mirrors the approval-SLA shape (business row lock, fence, support alert
+    audit row). A decided appeal is a no-op — deciding cancels the action,
+    and a late tick after decision changes nothing.
+    """
+    from app.db.models.trust_ops import HonourAppeal
+
+    row = (
+        await ctx.session.raw.execute(
+            select(HonourAppeal).where(HonourAppeal.id == ctx.claim.entity_id).with_for_update()
+        )
+    ).scalar_one_or_none()
+    await ctx.fence()
+    if row is None:
+        return ctx.noop("appeal_missing")
+    if row.state not in {"open", "under_review"}:
+        return ctx.noop("state_moved_on")
+    ctx.session.raw.add(
+        AuditLog(
+            actor_type="system",
+            actor_id=None,
+            action="scheduler.honour_appeal_overdue",
+            entity_type="honour_appeal",
+            entity_id=row.id,
+            reason=f"honour_appeal_overdue:{ctx.claim.logical_key}",
+            before={"state": row.state},
+            after={
+                "alert": "honour_appeal_overdue",
+                "action_type": ctx.claim.action_type,
+                "appellant_id": str(row.appellant_id),
+                "submitted_at": row.created_at.isoformat(),
+            },
+        )
+    )
+    return ctx.done(alert="honour_appeal_overdue")
+
+
 # --------------------------------------------------------------------------
 # Mode A: OTP_LOG_PURGE (Part J4, 30-day OTP event retention)
 # --------------------------------------------------------------------------
@@ -619,6 +658,14 @@ def production_registry() -> HandlerRegistry:
             mode=HandlerMode.TRANSACTIONAL,
             run=approval_sla_24h,
             description="administrative overdue alert at submission + 24h",
+        )
+    )
+    registry.register(
+        Handler(
+            action_type="HONOUR_APPEAL_OVERDUE",
+            mode=HandlerMode.TRANSACTIONAL,
+            run=honour_appeal_overdue,
+            description="Prompt 18: support alert when an honour appeal stays open past 72h",
         )
     )
     registry.register(

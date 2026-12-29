@@ -789,6 +789,18 @@ async def submit_appeal(
     )
     repo.add_appeal(session, appeal)
     await session.flush()
+    # Prompt 18 (M8): the appeal-overdue timer is scheduled atomically with
+    # submission at the documented 72h SLA (HONOUR_APPEAL_SLA_SECONDS default
+    # 259200). Deciding the appeal cancels it; the handler only ever alerts.
+    from app.modules.scheduler import service as scheduler_service
+
+    await scheduler_service.schedule(
+        session,
+        action_type="HONOUR_APPEAL_OVERDUE",
+        entity_type="honour_appeal",
+        entity_id=appeal.id,
+        run_at=now + dt.timedelta(hours=72),
+    )
     return {
         "id": str(appeal.id),
         "honour_event_id": str(event.id),
@@ -851,6 +863,22 @@ async def decide_appeal(
     appeal.reviewer_id = admin.actor_id
     appeal.reason = clean_reason
     appeal.decision_at = now
+    # Prompt 18: a decided appeal is never overdue — cancel its timer in the
+    # same transaction. Appeals seeded before Prompt 18 may have no action;
+    # that absence is not an error (the handler would no-op on state anyway).
+    from app.modules.scheduler import service as scheduler_service
+
+    try:
+        await scheduler_service.cancel(
+            session,
+            action_type="HONOUR_APPEAL_OVERDUE",
+            entity_id=appeal.id,
+            reason="appeal_decided",
+            now=now,
+        )
+    except scheduler_service.InvalidActionStateError as exc:
+        if exc.details.get("reason") != "no_such_action":
+            raise
 
     correction: AppliedEvent | None = None
     if decision == "approve":
