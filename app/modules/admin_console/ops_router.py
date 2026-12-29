@@ -1652,7 +1652,7 @@ async def disposition_reconciliation_item(
     principal: PaymentsManageRecent,
     idempotency_key: Key = None,
 ) -> dict[str, Any]:
-    """§12/E-11 lifecycle: unset -> acknowledged -> investigated -> resolved.
+    """§12/E-12 lifecycle: unset -> acknowledged -> investigated -> resolved.
 
     ``resolved`` is terminal and also stamps resolved_by/resolved_at, so
     the legacy resolve endpoint and this endpoint observe one lifecycle.
