@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import Conflict, NotFound
+from app.core.errors import Conflict, Forbidden, NotFound, ValidationFailed
 from app.core.idempotency import (
     EndpointResult,
     IdempotencyContext,
@@ -29,6 +29,7 @@ from app.core.idempotency import (
 from app.core.uow import TransactionSession, UnitOfWork
 from app.db.models.disputes import Dispute
 from app.db.models.identity import (
+    AdminUser,
     ApprovalRequest,
     EmployerProfile,
     User,
@@ -48,6 +49,7 @@ from app.db.models.trust_ops import (
     AISuggestion,
     AuditLog,
     DataRequest,
+    HonourAppeal,
     HonourEvent,
     NotificationDelivery,
     RiskFlag,
@@ -60,6 +62,7 @@ from app.modules.admin_auth.permissions import (
     DASHBOARD_READ,
     DATA_REQUESTS_MANAGE,
     DATA_REQUESTS_READ,
+    DISPUTES_READ,
     JOBS_FORCE_CLOSE,
     JOBS_READ,
     PAYMENTS,
@@ -67,6 +70,7 @@ from app.modules.admin_auth.permissions import (
     REVIEW,
     RISK_MANAGE,
     RISK_READ,
+    ROLE_PERMISSIONS,
     USERS_DELETE,
     USERS_MODERATE,
     USERS_READ,
@@ -74,6 +78,7 @@ from app.modules.admin_auth.permissions import (
 from app.modules.admin_auth.router import authorized
 from app.modules.admin_auth.service import Principal
 from app.modules.admin_console import operations
+from app.modules.safety.router import URGENT_CATEGORIES
 
 router = APIRouter(prefix="/admin", tags=["admin operations"])
 
@@ -93,6 +98,17 @@ AuditRead = Annotated[Principal, Depends(authorized(AUDIT_READ))]
 PaymentsRead = Annotated[Principal, Depends(authorized(PAYMENTS_READ))]
 PaymentsManageRecent = Annotated[Principal, Depends(authorized(PAYMENTS, recent=True))]
 AiRead = Annotated[Principal, Depends(authorized(REVIEW))]
+SupportQueueRead = Annotated[Principal, Depends(authorized())]
+
+#: E-16 Option A consolidated support queue: item kind -> read permission
+#: gating its visibility for the calling admin role.
+_SUPPORT_QUEUE_PERMISSIONS = {
+    "safety_report": USERS_READ,
+    "dispute": DISPUTES_READ,
+    "data_request": DATA_REQUESTS_READ,
+    "honour_appeal": REVIEW,
+    "risk_flag": RISK_READ,
+}
 Key = Annotated[str | None, Header(alias="Idempotency-Key")]
 
 #: Dashboard cache TTL (spec: 30-60 seconds), measured on the injected clock.
@@ -1274,6 +1290,230 @@ async def update_data_request(
 # ---------------------------------------------------------------------------
 # Payments console reads + reconciliation resolve (reuse, D-18-E)
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Consolidated support queue (E-16 Option A)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/support-queue")
+async def support_queue(
+    request: Request,
+    principal: SupportQueueRead,
+    kind: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    """One merged, permission-filtered support worklist (E-16 Option A).
+
+    Actionable items across safety reports, disputes, data requests,
+    honour appeals and risk flags, ordered urgent-safety-first then
+    oldest-first. Each kind is visible only when the caller's role holds
+    that kind's read permission; ``counts`` reports the actionable total
+    per visible kind. The per-queue endpoints remain the drill-down.
+    """
+    if kind is not None and kind not in _SUPPORT_QUEUE_PERMISSIONS:
+        raise ValidationFailed(details={"reason": "unknown_support_queue_kind"})
+    async with UnitOfWork(request.app.state.sessionmaker) as uow:
+        role = await uow.session.scalar(
+            select(AdminUser.role).where(AdminUser.id == principal.actor)
+        )
+        grants = ROLE_PERMISSIONS.get(str(role or ""), frozenset())
+        visible = {
+            item_kind
+            for item_kind, permission in _SUPPORT_QUEUE_PERMISSIONS.items()
+            if permission in grants
+        }
+        if kind is not None:
+            visible &= {kind}
+        if not visible:
+            raise Forbidden()
+
+        items: list[dict[str, Any]] = []
+        counts: dict[str, int] = {}
+
+        if "safety_report" in visible:
+            counts["safety_report"] = int(
+                await uow.session.scalar(
+                    select(func.count(UserReport.id)).where(UserReport.status == "open")
+                )
+                or 0
+            )
+            rows = (
+                (
+                    await uow.session.execute(
+                        select(UserReport)
+                        .where(UserReport.status == "open")
+                        .order_by(UserReport.created_at.asc())
+                        .limit(limit)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for r in rows:
+                items.append(
+                    {
+                        "kind": "safety_report",
+                        "id": str(r.id),
+                        "status": r.status,
+                        "created_at": r.created_at.isoformat(),
+                        "urgent": r.category.lower() in URGENT_CATEGORIES,
+                        "reporter_user_id": str(r.reporter_user_id),
+                        "subject_user_id": str(r.subject_user_id),
+                        "category": r.category,
+                        "job_id": str(r.job_id) if r.job_id else None,
+                        "assignment_id": str(r.assignment_id) if r.assignment_id else None,
+                    }
+                )
+
+        if "dispute" in visible:
+            counts["dispute"] = int(
+                await uow.session.scalar(
+                    select(func.count(Dispute.id)).where(Dispute.status.in_(_OPEN_DISPUTE_STATUSES))
+                )
+                or 0
+            )
+            rows = (
+                (
+                    await uow.session.execute(
+                        select(Dispute)
+                        .where(Dispute.status.in_(_OPEN_DISPUTE_STATUSES))
+                        .order_by(Dispute.created_at.asc())
+                        .limit(limit)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for r in rows:
+                items.append(
+                    {
+                        "kind": "dispute",
+                        "id": str(r.id),
+                        "status": r.status,
+                        "created_at": r.created_at.isoformat(),
+                        "urgent": False,
+                        "dispute_kind": r.kind,
+                        "category": r.category,
+                        "raised_by": str(r.raised_by),
+                        "against_user_id": str(r.against_user_id),
+                        "assignment_id": str(r.assignment_id) if r.assignment_id else None,
+                    }
+                )
+
+        if "data_request" in visible:
+            counts["data_request"] = int(
+                await uow.session.scalar(
+                    select(func.count(DataRequest.id)).where(
+                        DataRequest.status.in_(("requested", "in_progress"))
+                    )
+                )
+                or 0
+            )
+            rows = (
+                (
+                    await uow.session.execute(
+                        select(DataRequest)
+                        .where(DataRequest.status.in_(("requested", "in_progress")))
+                        .order_by(DataRequest.requested_at.asc())
+                        .limit(limit)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for r in rows:
+                items.append(
+                    {
+                        "kind": "data_request",
+                        "id": str(r.id),
+                        "status": r.status,
+                        "created_at": r.requested_at.isoformat(),
+                        "urgent": False,
+                        "user_id": str(r.user_id),
+                        "request_type": r.request_type,
+                    }
+                )
+
+        if "honour_appeal" in visible:
+            counts["honour_appeal"] = int(
+                await uow.session.scalar(
+                    select(func.count(HonourAppeal.id)).where(
+                        HonourAppeal.state.in_(("open", "under_review"))
+                    )
+                )
+                or 0
+            )
+            rows = (
+                (
+                    await uow.session.execute(
+                        select(HonourAppeal)
+                        .where(HonourAppeal.state.in_(("open", "under_review")))
+                        .order_by(HonourAppeal.created_at.asc())
+                        .limit(limit)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for r in rows:
+                items.append(
+                    {
+                        "kind": "honour_appeal",
+                        "id": str(r.id),
+                        "status": r.state,
+                        "created_at": r.created_at.isoformat(),
+                        "urgent": False,
+                        "appellant_id": str(r.appellant_id),
+                        "honour_event_id": str(r.honour_event_id),
+                    }
+                )
+
+        if "risk_flag" in visible:
+            counts["risk_flag"] = int(
+                await uow.session.scalar(
+                    select(func.count(RiskFlag.id)).where(
+                        RiskFlag.status.in_(("open", "reviewed", "escalated"))
+                    )
+                )
+                or 0
+            )
+            rows = (
+                (
+                    await uow.session.execute(
+                        select(RiskFlag)
+                        .where(RiskFlag.status.in_(("open", "reviewed", "escalated")))
+                        .order_by(RiskFlag.created_at.asc())
+                        .limit(limit)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for r in rows:
+                items.append(
+                    {
+                        "kind": "risk_flag",
+                        "id": str(r.id),
+                        "status": r.status,
+                        "created_at": r.created_at.isoformat(),
+                        "urgent": False,
+                        "user_id": str(r.user_id),
+                        "flag_type": r.flag_type,
+                    }
+                )
+
+        items.sort(
+            key=lambda item: (
+                0 if item["urgent"] else 1,
+                item["created_at"],
+                item["kind"],
+                item["id"],
+            )
+        )
+        result = {"items": items[:limit], "counts": counts, "total": sum(counts.values())}
+    return result
 
 
 @router.get("/payments/tranches")

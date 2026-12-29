@@ -1133,7 +1133,18 @@ async def test_every_protected_route_checks_current_permission(admin_env: Enviro
                     or (section in {"dashboard", "stats"} and method == "get")
                     or (section == "ai" and role in {"moderator", "super_admin"})
                     or (
-                        section in {"users", "jobs", "reports", "risk-flags", "data-requests"}
+                        # §10/E-16: consolidated support-queue is a GET-only
+                        # read surface visible to every admin role (kinds are
+                        # permission-filtered inside the endpoint).
+                        section
+                        in {
+                            "users",
+                            "jobs",
+                            "reports",
+                            "risk-flags",
+                            "data-requests",
+                            "support-queue",
+                        }
                         and method == "get"
                     )
                     or (

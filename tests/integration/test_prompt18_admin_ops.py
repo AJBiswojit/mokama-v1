@@ -1705,3 +1705,122 @@ async def test_safety_urgent_categories_route_immediately(ops_env: OpsEnv) -> No
     )
     assert self_report.status_code == 409, self_report.text
     assert self_report.json()["error"]["details"]["reason"] == "cannot_report_self"
+
+
+# ---------------------------------------------------------------------------
+# Corrective gate §10/E-16 Option A: consolidated GET /admin/support-queue.
+# ---------------------------------------------------------------------------
+
+
+async def _seed_support_queue(ops_env: OpsEnv) -> dict[str, Any]:
+    _reporter_id, reporter = await ops_env.user()
+    urgent_subject_id, _h1 = await ops_env.user()
+    urgent = await ops_env.client.post(
+        "/api/v1/reports",
+        headers=reporter,
+        json={"subject_user_id": str(urgent_subject_id), "category": "unsafe_workplace"},
+    )
+    assert urgent.status_code == 201, urgent.text
+    calm_subject_id, _h2 = await ops_env.user()
+    calm = await ops_env.client.post(
+        "/api/v1/reports",
+        headers=reporter,
+        json={"subject_user_id": str(calm_subject_id), "category": "fraud"},
+    )
+    assert calm.status_code == 201, calm.text
+
+    booking = await daily_booking(ops_env.sessions, ops_env.clock)
+    dispute = await _raise(
+        ops_env.sessions,
+        ops_env.clock,
+        actor=booking["worker"],
+        unit_type="work_day",
+        unit_id=booking["days"][0],
+    )
+
+    flagged_id, _h3 = await ops_env.user()
+    data_request_id = uuid.uuid4()
+    async with UnitOfWork(ops_env.sessions) as uow:
+        uow.session.raw.add(
+            DataRequest(
+                id=data_request_id,
+                user_id=flagged_id,
+                request_type="export",
+                status="requested",
+            )
+        )
+        uow.session.raw.add(
+            RiskFlag(user_id=flagged_id, flag_type="rapid_cancellations", score=90, status="open")
+        )
+    _appellant_id, event_id = await _seed_appealable_event(ops_env)
+    async with UnitOfWork(ops_env.sessions) as uow:
+        submitted = await honour_service.submit_appeal(
+            uow.session,
+            user_id=_appellant_id,
+            event_id=event_id,
+            statement="The finding is not accurate",
+            now=NOW,
+        )
+    return {
+        "urgent_report": urgent.json()["id"],
+        "calm_report": calm.json()["id"],
+        "dispute": dispute["id"],
+        "data_request": str(data_request_id),
+        "appeal": submitted["id"],
+    }
+
+
+async def test_support_queue_merges_kinds_urgent_first(ops_env: OpsEnv) -> None:
+    seeded = await _seed_support_queue(ops_env)
+    _m, moderator = await ops_env.admin("moderator")
+    resp = await ops_env.client.get("/api/v1/admin/support-queue", headers=moderator)
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()
+    assert payload["counts"] == {
+        "safety_report": 2,
+        "dispute": 1,
+        "data_request": 1,
+        "honour_appeal": 1,
+        "risk_flag": 1,
+    }
+    assert payload["total"] == 6
+    items = payload["items"]
+    assert len(items) == 6
+    # Urgent workplace report leads the queue regardless of insertion order.
+    assert items[0]["kind"] == "safety_report" and items[0]["urgent"] is True
+    assert items[0]["id"] == seeded["urgent_report"]
+    by_kind = {i["kind"]: i for i in items if i["kind"] != "safety_report"}
+    assert by_kind["dispute"]["id"] == seeded["dispute"]
+    assert by_kind["data_request"]["id"] == seeded["data_request"]
+    assert by_kind["honour_appeal"]["id"] == seeded["appeal"]
+    assert by_kind["risk_flag"]["flag_type"] == "rapid_cancellations"
+    calm = next(i for i in items if i["id"] == seeded["calm_report"])
+    assert calm["kind"] == "safety_report" and calm["urgent"] is False
+
+
+async def test_support_queue_kind_filter_and_role_visibility(ops_env: OpsEnv) -> None:
+    await _seed_support_queue(ops_env)
+    _m, moderator = await ops_env.admin("moderator")
+
+    filtered = await ops_env.client.get(
+        "/api/v1/admin/support-queue?kind=risk_flag", headers=moderator
+    )
+    assert filtered.status_code == 200, filtered.text
+    payload = filtered.json()
+    assert payload["counts"] == {"risk_flag": 1}
+    assert [i["kind"] for i in payload["items"]] == ["risk_flag"]
+
+    bogus = await ops_env.client.get("/api/v1/admin/support-queue?kind=bogus", headers=moderator)
+    assert bogus.status_code == 422, bogus.text
+
+    # Support lacks the honour REVIEW permission: appeals stay invisible.
+    _s, support = await ops_env.admin("support")
+    visible = await ops_env.client.get("/api/v1/admin/support-queue", headers=support)
+    assert visible.status_code == 200, visible.text
+    support_payload = visible.json()
+    assert "honour_appeal" not in support_payload["counts"]
+    assert all(i["kind"] != "honour_appeal" for i in support_payload["items"])
+    assert support_payload["counts"]["safety_report"] == 2
+
+    unauthenticated = await ops_env.client.get("/api/v1/admin/support-queue")
+    assert unauthenticated.status_code == 401
