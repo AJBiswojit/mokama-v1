@@ -38,6 +38,9 @@ from app.modules.notifications.channels import (
 EVENT_NOTIFICATION_TYPES: dict[str, str] = {
     "account_approved": "account_approved",
     "account_rejected": "account_rejected",
+    # Prompt 18: admin suspension queues the existing account_suspended type
+    # through the same durable outbox identity discipline.
+    "account.suspended": "account_suspended",
     "verification-documents.decided": "verification_document_decided",
     "profile-changes.decided": "profile_change_decided",
     "recovery.review_rejected": "recovery_review_rejected",
@@ -110,6 +113,7 @@ EVENT_NOTIFICATION_TYPES: dict[str, str] = {
 EVENT_FIELDS: dict[str, frozenset[str]] = {
     "account_approved": frozenset({"user_id", "role", "state", "language"}),
     "account_rejected": frozenset({"user_id", "role", "state", "language"}),
+    "account.suspended": frozenset({"user_id"}),
     "verification-documents.decided": frozenset({"user_id", "role", "state", "language"}),
     "profile-changes.decided": frozenset({"user_id", "role", "state", "language"}),
     "recovery.review_rejected": frozenset({"request_id", "user_id", "language"}),

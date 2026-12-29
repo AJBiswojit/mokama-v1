@@ -19,7 +19,7 @@ from app.core.idempotency import (
 )
 from app.core.uow import TransactionSession, UnitOfWork
 from app.db.models.work import WageProposal
-from app.modules.auth.router import Current
+from app.modules.auth.router import Current, RestrictedCurrent
 from app.modules.work import hourly_lifecycle, service
 from app.modules.work.schemas import (
     ApproveRequest,
@@ -505,7 +505,7 @@ async def no_show_decision(
 async def get_work_day(
     work_day_id: uuid.UUID,
     request: Request,
-    current: Current,
+    current: RestrictedCurrent,
 ) -> JSONResponse:
     user_id = _principal(current)
     async with UnitOfWork(request.app.state.sessionmaker) as uow:
@@ -519,7 +519,7 @@ async def get_work_day(
 async def get_hourly_session(
     session_id: uuid.UUID,
     request: Request,
-    current: Current,
+    current: RestrictedCurrent,
 ) -> JSONResponse:
     user_id = _principal(current)
     async with UnitOfWork(request.app.state.sessionmaker) as uow:
