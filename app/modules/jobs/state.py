@@ -61,6 +61,10 @@ class JobActorKind(enum.StrEnum):
     EMPLOYER = "employer"
     WORKER = "worker"
     SYSTEM = "system"
+    # Prompt 18 (D-18-B): administrators force-close bookings through their own
+    # edges. ``admin`` was already a valid ``WorkActor`` value in the schema,
+    # so this needs no migration.
+    ADMIN = "admin"
 
 
 class Transition(enum.StrEnum):
@@ -82,6 +86,8 @@ class Transition(enum.StrEnum):
     WORK_START = "work_start"
     WORK_COMPLETE = "work_complete"
     REOPEN = "reopen"
+    # --- Prompt 18 addition (D-18-B) ---------------------------------------
+    ADMIN_FORCE_CLOSE = "admin_force_close"
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,9 +247,53 @@ PROMPT_15_EDGES: Final[tuple[Edge, ...]] = (
     ),
 )
 
+#: Prompt 18 admin force-close edges (D-18-B). Deliberately a *separate*
+#: transition from ``CANCEL``: an administrator is neither the employer nor
+#: the worker, so reusing the employer/worker cancel edges would misattribute
+#: the actor in history and in the settlement audit. Only booked-state jobs
+#: with a live assignment may be force-closed; settlement (or its refusal)
+#: is owned by ``payments.cancellation``.
+PROMPT_18_EDGES: Final[tuple[Edge, ...]] = (
+    Edge(
+        Transition.ADMIN_FORCE_CLOSE,
+        OPEN,
+        CANCELLED,
+        frozenset({JobActorKind.ADMIN}),
+        "18",
+    ),
+    Edge(
+        Transition.ADMIN_FORCE_CLOSE,
+        JobStatus.REQUEST_PENDING.value,
+        CANCELLED,
+        frozenset({JobActorKind.ADMIN}),
+        "18",
+    ),
+    Edge(
+        Transition.ADMIN_FORCE_CLOSE,
+        JobStatus.ACCEPTED_AWAITING_FUNDING.value,
+        CANCELLED,
+        frozenset({JobActorKind.ADMIN}),
+        "18",
+    ),
+    Edge(
+        Transition.ADMIN_FORCE_CLOSE,
+        JobStatus.BOOKED.value,
+        CANCELLED,
+        frozenset({JobActorKind.ADMIN}),
+        "18",
+    ),
+    Edge(
+        Transition.ADMIN_FORCE_CLOSE,
+        JobStatus.IN_PROGRESS.value,
+        CANCELLED,
+        frozenset({JobActorKind.ADMIN}),
+        "18",
+    ),
+)
+
 #: Every executable edge, in one place. ``edge_for`` resolves against this.
 ALL_EDGES: Final[tuple[Edge, ...]] = (
-    PROMPT_10_EDGES + PROMPT_12_EDGES + PROMPT_14_EDGES + PROMPT_15_EDGES
+    PROMPT_10_EDGES + PROMPT_12_EDGES + PROMPT_14_EDGES + PROMPT_15_EDGES + PROMPT_18_EDGES
 )
 
 _BY_KEY: Final[dict[tuple[Transition, str | None, str], Edge]] = {
@@ -321,6 +371,7 @@ def _target_for(transition: Transition) -> str:
         Transition.WORK_START: JobStatus.IN_PROGRESS.value,
         Transition.WORK_COMPLETE: JobStatus.COMPLETED.value,
         Transition.REOPEN: OPEN,
+        Transition.ADMIN_FORCE_CLOSE: CANCELLED,
     }[transition]
 
 
@@ -346,6 +397,7 @@ __all__ = [
     "PROMPT_12_EDGES",
     "PROMPT_14_EDGES",
     "PROMPT_15_EDGES",
+    "PROMPT_18_EDGES",
     "Edge",
     "JobActorKind",
     "Transition",

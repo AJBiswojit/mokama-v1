@@ -232,7 +232,22 @@ async def cancel_with_settlement(
     reason: str,
     now: dt.datetime,
     settings: Any = None,
+    admin_force_close: bool = False,
+    settlement_mode: str = "policy",
 ) -> dict[str, Any]:
+    """Cancel a booked assignment and settle its captured principal.
+
+    Prompt 18 (D-18-B/G): with ``admin_force_close`` the actor is an
+    administrator, never a party — the party-identity check, the Honour
+    consequence and the ``CANCEL`` state-machine edge are all bypassed in
+    favour of the dedicated ``ADMIN_FORCE_CLOSE`` edge and audit identity.
+    ``settlement_mode='refund_all'`` still protects established earned wages
+    (they are never forfeited) but pays no guarantee/compensation percentage.
+    An open financial dispute refuses an admin force-close outright: the
+    freeze owns adjudication and a settlement must not race it.
+    """
+    if settlement_mode not in {"policy", "refund_all"}:
+        raise Conflict(details={"reason": "invalid_settlement_mode"})
     job = await session.scalar(select(Job).where(Job.id == job_id).with_for_update())
     if job is None:
         raise NotFound()
@@ -246,17 +261,33 @@ async def cancel_with_settlement(
     )
     if assignment is None or assignment.payment_mode not in {"ESCROW", "RECORD_ONLY"}:
         raise Conflict(details={"reason": "escrow_assignment_required"})
-    if actor not in ({assignment.worker_id} if worker_cancel else {assignment.employer_id}):
+    if not admin_force_close and actor not in (
+        {assignment.worker_id} if worker_cancel else {assignment.employer_id}
+    ):
         raise NotFound()
     prior = assignment.status
     work = await units(session, assignment.id)
     if not work:
         raise Conflict(details={"reason": "work_rows_missing"})
+    if admin_force_close and any(row.status == "DISPUTED" for row in work):
+        raise Conflict(details={"reason": "financial_dispute_freeze"})
+    unit_actor = "admin" if admin_force_close else ("worker" if worker_cancel else "employer")
+    evidence_reason = "admin_force_close" if admin_force_close else "employer_cancel"
     for row in work:
         model = WorkDay if isinstance(row, WorkDay) else HourlySession
         await session.scalar(select(model).where(model.id == row.id).with_for_update())
     start = work[0].scheduled_start_at
     free_hours = int(assignment.terms_snapshot.get("cancel_free_window_hours", 12))
+
+    def _guarantee_pct(*, arrived_flag: bool) -> int:
+        # refund_all (D-18-G): earned wages stay protected, but no guarantee
+        # or compensation percentage is carved from unearned funds.
+        if settlement_mode == "refund_all":
+            return 0
+        return _guarantee_percent(
+            assignment, now=now, start=start, arrived=arrived_flag, free_hours=free_hours
+        )
+
     arrived = None
     for row in reversed(work):
         # PAID units count for trusted arrival: a settled session on a
@@ -314,13 +345,7 @@ async def cancel_with_settlement(
             # D-16-O: the guarantee for unresolved attendance is *recorded*, not
             # paid. An immediate percentage refund could destroy a larger earned
             # wage, so the principal and this evidence stay for review.
-            hold_pct = _guarantee_percent(
-                assignment,
-                now=now,
-                start=start,
-                arrived=arrived is not None and unit.id == arrived.id,
-                free_hours=free_hours,
-            )
+            hold_pct = _guarantee_pct(arrived_flag=arrived is not None and unit.id == arrived.id)
             base_value = _hourly_base_value(unit)
             hold_guarantee = min(split(base_value, hold_pct)[0], base_value) if hold_pct else 0
             hold_earned = _earned(unit)
@@ -334,7 +359,7 @@ async def cancel_with_settlement(
                         event_key=hold_key,
                         before_status=unit.status,
                         after_status=unit.status,
-                        actor_type="employer",
+                        actor_type=unit_actor,
                         actor_id=actor,
                         reason="employer_cancel_compensation_hold",
                         evidence=cancellation_evidence(
@@ -342,7 +367,7 @@ async def cancel_with_settlement(
                             assignment_id=str(assignment.id),
                             job_id=str(job.id),
                             payment_mode=assignment.payment_mode,
-                            reason_code="employer_cancel",
+                            reason_code=evidence_reason,
                             policy_source=f"cancel_after_arrival_pct:{hold_pct}",
                             original_minutes=unit.max_minutes,
                             rate_per_hour_paise=unit.rate_per_hour_paise,
@@ -379,12 +404,8 @@ async def cancel_with_settlement(
         ):
             # D-16-O: the base cancellation guarantee is carved only from this
             # session's own base principal, never from additional-work top-ups.
-            guarantee_pct = _guarantee_percent(
-                assignment,
-                now=now,
-                start=start,
-                arrived=arrived is not None and unit.id == arrived.id,
-                free_hours=free_hours,
+            guarantee_pct = _guarantee_pct(
+                arrived_flag=arrived is not None and unit.id == arrived.id
             )
             if guarantee_pct > 0:
                 base_value = _hourly_base_value(unit)
@@ -401,6 +422,7 @@ async def cancel_with_settlement(
             compensation_part = worker - earned_part
         elif (
             not worker_cancel
+            and settlement_mode != "refund_all"
             and tranche.kind in {"day", "hourly"}
             and prior != "accepted_awaiting_funding"
             and (unit.id == work[0].id or (arrived is not None and unit.id == arrived.id))
@@ -472,12 +494,8 @@ async def cancel_with_settlement(
             if not isinstance(unit, HourlySession) or unit.status == "CANCELLED":
                 continue
             earned = _earned(unit)
-            guarantee_pct = _guarantee_percent(
-                assignment,
-                now=now,
-                start=start,
-                arrived=arrived is not None and unit.id == arrived.id,
-                free_hours=free_hours,
+            guarantee_pct = _guarantee_pct(
+                arrived_flag=arrived is not None and unit.id == arrived.id
             )
             base_value = _hourly_base_value(unit)
             guarantee = min(split(base_value, guarantee_pct)[0], base_value) if guarantee_pct else 0
@@ -577,7 +595,7 @@ async def cancel_with_settlement(
                     event_key=obligation_key,
                     before_status=unit.status,
                     after_status=unit.status,
-                    actor_type="employer",
+                    actor_type=unit_actor,
                     actor_id=actor,
                     reason="employer_cancel_compensation",
                     evidence=cancellation_evidence(
@@ -585,7 +603,7 @@ async def cancel_with_settlement(
                         assignment_id=str(assignment.id),
                         job_id=str(job.id),
                         payment_mode="RECORD_ONLY",
-                        reason_code="employer_cancel",
+                        reason_code=evidence_reason,
                         policy_source=f"cancel_after_arrival_pct:{guarantee_pct}",
                         original_minutes=unit.max_minutes,
                         rate_per_hour_paise=unit.rate_per_hour_paise,
@@ -624,7 +642,7 @@ async def cancel_with_settlement(
                     event_key=f"cancel:{assignment.id}:{unit.id}",
                     before_status=old,
                     after_status="CANCELLED",
-                    actor_type="worker" if worker_cancel else "employer",
+                    actor_type=unit_actor,
                     actor_id=actor,
                     reason=reason,
                     created_at=now,
@@ -638,7 +656,7 @@ async def cancel_with_settlement(
                     event_key=f"cancel:{assignment.id}:{unit.id}",
                     before_status=old,
                     after_status="CANCELLED",
-                    actor_type="worker" if worker_cancel else "employer",
+                    actor_type=unit_actor,
                     actor_id=actor,
                     reason=reason,
                     created_at=now,
@@ -648,12 +666,16 @@ async def cancel_with_settlement(
     assignment.ended_at = now
     assignment.updated_at = now
     previous = job.status
-    edge = edge_for(Transition.CANCEL, previous)
-    actor_kind = JobActorKind.WORKER if worker_cancel else JobActorKind.EMPLOYER
+    if admin_force_close:
+        edge = edge_for(Transition.ADMIN_FORCE_CLOSE, previous)
+        actor_kind = JobActorKind.ADMIN
+    else:
+        edge = edge_for(Transition.CANCEL, previous)
+        actor_kind = JobActorKind.WORKER if worker_cancel else JobActorKind.EMPLOYER
     if actor_kind not in edge.actors:
         raise Conflict(details={"reason": "cancellation_actor_not_authorized"})
     job.status = edge.to_status
-    job.cancelled_by = "worker" if worker_cancel else "employer"
+    job.cancelled_by = unit_actor
     job.cancel_reason = reason
     job.cancelled_at = now
     job.version += 1
@@ -663,10 +685,10 @@ async def cancel_with_settlement(
             job_id=job.id,
             from_status=previous,
             to_status=edge.to_status,
-            actor_type="worker" if worker_cancel else "employer",
+            actor_type=unit_actor,
             actor_id=actor,
-            reason=f"job.cancelled:{reason}",
-            occurrence_key=occurrence_key(Transition.CANCEL, job.id, str(assignment.id)),
+            reason=f"{'admin_force_close' if admin_force_close else 'job.cancelled'}:{reason}",
+            occurrence_key=occurrence_key(edge.transition, job.id, str(assignment.id)),
             created_at=now,
         )
     )
@@ -681,7 +703,8 @@ async def cancel_with_settlement(
             "UNFUNDED_JOB_CANCEL",
         ):
             await cancel_action(session, action, tranche.id, now)
-    if prior != "accepted_awaiting_funding":
+    if prior != "accepted_awaiting_funding" and not admin_force_close:
+        # An admin force-close attributes no fault to either party (D-18-G).
         await _honour(
             session,
             assignment,
@@ -692,14 +715,17 @@ async def cancel_with_settlement(
         )
     await audit(
         session,
-        "payment.cancellation_settlement",
+        "payment.admin_force_close_settlement"
+        if admin_force_close
+        else "payment.cancellation_settlement",
         assignment.id,
         actor_id=actor,
         after={
             "operations": [str(row) for row in operations],
             "held_for_work_in_progress": held,
             "record_only_obligations": obligations,
-            "actor": "worker" if worker_cancel else "employer",
+            "actor": unit_actor,
+            "settlement_mode": settlement_mode,
         },
     )
     return {
@@ -709,3 +735,153 @@ async def cancel_with_settlement(
         "held_for_work_in_progress": held,
         "record_only_obligations": obligations,
     }
+
+
+async def force_close_exposure(
+    session: TransactionSession,
+    *,
+    job_id: uuid.UUID,
+    settlement_mode: str,
+    now: dt.datetime,
+) -> tuple[int, uuid.UUID | None]:
+    """Worker-bound paise a force-close would commit, without mutating.
+
+    Mirrors the tranche loop in :func:`cancel_with_settlement` exactly (same
+    skip rules, same protected = max(earned, guarantee) arithmetic, same
+    already-released netting) so the maker-checker gate in Prompt 18 prices
+    the operation it would actually execute. RECORD_ONLY exposure is the
+    outstanding record balance plus any hourly guarantee excess the
+    settlement would newly record. Returns ``(0, None)`` when no live
+    assignment exists.
+    """
+    assignment = await session.scalar(
+        select(BookingAssignment).where(
+            BookingAssignment.job_id == job_id,
+            BookingAssignment.status.in_(("accepted_awaiting_funding", "booked", "in_progress")),
+        )
+    )
+    if assignment is None:
+        return 0, None
+    prior = assignment.status
+    work = await units(session, assignment.id)
+    if not work:
+        return 0, assignment.id
+    start = work[0].scheduled_start_at
+    free_hours = int(assignment.terms_snapshot.get("cancel_free_window_hours", 12))
+
+    def _pct(arrived_flag: bool) -> int:
+        if settlement_mode == "refund_all":
+            return 0
+        return _guarantee_percent(
+            assignment, now=now, start=start, arrived=arrived_flag, free_hours=free_hours
+        )
+
+    arrived = None
+    for row in reversed(work):
+        if row.status not in {"CANCELLED", "DISPUTED"} and await _arrived(session, row, now):
+            arrived = row
+            break
+    if assignment.payment_mode == "RECORD_ONLY":
+        exposure = 0
+        records = list(
+            (
+                await session.execute(
+                    select(ExternalPaymentRecord).where(
+                        ExternalPaymentRecord.assignment_id == assignment.id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        exposure += sum(int(r.balance_paise) for r in records)
+        for unit in work:
+            if not isinstance(unit, HourlySession) or unit.status == "CANCELLED":
+                continue
+            pct = _pct(arrived is not None and unit.id == arrived.id)
+            base_value = _hourly_base_value(unit)
+            guarantee = min(split(base_value, pct)[0], base_value) if pct else 0
+            protected = max(_earned(unit), guarantee)
+            primary = next(
+                (r for r in records if r.session_id == unit.id and r.kind == "primary"), None
+            )
+            if primary is not None and protected > primary.agreed_due_paise:
+                exposure += protected - primary.agreed_due_paise
+            elif primary is None:
+                exposure += protected
+        return exposure, assignment.id
+    tranches = (
+        (
+            await session.execute(
+                select(EscrowTranche).where(EscrowTranche.assignment_id == assignment.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    exposure = 0
+    for tranche in tranches:
+        if tranche.kind == "compensation":
+            continue
+        t_unit = next(
+            (
+                row
+                for row in work
+                if row.id
+                == (tranche.work_day_id if isinstance(row, WorkDay) else tranche.session_id)
+            ),
+            None,
+        )
+        if t_unit is None or t_unit.status in {"PAID", "CANCELLED", "DISPUTED"}:
+            continue
+        if tranche.status == "ON_HOLD_DISPUTE":
+            continue
+        if (
+            isinstance(t_unit, HourlySession)
+            and tranche.kind in {"hourly", "topup"}
+            and t_unit.clock_in_at is not None
+            and t_unit.clock_out_at is None
+            and t_unit.status not in {"APPROVED", "AUTO_APPROVED", "DISPUTED"}
+        ):
+            pct = _pct(arrived is not None and t_unit.id == arrived.id)
+            base_value = _hourly_base_value(t_unit)
+            guarantee = min(split(base_value, pct)[0], base_value) if pct else 0
+            exposure += max(_earned(t_unit), guarantee)
+            continue
+        if tranche.kind == "topup" and _completed(t_unit):
+            continue
+        captured, reserved = await capacity(session, tranche.id)
+        available = captured - reserved
+        if available <= 0:
+            continue
+        earned = _earned(t_unit) if tranche.kind in {"day", "hourly"} else 0
+        guarantee = 0
+        if (
+            isinstance(t_unit, HourlySession)
+            and tranche.kind == "hourly"
+            and prior != "accepted_awaiting_funding"
+        ):
+            pct = _pct(arrived is not None and t_unit.id == arrived.id)
+            if pct > 0:
+                base_value = _hourly_base_value(t_unit)
+                guarantee = min(split(base_value, pct)[0], base_value)
+        if earned or guarantee:
+            already = await _already_released(session, tranche.id)
+            exposure += min(max(0, max(earned, guarantee) - already), available)
+        elif (
+            settlement_mode != "refund_all"
+            and tranche.kind in {"day", "hourly"}
+            and prior != "accepted_awaiting_funding"
+            and (t_unit.id == work[0].id or (arrived is not None and t_unit.id == arrived.id))
+        ):
+            pct = (
+                int(assignment.terms_snapshot.get("cancel_after_arrival_pct", 50))
+                if arrived is not None and t_unit.id == arrived.id
+                else (
+                    int(assignment.terms_snapshot.get("cancel_late_comp_pct", 25))
+                    if t_unit.id == work[0].id and now >= start - dt.timedelta(hours=free_hours)
+                    else 0
+                )
+            )
+            exposure += min(split(tranche.amount_paise, pct)[0], available)
+    return exposure, assignment.id
