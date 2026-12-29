@@ -1,0 +1,1498 @@
+"""Prompt 18 admin console operations routes (G8): dashboard, users, jobs,
+force-close, reports, risk flags, data requests, audit log, ledger and
+payments-console reads. Mutations run through the HTTP idempotency wrapper
+and the audited cores in ``operations``; reads are role-gated by the D-18-A/G
+permission matrix (deny by default, unknown roles/permissions denied).
+"""
+
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import io
+import uuid
+from collections.abc import Awaitable, Callable
+from typing import Annotated, Any, Literal
+
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.errors import Conflict, NotFound
+from app.core.idempotency import (
+    EndpointResult,
+    IdempotencyContext,
+    request_fingerprint,
+    validate_key,
+)
+from app.core.uow import TransactionSession, UnitOfWork
+from app.db.models.disputes import Dispute
+from app.db.models.identity import (
+    ApprovalRequest,
+    EmployerProfile,
+    User,
+    UserRoleAssignment,
+    VerificationDocument,
+    WorkerProfile,
+)
+from app.db.models.jobs import BookingAssignment, Job
+from app.db.models.payments import (
+    EscrowTranche,
+    LedgerEntry,
+    LedgerGroup,
+    PaymentOperation,
+    ReconciliationItem,
+)
+from app.db.models.trust_ops import (
+    AISuggestion,
+    AuditLog,
+    DataRequest,
+    HonourEvent,
+    NotificationDelivery,
+    RiskFlag,
+    ScheduledAction,
+    UserReport,
+)
+from app.modules.admin_auth.audit import audit
+from app.modules.admin_auth.permissions import (
+    AUDIT_READ,
+    DASHBOARD_READ,
+    DATA_REQUESTS_MANAGE,
+    DATA_REQUESTS_READ,
+    JOBS_FORCE_CLOSE,
+    JOBS_READ,
+    PAYMENTS,
+    PAYMENTS_READ,
+    REVIEW,
+    RISK_MANAGE,
+    RISK_READ,
+    USERS_DELETE,
+    USERS_MODERATE,
+    USERS_READ,
+)
+from app.modules.admin_auth.router import authorized
+from app.modules.admin_auth.service import Principal
+from app.modules.admin_console import operations
+
+router = APIRouter(prefix="/admin", tags=["admin operations"])
+
+DashboardRead = Annotated[Principal, Depends(authorized(DASHBOARD_READ))]
+UsersRead = Annotated[Principal, Depends(authorized(USERS_READ))]
+UsersModerate = Annotated[Principal, Depends(authorized(USERS_MODERATE))]
+UsersModerateRecent = Annotated[Principal, Depends(authorized(USERS_MODERATE, recent=True))]
+UsersDelete = Annotated[Principal, Depends(authorized(USERS_DELETE, recent=True))]
+JobsRead = Annotated[Principal, Depends(authorized(JOBS_READ))]
+JobsModerateRecent = Annotated[Principal, Depends(authorized(JOBS_FORCE_CLOSE, recent=True))]
+RiskRead = Annotated[Principal, Depends(authorized(RISK_READ))]
+RiskManage = Annotated[Principal, Depends(authorized(RISK_MANAGE))]
+RiskManageRecent = Annotated[Principal, Depends(authorized(RISK_MANAGE, recent=True))]
+DataRequestsRead = Annotated[Principal, Depends(authorized(DATA_REQUESTS_READ))]
+DataRequestsManage = Annotated[Principal, Depends(authorized(DATA_REQUESTS_MANAGE))]
+AuditRead = Annotated[Principal, Depends(authorized(AUDIT_READ))]
+PaymentsRead = Annotated[Principal, Depends(authorized(PAYMENTS_READ))]
+PaymentsManageRecent = Annotated[Principal, Depends(authorized(PAYMENTS, recent=True))]
+AiRead = Annotated[Principal, Depends(authorized(REVIEW))]
+Key = Annotated[str | None, Header(alias="Idempotency-Key")]
+
+#: Dashboard cache TTL (spec: 30-60 seconds), measured on the injected clock.
+DASHBOARD_CACHE_SECONDS = 45
+_OPEN_DISPUTE_STATUSES = ("OPEN", "AWAITING_RESPONSE", "UNDER_REVIEW", "ESCALATED")
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ReasonBody(StrictModel):
+    reason: str = Field(min_length=1, max_length=2000)
+
+
+class ForceCloseBody(StrictModel):
+    reason: str = Field(min_length=1, max_length=2000)
+    settlement_mode: Literal["policy", "refund_all"] = "policy"
+
+
+class ReportDecision(StrictModel):
+    status: Literal["reviewed", "resolved", "dismissed"]
+    reason: str = Field(min_length=1, max_length=2000)
+
+
+class RiskFlagDecision(StrictModel):
+    status: Literal["reviewed", "dismissed"]
+
+
+class DataRequestUpdate(StrictModel):
+    status: Literal["in_progress", "completed", "rejected"]
+    notes: str | None = Field(default=None, max_length=2000)
+
+
+async def _mutate(
+    request: Request,
+    principal: Principal,
+    key: str | None,
+    body: Any,
+    route: str,
+    work: Callable[[TransactionSession], Awaitable[dict[str, Any]]],
+) -> dict[str, Any]:
+    """HTTP idempotency wrapper (same contract as admin_console.router.mutate)."""
+    context = IdempotencyContext(
+        key=validate_key(key),
+        scope=principal.actor,
+        route=route,
+        request_hash=request_fingerprint(
+            scope=principal.actor,
+            method=request.method,
+            route=route,
+            path_params=request.path_params,
+            body=body,
+        ),
+    )
+
+    async def operation(session: AsyncSession) -> EndpointResult:
+        return EndpointResult(status_code=200, body=await work(TransactionSession(session)))
+
+    result = await context.execute(
+        store=request.app.state.idempotency_store,
+        sessionmaker=request.app.state.sessionmaker,
+        work=operation,
+        settings=request.app.state.settings,
+        clock=request.app.state.clock,
+    )
+    return dict(result.body)
+
+
+def _mask_phone(phone_e164: str) -> str:
+    return "+91••••••" + phone_e164[-4:]
+
+
+async def _count(session: Any, stmt: Any) -> int:
+    return int(await session.scalar(stmt) or 0)
+
+
+# ---------------------------------------------------------------------------
+# Dashboard (G8 GET /admin/stats; /admin/dashboard is the Prompt 18 alias)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/dashboard")
+@router.get("/stats")
+async def dashboard(request: Request, _principal: DashboardRead) -> dict[str, Any]:
+    now: dt.datetime = request.app.state.clock.now()
+    cached = getattr(request.app.state, "_prompt18_dashboard_cache", None)
+    if cached is not None and cached[0] > now:
+        return dict(cached[1])
+    from app.modules.payments.admin import stuck as stuck_payments
+
+    week_ago = now - dt.timedelta(days=7)
+    month_ago = now - dt.timedelta(days=30)
+    async with UnitOfWork(request.app.state.sessionmaker) as uow:
+        session = uow.session
+        users_by_status = {
+            str(status): int(count)
+            for status, count in (
+                await session.execute(
+                    select(User.status, func.count(User.id)).group_by(User.status)
+                )
+            ).all()
+        }
+        jobs_by_status = {
+            str(status): int(count)
+            for status, count in (
+                await session.execute(select(Job.status, func.count(Job.id)).group_by(Job.status))
+            ).all()
+        }
+        approvals_submitted = await _count(
+            session,
+            select(func.count(ApprovalRequest.id)).where(ApprovalRequest.state == "submitted"),
+        )
+        approvals_overdue = await _count(
+            session,
+            select(func.count(ApprovalRequest.id)).where(
+                ApprovalRequest.state == "submitted", ApprovalRequest.due_at <= now
+            ),
+        )
+        disputes_open = await _count(
+            session,
+            select(func.count(Dispute.id)).where(Dispute.status.in_(_OPEN_DISPUTE_STATUSES)),
+        )
+        disputes_overdue = await _count(
+            session,
+            select(func.count(Dispute.id)).where(
+                Dispute.status.in_(_OPEN_DISPUTE_STATUSES),
+                Dispute.sla_due_at.is_not(None),
+                Dispute.sla_due_at <= now,
+            ),
+        )
+        escrow_held = int(
+            await session.scalar(
+                select(
+                    func.coalesce(
+                        func.sum(
+                            EscrowTranche.amount_paise
+                            - EscrowTranche.released_to_worker_paise
+                            - EscrowTranche.refunded_to_employer_paise
+                        ),
+                        0,
+                    )
+                ).where(
+                    EscrowTranche.status.in_(
+                        (
+                            "FUNDED",
+                            "RELEASING",
+                            "REFUNDING",
+                            "PARTIALLY_RELEASED",
+                            "ON_HOLD_DISPUTE",
+                        )
+                    )
+                )
+            )
+            or 0
+        )
+
+        async def _confirmed(kind: str, since: dt.datetime) -> int:
+            return int(
+                await session.scalar(
+                    select(
+                        func.coalesce(func.sum(PaymentOperation.confirmed_amount_paise), 0)
+                    ).where(
+                        PaymentOperation.kind == kind,
+                        PaymentOperation.status == "CONFIRMED",
+                        PaymentOperation.confirmed_at >= since,
+                    )
+                )
+                or 0
+            )
+
+        scheduler_overdue = await _count(
+            session,
+            select(func.count(ScheduledAction.id)).where(
+                ScheduledAction.status == "pending", ScheduledAction.run_at <= now
+            ),
+        )
+        scheduler_failed = await _count(
+            session,
+            select(func.count(ScheduledAction.id)).where(ScheduledAction.status == "failed"),
+        )
+        oldest_overdue = await session.scalar(
+            select(func.min(ScheduledAction.run_at)).where(
+                ScheduledAction.status == "pending", ScheduledAction.run_at <= now
+            )
+        )
+        failed_notifications = await _count(
+            session,
+            select(func.count(NotificationDelivery.id)).where(
+                NotificationDelivery.status == "failed"
+            ),
+        )
+        reports_open = await _count(
+            session, select(func.count(UserReport.id)).where(UserReport.status == "open")
+        )
+        risk_flags_open = await _count(
+            session, select(func.count(RiskFlag.id)).where(RiskFlag.status == "open")
+        )
+        data_requests_pending = await _count(
+            session,
+            select(func.count(DataRequest.id)).where(
+                DataRequest.status.in_(("requested", "in_progress"))
+            ),
+        )
+        stuck_count = len(await stuck_payments(session, now=now))
+        ai_rows = (
+            await session.execute(
+                select(
+                    AISuggestion.feature,
+                    func.count(AISuggestion.id),
+                    func.coalesce(func.sum(AISuggestion.cost_estimate_paise), 0),
+                )
+                .where(AISuggestion.created_at >= month_ago)
+                .group_by(AISuggestion.feature)
+            )
+        ).all()
+        payload: dict[str, Any] = {
+            "generated_at": now.isoformat(),
+            "cache_ttl_seconds": DASHBOARD_CACHE_SECONDS,
+            "users_total": sum(users_by_status.values()),
+            "users_by_status": users_by_status,
+            "jobs_open": jobs_by_status.get("OPEN", 0),
+            "jobs_by_status": jobs_by_status,
+            "disputes_open": disputes_open,
+            "disputes_overdue": disputes_overdue,
+            "approvals_submitted": approvals_submitted,
+            "approvals_overdue": approvals_overdue,
+            "reports_open": reports_open,
+            "risk_flags_open": risk_flags_open,
+            "data_requests_pending": data_requests_pending,
+            "stuck_payments": stuck_count,
+            "escrow_held_paise": escrow_held,
+            "released_paise_7d": await _confirmed("RELEASE", week_ago),
+            "released_paise_30d": await _confirmed("RELEASE", month_ago),
+            "refunded_paise_7d": await _confirmed("REFUND", week_ago),
+            "refunded_paise_30d": await _confirmed("REFUND", month_ago),
+            "scheduler_pending_overdue": scheduler_overdue,
+            "scheduler_failed": scheduler_failed,
+            "scheduler_oldest_overdue_at": oldest_overdue.isoformat() if oldest_overdue else None,
+            "failed_notifications": failed_notifications,
+            "ai_usage_30d": {
+                "requests": sum(int(r[1]) for r in ai_rows),
+                "cost_paise": sum(int(r[2] or 0) for r in ai_rows),
+                "by_feature": {
+                    str(r[0]): {"requests": int(r[1]), "cost_paise": int(r[2] or 0)}
+                    for r in ai_rows
+                },
+            },
+            "queue_sizes": {
+                "approvals_submitted": approvals_submitted,
+                "approvals_overdue": approvals_overdue,
+                "disputes_open": disputes_open,
+                "disputes_overdue": disputes_overdue,
+                "reports_open": reports_open,
+                "risk_flags_open": risk_flags_open,
+                "data_requests_pending": data_requests_pending,
+                "stuck_payments": stuck_count,
+                "failed_notifications": failed_notifications,
+                "scheduler_pending_overdue": scheduler_overdue,
+                "scheduler_failed": scheduler_failed,
+            },
+        }
+    request.app.state._prompt18_dashboard_cache = (
+        now + dt.timedelta(seconds=DASHBOARD_CACHE_SECONDS),
+        payload,
+    )
+    return dict(payload)
+
+
+@router.get("/ai/usage")
+async def ai_usage(
+    request: Request,
+    _principal: AiRead,
+    window_days: int = Query(default=30, ge=1, le=365),
+) -> dict[str, Any]:
+    now: dt.datetime = request.app.state.clock.now()
+    since = now - dt.timedelta(days=window_days)
+    async with UnitOfWork(request.app.state.sessionmaker) as uow:
+        rows = (
+            await uow.session.execute(
+                select(
+                    AISuggestion.feature,
+                    func.count(AISuggestion.id),
+                    func.coalesce(func.sum(AISuggestion.cost_estimate_paise), 0),
+                )
+                .where(AISuggestion.created_at >= since)
+                .group_by(AISuggestion.feature)
+                .order_by(AISuggestion.feature)
+            )
+        ).all()
+    return {
+        "window_days": window_days,
+        "total_requests": sum(int(r[1]) for r in rows),
+        "total_cost_paise": sum(int(r[2] or 0) for r in rows),
+        "by_feature": [
+            {"feature": str(r[0]), "requests": int(r[1]), "cost_paise": int(r[2] or 0)}
+            for r in rows
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Users (G8 moderator+; delete super_admin)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/users")
+async def list_users(
+    request: Request,
+    _principal: UsersRead,
+    status: str | None = Query(default=None),
+    role: str | None = Query(default=None),
+    search: str | None = Query(default=None, max_length=100),
+    phone_suffix: str | None = Query(default=None, pattern=r"^[0-9]{4,10}$"),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    async with UnitOfWork(request.app.state.sessionmaker) as uow:
+        stmt = (
+            select(User, WorkerProfile.full_name, EmployerProfile.display_name)
+            .outerjoin(WorkerProfile, WorkerProfile.user_id == User.id)
+            .outerjoin(EmployerProfile, EmployerProfile.user_id == User.id)
+            .order_by(User.created_at.desc())
+            .limit(limit)
+        )
+        if status is not None:
+            stmt = stmt.where(User.status == status)
+        if phone_suffix is not None:
+            stmt = stmt.where(User.phone_e164.like(f"%{phone_suffix}"))
+        if search is not None:
+            needle = f"%{search}%"
+            stmt = stmt.where(
+                WorkerProfile.full_name.ilike(needle) | EmployerProfile.display_name.ilike(needle)
+            )
+        if role is not None:
+            stmt = stmt.where(
+                User.id.in_(
+                    select(UserRoleAssignment.user_id).where(UserRoleAssignment.role == role)
+                )
+            )
+        rows = (await uow.session.execute(stmt)).all()
+        result = {
+            "items": [
+                {
+                    "id": str(user.id),
+                    "status": user.status,
+                    "phone_masked": _mask_phone(user.phone_e164),
+                    "name": worker_name or employer_name,
+                    "language": user.language,
+                    "email_verified": user.email is not None and user.email_verified_at is not None,
+                    "created_at": user.created_at.isoformat(),
+                }
+                for user, worker_name, employer_name in rows
+            ]
+        }
+    return result
+
+
+@router.get("/users/{user_id}")
+async def user_detail(user_id: uuid.UUID, request: Request, principal: UsersRead) -> dict[str, Any]:
+    now: dt.datetime = request.app.state.clock.now()
+    async with UnitOfWork(request.app.state.sessionmaker) as uow:
+        user = await uow.session.scalar(select(User).where(User.id == user_id))
+        if user is None:
+            raise NotFound()
+        worker = await uow.session.scalar(
+            select(WorkerProfile).where(WorkerProfile.user_id == user_id)
+        )
+        employer = await uow.session.scalar(
+            select(EmployerProfile).where(EmployerProfile.user_id == user_id)
+        )
+        roles = list(
+            (
+                await uow.session.execute(
+                    select(UserRoleAssignment).where(UserRoleAssignment.user_id == user_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        documents = list(
+            (
+                await uow.session.execute(
+                    select(VerificationDocument)
+                    .where(VerificationDocument.user_id == user_id)
+                    .order_by(VerificationDocument.created_at.desc())
+                    .limit(20)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        honour_events = list(
+            (
+                await uow.session.execute(
+                    select(HonourEvent)
+                    .where(HonourEvent.user_id == user_id)
+                    .order_by(HonourEvent.sequence_no.desc())
+                    .limit(20)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        posted_jobs = list(
+            (
+                await uow.session.execute(
+                    select(Job.id, Job.status, Job.title)
+                    .where(Job.employer_id == user_id)
+                    .order_by(Job.created_at.desc())
+                    .limit(20)
+                )
+            ).all()
+        )
+        assignments = list(
+            (
+                await uow.session.execute(
+                    select(BookingAssignment)
+                    .where(
+                        (BookingAssignment.worker_id == user_id)
+                        | (BookingAssignment.employer_id == user_id)
+                    )
+                    .order_by(BookingAssignment.created_at.desc())
+                    .limit(20)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        disputes = list(
+            (
+                await uow.session.execute(
+                    select(Dispute.id, Dispute.status, Dispute.kind, Dispute.category)
+                    .where((Dispute.raised_by == user_id) | (Dispute.against_user_id == user_id))
+                    .order_by(Dispute.created_at.desc())
+                    .limit(20)
+                )
+            ).all()
+        )
+        flags = list(
+            (
+                await uow.session.execute(
+                    select(RiskFlag)
+                    .where(RiskFlag.user_id == user_id)
+                    .order_by(RiskFlag.score.desc())
+                    .limit(20)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        # Audited access: every detail read leaves an append-only audit row.
+        audit(
+            uow.session,
+            actor=principal.actor,
+            action="admin.user_detail_read",
+            entity="user",
+            target=user_id,
+            now=now,
+        )
+        result = {
+            "id": str(user.id),
+            "status": user.status,
+            "status_reason": user.status_reason,
+            "phone_masked": _mask_phone(user.phone_e164),
+            "phone_verified": user.phone_verified_at is not None,
+            "language": user.language,
+            "deleted_at": user.deleted_at.isoformat() if user.deleted_at else None,
+            "roles": [{"role": r.role, "role_status": r.role_status} for r in roles],
+            "worker_profile": (
+                {
+                    "full_name": worker.full_name,
+                    "honour_score": int(worker.honour_score),
+                    "verification_level": int(worker.verification_level),
+                }
+                if worker is not None
+                else None
+            ),
+            "employer_profile": (
+                {
+                    "display_name": employer.display_name,
+                    "honour_score": int(employer.honour_score),
+                    "verification_level": int(employer.verification_level),
+                }
+                if employer is not None
+                else None
+            ),
+            "documents": [
+                {
+                    "id": str(d.id),
+                    "role": d.role,
+                    "doc_type": d.doc_type,
+                    "status": d.status,
+                    "created_at": d.created_at.isoformat(),
+                }
+                for d in documents
+            ],
+            "honour_events": [
+                {
+                    "id": str(e.id),
+                    "event_type": e.event_type,
+                    "effective_delta": int(e.effective_delta),
+                    "score_after": int(e.score_after),
+                    "sequence_no": int(e.sequence_no),
+                    "created_at": e.created_at.isoformat(),
+                }
+                for e in honour_events
+            ],
+            "jobs_posted": [{"id": str(j[0]), "status": j[1], "title": j[2]} for j in posted_jobs],
+            "assignments": [
+                {
+                    "id": str(a.id),
+                    "job_id": str(a.job_id),
+                    "status": a.status,
+                    "payment_mode": a.payment_mode,
+                    "worker_id": str(a.worker_id),
+                    "employer_id": str(a.employer_id),
+                }
+                for a in assignments
+            ],
+            "disputes": [
+                {"id": str(d[0]), "status": d[1], "kind": d[2], "category": d[3]} for d in disputes
+            ],
+            "risk_flags": [
+                {
+                    "id": str(f.id),
+                    "flag_type": f.flag_type,
+                    "score": int(f.score),
+                    "status": f.status,
+                }
+                for f in flags
+            ],
+        }
+    return result
+
+
+@router.post("/users/{user_id}/suspend")
+async def suspend_user(
+    user_id: uuid.UUID,
+    body: ReasonBody,
+    request: Request,
+    principal: UsersModerateRecent,
+    idempotency_key: Key = None,
+) -> dict[str, Any]:
+    async def work(session: TransactionSession) -> dict[str, Any]:
+        return await operations.suspend_user(
+            session,
+            actor=principal.actor,
+            user_id=user_id,
+            reason=body.reason.strip(),
+            now=request.app.state.clock.now(),
+        )
+
+    return await _mutate(
+        request, principal, idempotency_key, body.model_dump(), "admin.users.suspend", work
+    )
+
+
+@router.post("/users/{user_id}/restore")
+async def restore_user(
+    user_id: uuid.UUID,
+    body: ReasonBody,
+    request: Request,
+    principal: UsersModerateRecent,
+    idempotency_key: Key = None,
+) -> dict[str, Any]:
+    async def work(session: TransactionSession) -> dict[str, Any]:
+        return await operations.restore_user(
+            session,
+            actor=principal.actor,
+            user_id=user_id,
+            reason=body.reason.strip(),
+            now=request.app.state.clock.now(),
+        )
+
+    return await _mutate(
+        request, principal, idempotency_key, body.model_dump(), "admin.users.restore", work
+    )
+
+
+@router.post("/users/{user_id}/delete")
+async def delete_user(
+    user_id: uuid.UUID,
+    body: ReasonBody,
+    request: Request,
+    principal: UsersDelete,
+    idempotency_key: Key = None,
+) -> dict[str, Any]:
+    async def work(session: TransactionSession) -> dict[str, Any]:
+        return await operations.delete_user(
+            session,
+            actor=principal.actor,
+            user_id=user_id,
+            reason=body.reason.strip(),
+            now=request.app.state.clock.now(),
+        )
+
+    return await _mutate(
+        request, principal, idempotency_key, body.model_dump(), "admin.users.delete", work
+    )
+
+
+# ---------------------------------------------------------------------------
+# Jobs (G8 moderator+)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/jobs")
+async def list_jobs(
+    request: Request,
+    _principal: JobsRead,
+    status: str | None = Query(default=None),
+    is_hidden: bool | None = Query(default=None),
+    employer_id: uuid.UUID | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    async with UnitOfWork(request.app.state.sessionmaker) as uow:
+        stmt = select(Job).order_by(Job.created_at.desc()).limit(limit)
+        if status is not None:
+            stmt = stmt.where(Job.status == status)
+        if is_hidden is not None:
+            stmt = stmt.where(Job.is_hidden.is_(is_hidden))
+        if employer_id is not None:
+            stmt = stmt.where(Job.employer_id == employer_id)
+        rows = (await uow.session.execute(stmt)).scalars().all()
+        result = {
+            "items": [
+                {
+                    "id": str(j.id),
+                    "code": j.code,
+                    "title": j.title,
+                    "status": j.status,
+                    "is_hidden": bool(j.is_hidden),
+                    "employer_id": str(j.employer_id),
+                    "created_at": j.created_at.isoformat(),
+                }
+                for j in rows
+            ]
+        }
+    return result
+
+
+@router.get("/jobs/{job_id}")
+async def job_detail(job_id: uuid.UUID, request: Request, _principal: JobsRead) -> dict[str, Any]:
+    async with UnitOfWork(request.app.state.sessionmaker) as uow:
+        job = await uow.session.scalar(select(Job).where(Job.id == job_id))
+        if job is None:
+            raise NotFound()
+        assignments = list(
+            (
+                await uow.session.execute(
+                    select(BookingAssignment)
+                    .where(BookingAssignment.job_id == job_id)
+                    .order_by(BookingAssignment.created_at.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assignment_ids = [a.id for a in assignments]
+        tranches = (
+            list(
+                (
+                    await uow.session.execute(
+                        select(EscrowTranche).where(EscrowTranche.assignment_id.in_(assignment_ids))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if assignment_ids
+            else []
+        )
+        result = {
+            "id": str(job.id),
+            "code": job.code,
+            "title": job.title,
+            "status": job.status,
+            "is_hidden": bool(job.is_hidden),
+            "employer_id": str(job.employer_id),
+            "cancelled_by": job.cancelled_by,
+            "cancel_reason": job.cancel_reason,
+            "assignments": [
+                {
+                    "id": str(a.id),
+                    "status": a.status,
+                    "payment_mode": a.payment_mode,
+                    "worker_id": str(a.worker_id),
+                    "employer_id": str(a.employer_id),
+                }
+                for a in assignments
+            ],
+            "tranches": [
+                {
+                    "id": str(t.id),
+                    "assignment_id": str(t.assignment_id),
+                    "kind": t.kind,
+                    "status": t.status,
+                    "amount_paise": int(t.amount_paise),
+                    "released_paise": int(t.released_to_worker_paise),
+                    "refunded_paise": int(t.refunded_to_employer_paise),
+                }
+                for t in tranches
+            ],
+        }
+    return result
+
+
+@router.post("/jobs/{job_id}/hide")
+async def hide_job(
+    job_id: uuid.UUID,
+    body: ReasonBody,
+    request: Request,
+    principal: JobsModerateRecent,
+    idempotency_key: Key = None,
+) -> dict[str, Any]:
+    async def work(session: TransactionSession) -> dict[str, Any]:
+        return await operations.set_job_hidden(
+            session,
+            actor=principal.actor,
+            job_id=job_id,
+            hidden=True,
+            reason=body.reason.strip(),
+            now=request.app.state.clock.now(),
+        )
+
+    return await _mutate(
+        request, principal, idempotency_key, body.model_dump(), "admin.jobs.hide", work
+    )
+
+
+@router.post("/jobs/{job_id}/unhide")
+async def unhide_job(
+    job_id: uuid.UUID,
+    body: ReasonBody,
+    request: Request,
+    principal: JobsModerateRecent,
+    idempotency_key: Key = None,
+) -> dict[str, Any]:
+    async def work(session: TransactionSession) -> dict[str, Any]:
+        return await operations.set_job_hidden(
+            session,
+            actor=principal.actor,
+            job_id=job_id,
+            hidden=False,
+            reason=body.reason.strip(),
+            now=request.app.state.clock.now(),
+        )
+
+    return await _mutate(
+        request, principal, idempotency_key, body.model_dump(), "admin.jobs.unhide", work
+    )
+
+
+@router.post("/jobs/{job_id}/force-close")
+async def force_close_job(
+    job_id: uuid.UUID,
+    body: ForceCloseBody,
+    request: Request,
+    principal: JobsModerateRecent,
+    idempotency_key: Key = None,
+) -> dict[str, Any]:
+    async def work(session: TransactionSession) -> dict[str, Any]:
+        return await operations.force_close_propose(
+            session,
+            actor=principal.actor,
+            job_id=job_id,
+            reason=body.reason.strip(),
+            mode=body.settlement_mode,
+            now=request.app.state.clock.now(),
+            settings=request.app.state.settings_service,
+        )
+
+    return await _mutate(
+        request, principal, idempotency_key, body.model_dump(), "admin.jobs.force_close", work
+    )
+
+
+@router.post("/jobs/{job_id}/force-close/approvals/{approval_id}/{action}")
+async def force_close_decision(
+    job_id: uuid.UUID,
+    approval_id: uuid.UUID,
+    action: Literal["approve", "reject", "execute"],
+    body: ForceCloseBody,
+    request: Request,
+    principal: JobsModerateRecent,
+    idempotency_key: Key = None,
+) -> dict[str, Any]:
+    async def work(session: TransactionSession) -> dict[str, Any]:
+        result = await operations.force_close_decision(
+            session,
+            actor=principal.actor,
+            approval_id=approval_id,
+            action=action,
+            reason=body.reason.strip(),
+            mode=body.settlement_mode,
+            now=request.app.state.clock.now(),
+            settings=request.app.state.settings_service,
+        )
+        return {"job_id": str(job_id), **result}
+
+    return await _mutate(
+        request,
+        principal,
+        idempotency_key,
+        body.model_dump(),
+        "admin.jobs.force_close_decision",
+        work,
+    )
+
+
+@router.get("/jobs/{job_id}/ledger")
+async def job_ledger(
+    job_id: uuid.UUID,
+    request: Request,
+    _principal: PaymentsRead,
+    limit: int = Query(default=200, ge=1, le=1000),
+) -> dict[str, Any]:
+    async with UnitOfWork(request.app.state.sessionmaker) as uow:
+        job = await uow.session.scalar(select(Job.id).where(Job.id == job_id))
+        if job is None:
+            raise NotFound()
+        tranche_ids = list(
+            (
+                await uow.session.execute(
+                    select(EscrowTranche.id)
+                    .join(BookingAssignment, BookingAssignment.id == EscrowTranche.assignment_id)
+                    .where(BookingAssignment.job_id == job_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not tranche_ids:
+            return {"job_id": str(job_id), "groups": [], "entries": []}
+        groups = list(
+            (
+                await uow.session.execute(
+                    select(LedgerGroup)
+                    .where(LedgerGroup.tranche_id.in_(tranche_ids))
+                    .order_by(LedgerGroup.occurred_at)
+                    .limit(limit)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        entries = list(
+            (
+                await uow.session.execute(
+                    select(LedgerEntry)
+                    .where(LedgerEntry.tranche_id.in_(tranche_ids))
+                    .order_by(LedgerEntry.entry_group_id, LedgerEntry.line_no)
+                    .limit(limit)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        result = {
+            "job_id": str(job_id),
+            "groups": [
+                {
+                    "id": str(g.id),
+                    "tranche_id": str(g.tranche_id),
+                    "phase": g.phase,
+                    "status": g.status,
+                    "reason": g.reason,
+                    "occurred_at": g.occurred_at.isoformat(),
+                }
+                for g in groups
+            ],
+            "entries": [
+                {
+                    "id": str(e.id),
+                    "group_id": str(e.entry_group_id),
+                    "tranche_id": str(e.tranche_id),
+                    "account": e.account,
+                    "direction": e.direction,
+                    "amount_paise": int(e.amount_paise),
+                    "line_no": int(e.line_no),
+                }
+                for e in entries
+            ],
+        }
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Safety reports queue (D-18-E)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/reports")
+async def list_reports(
+    request: Request,
+    _principal: UsersRead,
+    status: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    async with UnitOfWork(request.app.state.sessionmaker) as uow:
+        stmt = select(UserReport).order_by(UserReport.created_at.desc()).limit(limit)
+        if status is not None:
+            stmt = stmt.where(UserReport.status == status)
+        rows = (await uow.session.execute(stmt)).scalars().all()
+        result = {
+            "items": [
+                {
+                    "id": str(r.id),
+                    "reporter_user_id": str(r.reporter_user_id),
+                    "subject_user_id": str(r.subject_user_id),
+                    "job_id": str(r.job_id) if r.job_id else None,
+                    "assignment_id": str(r.assignment_id) if r.assignment_id else None,
+                    "category": r.category,
+                    "status": r.status,
+                    "reviewed_by": str(r.reviewed_by) if r.reviewed_by else None,
+                    "reason": r.reason,
+                    "created_at": r.created_at.isoformat(),
+                }
+                for r in rows
+            ]
+        }
+    return result
+
+
+@router.post("/reports/{report_id}/resolve")
+async def resolve_report(
+    report_id: uuid.UUID,
+    body: ReportDecision,
+    request: Request,
+    principal: UsersModerate,
+    idempotency_key: Key = None,
+) -> dict[str, Any]:
+    async def work(session: TransactionSession) -> dict[str, Any]:
+        row = await session.scalar(
+            select(UserReport).where(UserReport.id == report_id).with_for_update()
+        )
+        if row is None:
+            raise NotFound()
+        before = row.status
+        row.status = body.status
+        row.reason = body.reason.strip()
+        row.reviewed_by = principal.actor
+        audit(
+            session,
+            actor=principal.actor,
+            action="admin.user_report_resolved",
+            entity="user_report",
+            target=report_id,
+            now=request.app.state.clock.now(),
+            reason=body.reason.strip(),
+            before={"status": before},
+            after={"status": body.status},
+        )
+        await session.flush()
+        return {
+            "id": str(row.id),
+            "status": row.status,
+            "reviewed_by": str(row.reviewed_by) if row.reviewed_by else None,
+            "reason": row.reason,
+        }
+
+    return await _mutate(
+        request, principal, idempotency_key, body.model_dump(), "admin.reports.resolve", work
+    )
+
+
+# ---------------------------------------------------------------------------
+# Risk flags
+# ---------------------------------------------------------------------------
+
+
+@router.get("/risk-flags")
+async def list_risk_flags(
+    request: Request,
+    _principal: RiskRead,
+    status: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    async with UnitOfWork(request.app.state.sessionmaker) as uow:
+        stmt = select(RiskFlag).order_by(RiskFlag.score.desc()).limit(limit)
+        if status is not None:
+            stmt = stmt.where(RiskFlag.status == status)
+        rows = (await uow.session.execute(stmt)).scalars().all()
+        result = {
+            "items": [
+                {
+                    "id": str(r.id),
+                    "user_id": str(r.user_id),
+                    "flag_type": r.flag_type,
+                    "score": int(r.score),
+                    "status": r.status,
+                    "reviewed_by": str(r.reviewed_by) if r.reviewed_by else None,
+                    "reviewed_at": r.reviewed_at.isoformat() if r.reviewed_at else None,
+                }
+                for r in rows
+            ]
+        }
+    return result
+
+
+@router.post("/risk-flags/{flag_id}/review")
+async def review_risk_flag(
+    flag_id: uuid.UUID,
+    body: RiskFlagDecision,
+    request: Request,
+    principal: RiskManage,
+    idempotency_key: Key = None,
+) -> dict[str, Any]:
+    async def work(session: TransactionSession) -> dict[str, Any]:
+        now: dt.datetime = request.app.state.clock.now()
+        row = await session.scalar(select(RiskFlag).where(RiskFlag.id == flag_id).with_for_update())
+        if row is None:
+            raise NotFound()
+        row.status = body.status
+        row.reviewed_by = principal.actor
+        row.reviewed_at = now
+        audit(
+            session,
+            actor=principal.actor,
+            action="admin.risk_flag_reviewed",
+            entity="risk_flag",
+            target=flag_id,
+            now=now,
+            after={"status": body.status, "flag_type": row.flag_type},
+        )
+        await session.flush()
+        return {
+            "id": str(row.id),
+            "status": row.status,
+            "reviewed_by": str(row.reviewed_by) if row.reviewed_by else None,
+            "reviewed_at": row.reviewed_at.isoformat() if row.reviewed_at else None,
+        }
+
+    return await _mutate(
+        request, principal, idempotency_key, body.model_dump(), "admin.risk_flags.review", work
+    )
+
+
+@router.post("/risk-flags/{flag_id}/escalate")
+async def escalate_risk_flag(
+    flag_id: uuid.UUID,
+    body: ReasonBody,
+    request: Request,
+    principal: RiskManageRecent,
+    idempotency_key: Key = None,
+) -> dict[str, Any]:
+    async def work(session: TransactionSession) -> dict[str, Any]:
+        now: dt.datetime = request.app.state.clock.now()
+        row = await session.scalar(select(RiskFlag).where(RiskFlag.id == flag_id).with_for_update())
+        if row is None:
+            raise NotFound()
+        if row.status != "open":
+            raise Conflict(details={"reason": "risk_flag_not_open"})
+        subject_id = row.user_id
+        flag_type = row.flag_type
+        row.status = "reviewed"
+        row.reviewed_by = principal.actor
+        row.reviewed_at = now
+        user = await session.scalar(select(User.status).where(User.id == subject_id))
+        suspended = False
+        if user != "suspended":
+            await operations.suspend_user(
+                session,
+                actor=principal.actor,
+                user_id=subject_id,
+                reason=body.reason.strip(),
+                now=now,
+            )
+            suspended = True
+        audit(
+            session,
+            actor=principal.actor,
+            action="admin.risk_flag_escalated",
+            entity="risk_flag",
+            target=flag_id,
+            now=now,
+            reason=body.reason.strip(),
+            after={"flag_type": flag_type, "user_suspended": suspended},
+        )
+        await session.flush()
+        return {
+            "id": str(flag_id),
+            "status": row.status,
+            "user_id": str(subject_id),
+            "user_suspended": suspended,
+        }
+
+    return await _mutate(
+        request, principal, idempotency_key, body.model_dump(), "admin.risk_flags.escalate", work
+    )
+
+
+# ---------------------------------------------------------------------------
+# Data requests queue (Prompt 20 completes processing)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/data-requests")
+async def list_data_requests(
+    request: Request,
+    _principal: DataRequestsRead,
+    status: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    async with UnitOfWork(request.app.state.sessionmaker) as uow:
+        stmt = select(DataRequest).order_by(DataRequest.requested_at.desc()).limit(limit)
+        if status is not None:
+            stmt = stmt.where(DataRequest.status == status)
+        rows = (await uow.session.execute(stmt)).scalars().all()
+        result = {
+            "items": [
+                {
+                    "id": str(r.id),
+                    "user_id": str(r.user_id),
+                    "request_type": r.request_type,
+                    "status": r.status,
+                    "requested_at": r.requested_at.isoformat(),
+                    "completed_at": r.completed_at.isoformat() if r.completed_at else None,
+                    "notes": r.notes,
+                }
+                for r in rows
+            ]
+        }
+    return result
+
+
+@router.post("/data-requests/{request_id}/update")
+async def update_data_request(
+    request_id: uuid.UUID,
+    body: DataRequestUpdate,
+    request: Request,
+    principal: DataRequestsManage,
+    idempotency_key: Key = None,
+) -> dict[str, Any]:
+    async def work(session: TransactionSession) -> dict[str, Any]:
+        now: dt.datetime = request.app.state.clock.now()
+        row = await session.scalar(
+            select(DataRequest).where(DataRequest.id == request_id).with_for_update()
+        )
+        if row is None:
+            raise NotFound()
+        before = row.status
+        row.status = body.status
+        if body.notes is not None:
+            row.notes = body.notes
+        if body.status in {"completed", "rejected"}:
+            row.completed_at = now
+        audit(
+            session,
+            actor=principal.actor,
+            action="admin.data_request_updated",
+            entity="data_request",
+            target=request_id,
+            now=now,
+            before={"status": before},
+            after={"status": body.status},
+        )
+        await session.flush()
+        return {
+            "id": str(row.id),
+            "status": row.status,
+            "completed_at": row.completed_at.isoformat() if row.completed_at else None,
+            "notes": row.notes,
+        }
+
+    return await _mutate(
+        request, principal, idempotency_key, body.model_dump(), "admin.data_requests.update", work
+    )
+
+
+# ---------------------------------------------------------------------------
+# Payments console reads + reconciliation resolve (reuse, D-18-E)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/payments/tranches")
+async def list_tranches(
+    request: Request,
+    _principal: PaymentsRead,
+    status: str | None = Query(default=None),
+    kind: str | None = Query(default=None),
+    assignment_id: uuid.UUID | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    async with UnitOfWork(request.app.state.sessionmaker) as uow:
+        stmt = select(EscrowTranche).order_by(EscrowTranche.created_at.desc()).limit(limit)
+        if status is not None:
+            stmt = stmt.where(EscrowTranche.status == status)
+        if kind is not None:
+            stmt = stmt.where(EscrowTranche.kind == kind)
+        if assignment_id is not None:
+            stmt = stmt.where(EscrowTranche.assignment_id == assignment_id)
+        rows = (await uow.session.execute(stmt)).scalars().all()
+        result = {
+            "items": [
+                {
+                    "id": str(t.id),
+                    "assignment_id": str(t.assignment_id),
+                    "kind": t.kind,
+                    "status": t.status,
+                    "amount_paise": int(t.amount_paise),
+                    "released_paise": int(t.released_to_worker_paise),
+                    "refunded_paise": int(t.refunded_to_employer_paise),
+                }
+                for t in rows
+            ]
+        }
+    return result
+
+
+@router.post("/payments/reconciliation/items/{item_id}/resolve")
+async def resolve_reconciliation_item(
+    item_id: uuid.UUID,
+    body: ReasonBody,
+    request: Request,
+    principal: PaymentsManageRecent,
+    idempotency_key: Key = None,
+) -> dict[str, Any]:
+    async def work(session: TransactionSession) -> dict[str, Any]:
+        now: dt.datetime = request.app.state.clock.now()
+        row = await session.scalar(
+            select(ReconciliationItem).where(ReconciliationItem.id == item_id).with_for_update()
+        )
+        if row is None:
+            raise NotFound()
+        if row.resolved_at is not None:
+            raise Conflict(details={"reason": "reconciliation_item_already_resolved"})
+        row.resolved_by = principal.actor
+        row.resolved_at = now
+        audit(
+            session,
+            actor=principal.actor,
+            action="payment.reconciliation_resolved",
+            entity="reconciliation_item",
+            target=item_id,
+            now=now,
+            reason=body.reason.strip(),
+            after={"item_type": row.item_type},
+        )
+        await session.flush()
+        return {
+            "id": str(row.id),
+            "item_type": row.item_type,
+            "resolved_by": str(row.resolved_by),
+            "resolved_at": row.resolved_at.isoformat(),
+        }
+
+    return await _mutate(
+        request,
+        principal,
+        idempotency_key,
+        body.model_dump(),
+        "admin.payments.reconciliation_resolve",
+        work,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Audit log viewer + CSV export (super_admin only)
+# ---------------------------------------------------------------------------
+
+
+def _audit_stmt(
+    *,
+    actor_id: uuid.UUID | None,
+    actor_type: str | None,
+    entity_type: str | None,
+    entity_id: uuid.UUID | None,
+    action: str | None,
+    created_from: dt.datetime | None,
+    created_to: dt.datetime | None,
+) -> Any:
+    stmt = select(AuditLog).order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
+    if actor_id is not None:
+        stmt = stmt.where(AuditLog.actor_id == actor_id)
+    if actor_type is not None:
+        stmt = stmt.where(AuditLog.actor_type == actor_type)
+    if entity_type is not None:
+        stmt = stmt.where(AuditLog.entity_type == entity_type)
+    if entity_id is not None:
+        stmt = stmt.where(AuditLog.entity_id == entity_id)
+    if action is not None:
+        stmt = stmt.where(AuditLog.action == action)
+    if created_from is not None:
+        stmt = stmt.where(AuditLog.created_at >= created_from)
+    if created_to is not None:
+        stmt = stmt.where(AuditLog.created_at <= created_to)
+    return stmt
+
+
+@router.get("/audit-log")
+async def audit_log(
+    request: Request,
+    _principal: AuditRead,
+    actor_id: uuid.UUID | None = Query(default=None),
+    actor_type: str | None = Query(default=None),
+    entity_type: str | None = Query(default=None),
+    entity_id: uuid.UUID | None = Query(default=None),
+    action: str | None = Query(default=None),
+    created_from: dt.datetime | None = Query(default=None),
+    created_to: dt.datetime | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+) -> dict[str, Any]:
+    stmt = _audit_stmt(
+        actor_id=actor_id,
+        actor_type=actor_type,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        action=action,
+        created_from=created_from,
+        created_to=created_to,
+    ).limit(limit)
+    async with UnitOfWork(request.app.state.sessionmaker) as uow:
+        rows = (await uow.session.execute(stmt)).scalars().all()
+        result = {
+            "items": [
+                {
+                    "id": str(r.id),
+                    "created_at": r.created_at.isoformat(),
+                    "actor_type": r.actor_type,
+                    "actor_id": str(r.actor_id) if r.actor_id else None,
+                    "action": r.action,
+                    "entity_type": r.entity_type,
+                    "entity_id": str(r.entity_id),
+                    "reason": r.reason,
+                    "request_id": r.request_id,
+                    "before": r.before,
+                    "after": r.after,
+                }
+                for r in rows
+            ]
+        }
+    return result
+
+
+def _csv_cell(value: Any) -> str:
+    text = "" if value is None else str(value)
+    # Spreadsheet formula-injection guard for exported free-text fields.
+    if text[:1] in {"=", "+", "-", "@", "\t", "\r"}:
+        return "'" + text
+    return text
+
+
+@router.get("/audit-log.csv")
+async def audit_log_csv(
+    request: Request,
+    _principal: AuditRead,
+    actor_id: uuid.UUID | None = Query(default=None),
+    actor_type: str | None = Query(default=None),
+    entity_type: str | None = Query(default=None),
+    entity_id: uuid.UUID | None = Query(default=None),
+    action: str | None = Query(default=None),
+    created_from: dt.datetime | None = Query(default=None),
+    created_to: dt.datetime | None = Query(default=None),
+) -> Response:
+    stmt = _audit_stmt(
+        actor_id=actor_id,
+        actor_type=actor_type,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        action=action,
+        created_from=created_from,
+        created_to=created_to,
+    ).limit(1000)
+    async with UnitOfWork(request.app.state.sessionmaker) as uow:
+        rows = (await uow.session.execute(stmt)).scalars().all()
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(
+        [
+            "id",
+            "created_at",
+            "actor_type",
+            "actor_id",
+            "action",
+            "entity_type",
+            "entity_id",
+            "reason",
+            "request_id",
+        ]
+    )
+    for r in rows:
+        writer.writerow(
+            [
+                _csv_cell(r.id),
+                _csv_cell(r.created_at.isoformat()),
+                _csv_cell(r.actor_type),
+                _csv_cell(r.actor_id),
+                _csv_cell(r.action),
+                _csv_cell(r.entity_type),
+                _csv_cell(r.entity_id),
+                _csv_cell(r.reason),
+                _csv_cell(r.request_id),
+            ]
+        )
+    return Response(
+        content=buffer.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="audit-log.csv"'},
+    )
+
+
+__all__ = ["router"]

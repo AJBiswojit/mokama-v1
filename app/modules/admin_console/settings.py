@@ -26,6 +26,15 @@ async def read(session: TransactionSession) -> list[dict[str, Any]]:
             "value": values[item.key],
             "description": item.description,
             "editable": item.key in EDITABLE,
+            # Prompt 18 typed editor: ranges/choices/kind/unit ride along so an
+            # operator console can validate before submitting. Additive only —
+            # the write contract (EDITABLE + validate_value) is unchanged (D-18-D/G).
+            "kind": item.kind.value,
+            "unit": item.unit,
+            "minimum": item.minimum,
+            "maximum": item.maximum,
+            "choices": list(item.choices) if item.choices is not None else None,
+            "nullable": item.nullable,
         }
         for item in REGISTRY
         if item.key in values
