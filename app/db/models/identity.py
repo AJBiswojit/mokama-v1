@@ -418,6 +418,10 @@ class AuthSession(UUIDPrimaryKey, CreatedAt, Base):
     rotated_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     revoked_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     revoke_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 0010_admin_ops (OD-8): sessions minted while the account was suspended.
+    # Sticky across refresh rotation and account restore — the ordinary
+    # dependency rejects restricted sessions unconditionally.
+    restricted: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
 
 
 class OTPEvent(UUIDPrimaryKey, CreatedAt, Base):

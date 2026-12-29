@@ -120,6 +120,7 @@ class ReportDecision(StrictModel):
 
 class RiskFlagDecision(StrictModel):
     status: Literal["reviewed", "dismissed"]
+    reason: str = Field(min_length=1, max_length=2000)
 
 
 class DataRequestUpdate(StrictModel):
@@ -1106,6 +1107,18 @@ async def review_risk_flag(
         row = await session.scalar(select(RiskFlag).where(RiskFlag.id == flag_id).with_for_update())
         if row is None:
             raise NotFound()
+        # E-5 transition contract: reviewed only from open; dismissal from
+        # open/reviewed/escalated. Anything else is a concurrent-decision
+        # conflict, never a silent overwrite.
+        if body.status == "reviewed" and row.status != "open":
+            raise Conflict(details={"reason": "risk_flag_not_open"})
+        if body.status == "dismissed" and row.status not in {
+            "open",
+            "reviewed",
+            "escalated",
+        }:
+            raise Conflict(details={"reason": "risk_flag_terminal"})
+        previous = row.status
         row.status = body.status
         row.reviewed_by = principal.actor
         row.reviewed_at = now
@@ -1116,6 +1129,8 @@ async def review_risk_flag(
             entity="risk_flag",
             target=flag_id,
             now=now,
+            reason=body.reason.strip(),
+            before={"status": previous},
             after={"status": body.status, "flag_type": row.flag_type},
         )
         await session.flush()
@@ -1144,24 +1159,16 @@ async def escalate_risk_flag(
         row = await session.scalar(select(RiskFlag).where(RiskFlag.id == flag_id).with_for_update())
         if row is None:
             raise NotFound()
-        if row.status != "open":
-            raise Conflict(details={"reason": "risk_flag_not_open"})
-        subject_id = row.user_id
-        flag_type = row.flag_type
-        row.status = "reviewed"
+        # E-5 Option B: escalation persists the explicit escalated status.
+        # It never suspends the account, never touches Honour or money;
+        # suspension remains a separate authorized action
+        # (POST /admin/users/{id}/suspend) linked by the operator.
+        if row.status not in {"open", "reviewed"}:
+            raise Conflict(details={"reason": "risk_flag_not_escalatable"})
+        previous = row.status
+        row.status = "escalated"
         row.reviewed_by = principal.actor
         row.reviewed_at = now
-        user = await session.scalar(select(User.status).where(User.id == subject_id))
-        suspended = False
-        if user != "suspended":
-            await operations.suspend_user(
-                session,
-                actor=principal.actor,
-                user_id=subject_id,
-                reason=body.reason.strip(),
-                now=now,
-            )
-            suspended = True
         audit(
             session,
             actor=principal.actor,
@@ -1170,14 +1177,15 @@ async def escalate_risk_flag(
             target=flag_id,
             now=now,
             reason=body.reason.strip(),
-            after={"flag_type": flag_type, "user_suspended": suspended},
+            before={"status": previous},
+            after={"status": "escalated", "flag_type": row.flag_type},
         )
         await session.flush()
         return {
             "id": str(flag_id),
             "status": row.status,
-            "user_id": str(subject_id),
-            "user_suspended": suspended,
+            "previous_status": previous,
+            "user_id": str(row.user_id),
         }
 
     return await _mutate(

@@ -36,7 +36,7 @@ logger = get_logger(__name__)
 
 #: Prompt 01 remains the ancestor; Prompt 02 owns the current linear head.
 PROMPT_01_REVISION = "0001_idempotency_keys"
-HEAD_REVISION = "0009_dispute_adjudication"
+HEAD_REVISION = "0010_admin_ops"
 #: Prompt 01 alone owns this infrastructure table. Prompt 02 extends, never recreates it.
 PROMPT_01_TABLES = {"idempotency_keys", "alembic_version"}
 
@@ -430,7 +430,7 @@ def test_scratch_table_detection_separates_leaks_from_schema() -> None:
 def test_prompt_02_extends_prompt_01_without_recreating_its_table(alembic_target: str) -> None:
     """Prompt 01's revision/table ownership stays stable as Prompt 02 advances."""
     assert PROMPT_01_REVISION == "0001_idempotency_keys"
-    assert HEAD_REVISION == "0009_dispute_adjudication"
+    assert HEAD_REVISION == "0010_admin_ops"
     assert "0006_auth_sessions" in _output(_alembic("history", database_url=alembic_target))
     assert {"idempotency_keys", "alembic_version"} == PROMPT_01_TABLES
 
@@ -3510,3 +3510,100 @@ async def test_0009_downgrade_refuses_populated_adjudication_facts(
     )
     assert downgraded.returncode != 0
     assert "refusing to remove dispute adjudication protections" in _output(downgraded)
+
+
+# ===========================================================================
+# Prompt 18 corrective gate (migration 0010): explicit risk escalation,
+# restricted-session marker and reconciliation dispositions. The guarded
+# downgrade refuses while any explicit admin-ops fact exists.
+# ===========================================================================
+
+
+async def test_0010_upgrade_guards_and_round_trip(
+    fresh_alembic_target: str,
+) -> None:
+    from sqlalchemy.exc import IntegrityError
+
+    upgraded = _alembic("upgrade", "head", database_url=fresh_alembic_target)
+    assert upgraded.returncode == 0, _output(upgraded)
+    engine = _engine(fresh_alembic_target)
+    try:
+        async with engine.begin() as connection:
+            data = await _seed_ledger_prerequisites(connection)
+            user_id = data["worker_user"]
+            await connection.execute(
+                text(
+                    "INSERT INTO risk_flags (user_id, flag_type, score) "
+                    "VALUES (:user, 'rapid_cancellations', 90)"
+                ),
+                {"user": user_id},
+            )
+            # Explicit escalated status is accepted by the widened CHECK.
+            await connection.execute(
+                text("UPDATE risk_flags SET status = 'escalated' WHERE user_id = :user"),
+                {"user": user_id},
+            )
+            # Restricted marker: readable/writable, ordinary rows default false.
+            await connection.execute(
+                text(
+                    "INSERT INTO auth_sessions "
+                    "(user_id, family_id, token_hash, expires_at, restricted) VALUES "
+                    "(:user, gen_random_uuid(), 'p18-gate-token', "
+                    "now() + interval '1 day', true)"
+                ),
+                {"user": user_id},
+            )
+            restricted = await connection.scalar(
+                text("SELECT restricted FROM auth_sessions WHERE token_hash = 'p18-gate-token'")
+            )
+            assert restricted is True
+            # Operational dispositions are accepted alongside settlement fields.
+            run_id = await connection.scalar(
+                text(
+                    "INSERT INTO reconciliation_runs (run_date, provider, status) "
+                    "VALUES (CURRENT_DATE, 'mock', 'completed') RETURNING id"
+                )
+            )
+            item_id = await connection.scalar(
+                text(
+                    "INSERT INTO reconciliation_items "
+                    "(run_id, item_type, details, disposition) VALUES "
+                    "(:run, 'amount_mismatch', '{}'::jsonb, 'acknowledged') RETURNING id"
+                ),
+                {"run": run_id},
+            )
+            assert item_id is not None
+        # A bogus status is still refused by the widened CHECK (own txn).
+        with pytest.raises(IntegrityError):
+            async with engine.begin() as connection:
+                await connection.execute(
+                    text("UPDATE risk_flags SET status = 'bogus' WHERE score = 90")
+                )
+    finally:
+        await engine.dispose()
+    refused = _alembic(
+        "downgrade",
+        "0009_dispute_adjudication",
+        database_url=fresh_alembic_target,
+    )
+    assert refused.returncode != 0
+    assert "downgrade 0010 would lose admin-ops state" in _output(refused)
+    engine = _engine(fresh_alembic_target)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(text("DELETE FROM reconciliation_items"))
+            await connection.execute(text("DELETE FROM reconciliation_runs"))
+            await connection.execute(text("DELETE FROM risk_flags"))
+            await connection.execute(text("DELETE FROM auth_sessions"))
+    finally:
+        await engine.dispose()
+    downgraded = _alembic(
+        "downgrade",
+        "0009_dispute_adjudication",
+        database_url=fresh_alembic_target,
+    )
+    assert downgraded.returncode == 0, _output(downgraded)
+    reupgraded = _alembic("upgrade", "head", database_url=fresh_alembic_target)
+    assert reupgraded.returncode == 0, _output(reupgraded)
+    current = _alembic("current", database_url=fresh_alembic_target)
+    assert HEAD_REVISION in _output(current)

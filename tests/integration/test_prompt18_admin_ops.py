@@ -707,7 +707,10 @@ async def test_restricted_workday_and_session_read_only_views(ops_env: OpsEnv) -
 # ---------------------------------------------------------------------------
 
 
-async def test_risk_flag_review_and_escalate_to_suspension(ops_env: OpsEnv) -> None:
+async def test_risk_flag_review_escalate_and_separate_suspension(ops_env: OpsEnv) -> None:
+    """E-5 Option B: escalation persists the explicit escalated status with
+    reviewer/reason/audit and never suspends by itself; suspension is the
+    separate authorized action linked afterwards."""
     user_id, _h = await ops_env.user()
     _m, moderator = await ops_env.admin("moderator")
     async with UnitOfWork(ops_env.sessions) as uow:
@@ -719,13 +722,31 @@ async def test_risk_flag_review_and_escalate_to_suspension(ops_env: OpsEnv) -> N
         await uow.session.flush()
         first_id, second_id = first.id, second.id
 
-    dismissed = await ops_env.client.post(
+    # Mandatory reason: a decision without one is refused (422).
+    no_reason = await ops_env.client.post(
         f"/api/v1/admin/risk-flags/{first_id}/review",
         headers=idem(moderator),
         json={"status": "dismissed"},
     )
+    assert no_reason.status_code == 422, no_reason.text
+
+    dismissed = await ops_env.client.post(
+        f"/api/v1/admin/risk-flags/{first_id}/review",
+        headers=idem(moderator),
+        json={"status": "dismissed", "reason": "pattern_explained_by_shared_device"},
+    )
     assert dismissed.status_code == 200, dismissed.text
     assert dismissed.json()["status"] == "dismissed"
+    assert dismissed.json()["reviewed_by"] is not None
+    assert dismissed.json()["reviewed_at"] is not None
+
+    # A dismissed flag cannot be escalated afterwards.
+    late = await ops_env.client.post(
+        f"/api/v1/admin/risk-flags/{first_id}/escalate",
+        headers=idem(moderator),
+        json={"reason": "reconsidered"},
+    )
+    assert late.status_code == 409
 
     escalated = await ops_env.client.post(
         f"/api/v1/admin/risk-flags/{second_id}/escalate",
@@ -733,9 +754,56 @@ async def test_risk_flag_review_and_escalate_to_suspension(ops_env: OpsEnv) -> N
         json={"reason": "coordinated_fraud_pattern"},
     )
     assert escalated.status_code == 200, escalated.text
-    assert escalated.json()["user_suspended"] is True
-    status = await _scalar(ops_env.sessions, select(User.status).where(User.id == user_id))
-    assert status == "suspended"
+    payload = escalated.json()
+    assert payload["status"] == "escalated" and payload["previous_status"] == "open"
+    # Option B: escalation alone changes no account, honour or money state.
+    assert (
+        await _scalar(ops_env.sessions, select(User.status).where(User.id == user_id)) == "active"
+    )
+    row = await _first(
+        ops_env.sessions,
+        select(RiskFlag.status, RiskFlag.reviewed_by).where(RiskFlag.id == second_id),
+    )
+    assert row[0] == "escalated" and row[1] is not None
+    assert (
+        await _scalar(
+            ops_env.sessions,
+            select(AuditLog.action).where(AuditLog.action == "admin.risk_flag_escalated"),
+        )
+        == "admin.risk_flag_escalated"
+    )
+
+    # Reviewed -> escalated is also a legal transition.
+    async with UnitOfWork(ops_env.sessions) as uow:
+        third = RiskFlag(user_id=user_id, flag_type="duplicate_document", score=55, status="open")
+        uow.session.raw.add(third)
+        await uow.session.flush()
+        third_id = third.id
+    reviewed = await ops_env.client.post(
+        f"/api/v1/admin/risk-flags/{third_id}/review",
+        headers=idem(moderator),
+        json={"status": "reviewed", "reason": "evidence_reviewed"},
+    )
+    assert reviewed.status_code == 200, reviewed.text
+    escalated2 = await ops_env.client.post(
+        f"/api/v1/admin/risk-flags/{third_id}/escalate",
+        headers=idem(moderator),
+        json={"reason": "requires_suspension_decision"},
+    )
+    assert escalated2.status_code == 200, escalated2.text
+    assert escalated2.json()["previous_status"] == "reviewed"
+
+    # The linked, separately authorized suspension action still works.
+    suspended = await ops_env.client.post(
+        f"/api/v1/admin/users/{user_id}/suspend",
+        headers=idem(moderator),
+        json={"reason": "escalated_risk_outcome"},
+    )
+    assert suspended.status_code == 200, suspended.text
+    assert (
+        await _scalar(ops_env.sessions, select(User.status).where(User.id == user_id))
+        == "suspended"
+    )
 
 
 async def test_data_requests_queue_super_admin_update(ops_env: OpsEnv) -> None:
