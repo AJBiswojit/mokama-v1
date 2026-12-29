@@ -2108,3 +2108,176 @@ async def test_audit_export_recent_totp_reason_and_limit_gates(ops_env: OpsEnv) 
     )
     assert viewer.status_code == 200, viewer.text
     assert len(viewer.json()["items"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# Corrective gate §15: appeal timer honours HONOUR_APPEAL_SLA_SECONDS and
+# historical timers reconcile idempotently (dry-run + cursor resumable).
+# ---------------------------------------------------------------------------
+
+
+async def _appeal_action(ops_env: OpsEnv, appeal_id: uuid.UUID) -> Any:
+    from app.db.models.trust_ops import ScheduledAction
+
+    return await _first(
+        ops_env.sessions,
+        select(ScheduledAction.run_at, ScheduledAction.status).where(
+            ScheduledAction.action_type == "HONOUR_APPEAL_OVERDUE",
+            ScheduledAction.entity_id == appeal_id,
+        ),
+    )
+
+
+async def test_submit_appeal_honours_configured_sla(ops_env: OpsEnv) -> None:
+    user_id, event_id = await _seed_appealable_event(ops_env)
+    async with UnitOfWork(ops_env.sessions) as uow:
+        submitted = await honour_service.submit_appeal(
+            uow.session,
+            user_id=user_id,
+            event_id=event_id,
+            statement="timer check",
+            now=NOW,
+            settings=StubSettings(HONOUR_APPEAL_SLA_SECONDS=3600),
+        )
+    appeal_id = uuid.UUID(submitted["id"])
+    action = await _appeal_action(ops_env, appeal_id)
+    assert tuple(action) == (NOW + dt.timedelta(hours=1), "pending")
+
+
+async def _historical_appeal(
+    ops_env: OpsEnv, *, created_at: dt.datetime, state: str = "open"
+) -> uuid.UUID:
+    from app.db.models.trust_ops import HonourAppeal
+
+    user_id, event_id = await _seed_appealable_event(ops_env)
+    async with UnitOfWork(ops_env.sessions) as uow:
+        appeal = HonourAppeal(
+            honour_event_id=event_id,
+            appellant_id=user_id,
+            state=state,
+            created_at=created_at,
+            updated_at=created_at,
+        )
+        uow.session.raw.add(appeal)
+        await uow.session.flush()
+        result = appeal.id
+    return result
+
+
+async def test_appeal_timer_reconciliation_restores_missing_and_cleans_stale(
+    ops_env: OpsEnv,
+) -> None:
+    from app.db.models.trust_ops import HonourAppeal, ScheduledAction
+    from app.modules.honour.reconcile import reconcile_appeal_timers
+
+    # Historical open appeal with no timer at all (pre-Prompt-18 shape).
+    historical_id = await _historical_appeal(ops_env, created_at=NOW - dt.timedelta(days=10))
+
+    # Correct service-submitted timer -> unchanged.
+    ok_user, ok_event = await _seed_appealable_event(ops_env)
+    async with UnitOfWork(ops_env.sessions) as uow:
+        ok_submitted = await honour_service.submit_appeal(
+            uow.session, user_id=ok_user, event_id=ok_event, statement="fine", now=NOW
+        )
+    _ok_appeal_id = uuid.UUID(ok_submitted["id"])
+
+    # Decided appeal whose timer was never cancelled (historical shape).
+    stale_user, stale_event = await _seed_appealable_event(ops_env)
+    async with UnitOfWork(ops_env.sessions) as uow:
+        stale_submitted = await honour_service.submit_appeal(
+            uow.session, user_id=stale_user, event_id=stale_event, statement="stale", now=NOW
+        )
+    stale_appeal_id = uuid.UUID(stale_submitted["id"])
+    async with UnitOfWork(ops_env.sessions) as uow:
+        appeal_row = await uow.session.raw.get_one(HonourAppeal, stale_appeal_id)
+        appeal_row.state = "approved"
+
+    # Live timer with a wrong deadline -> review-required, untouched.
+    wrong_user, wrong_event = await _seed_appealable_event(ops_env)
+    async with UnitOfWork(ops_env.sessions) as uow:
+        wrong_submitted = await honour_service.submit_appeal(
+            uow.session, user_id=wrong_user, event_id=wrong_event, statement="wrong", now=NOW
+        )
+    wrong_appeal_id = uuid.UUID(wrong_submitted["id"])
+    async with UnitOfWork(ops_env.sessions) as uow:
+        action_row = await uow.session.scalar(
+            select(ScheduledAction).where(ScheduledAction.entity_id == wrong_appeal_id)
+        )
+        assert action_row is not None
+        action_row.run_at = action_row.run_at + dt.timedelta(days=1)
+
+    # Open appeal whose only timer is terminal-cancelled -> review-required.
+    dead_user, dead_event = await _seed_appealable_event(ops_env)
+    async with UnitOfWork(ops_env.sessions) as uow:
+        dead_submitted = await honour_service.submit_appeal(
+            uow.session, user_id=dead_user, event_id=dead_event, statement="dead", now=NOW
+        )
+    dead_appeal_id = uuid.UUID(dead_submitted["id"])
+    async with UnitOfWork(ops_env.sessions) as uow:
+        dead_action = await uow.session.scalar(
+            select(ScheduledAction).where(ScheduledAction.entity_id == dead_appeal_id)
+        )
+        assert dead_action is not None
+        dead_action.status = "cancelled"
+        dead_action.cancelled_at = NOW
+
+    report = await reconcile_appeal_timers(ops_env.sessions, now=NOW)
+    assert report.inspected == 5
+    assert report.scheduled == 1 and report.past_due == 1
+    assert report.unchanged == 1
+    assert report.cancelled_stale == 1
+    assert report.skipped == 0
+    assert report.review_required == 2
+    assert set(report.review_appeal_ids) == {wrong_appeal_id, dead_appeal_id}
+    assert report.next_cursor is None
+
+    restored = await _appeal_action(ops_env, historical_id)
+    assert tuple(restored) == (NOW - dt.timedelta(days=7), "pending")
+    stale_action = await _appeal_action(ops_env, stale_appeal_id)
+    assert stale_action[1] == "cancelled"
+    wrong_action = await _appeal_action(ops_env, wrong_appeal_id)
+    assert tuple(wrong_action) == (NOW + dt.timedelta(days=4), "pending")
+
+    # Idempotent re-run: restored timer now counts unchanged, decided appeal
+    # is a clean skip, nothing resurrects.
+    again = await reconcile_appeal_timers(ops_env.sessions, now=NOW)
+    assert again.scheduled == 0 and again.cancelled_stale == 0
+    assert again.unchanged == 2 and again.skipped == 1 and again.review_required == 2
+    action_count = await _scalar(
+        ops_env.sessions,
+        select(ScheduledAction.id).where(ScheduledAction.entity_id == historical_id),
+    )
+    assert action_count is not None
+
+
+async def test_appeal_timer_reconciliation_dry_run_and_cursor(ops_env: OpsEnv) -> None:
+    from app.db.models.trust_ops import ScheduledAction
+    from app.modules.honour.reconcile import reconcile_appeal_timers
+
+    first_id = await _historical_appeal(ops_env, created_at=NOW - dt.timedelta(days=9))
+    second_id = await _historical_appeal(ops_env, created_at=NOW - dt.timedelta(days=8))
+
+    dry = await reconcile_appeal_timers(ops_env.sessions, now=NOW, dry_run=True)
+    assert dry.dry_run is True and dry.scheduled == 2 and dry.past_due == 2
+    for appeal_id in (first_id, second_id):
+        assert await _appeal_action(ops_env, appeal_id) is None
+
+    page_one = await reconcile_appeal_timers(ops_env.sessions, now=NOW, batch_size=1)
+    assert page_one.scheduled == 1 and page_one.next_cursor is not None
+    assert await _appeal_action(ops_env, first_id) is not None
+    assert await _appeal_action(ops_env, second_id) is None
+
+    page_two = await reconcile_appeal_timers(
+        ops_env.sessions, now=NOW, batch_size=1, cursor=page_one.next_cursor
+    )
+    assert page_two.scheduled == 1 and page_two.next_cursor is None
+    assert await _appeal_action(ops_env, second_id) is not None
+
+    actions = await _all(
+        ops_env.sessions,
+        select(ScheduledAction.id).where(
+            ScheduledAction.action_type == "HONOUR_APPEAL_OVERDUE",
+            ScheduledAction.entity_id.in_([first_id, second_id]),
+        ),
+    )
+    assert len(actions) == 2
