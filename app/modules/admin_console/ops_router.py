@@ -10,6 +10,7 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import io
+import json
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any, Literal
@@ -26,6 +27,7 @@ from app.core.idempotency import (
     request_fingerprint,
     validate_key,
 )
+from app.core.logging import get_logger
 from app.core.uow import TransactionSession, UnitOfWork
 from app.db.models.disputes import Dispute
 from app.db.models.identity import (
@@ -81,6 +83,7 @@ from app.modules.admin_console import operations
 from app.modules.safety.router import URGENT_CATEGORIES
 
 router = APIRouter(prefix="/admin", tags=["admin operations"])
+logger = get_logger(__name__)
 
 DashboardRead = Annotated[Principal, Depends(authorized(DASHBOARD_READ))]
 UsersRead = Annotated[Principal, Depends(authorized(USERS_READ))]
@@ -194,11 +197,38 @@ async def _count(session: Any, stmt: Any) -> int:
 
 @router.get("/dashboard")
 @router.get("/stats")
-async def dashboard(request: Request, _principal: DashboardRead) -> dict[str, Any]:
+async def dashboard(request: Request, principal: DashboardRead) -> dict[str, Any]:
+    """Dashboard aggregates (G8), cached 45s in shared Redis (§11).
+
+    The cache key is isolated per admin role so one role's snapshot can
+    never be served to another; the payload is recomputed fresh whenever
+    Redis is unavailable (the cache is an optimization, never a data
+    source). TTL is wall-clock Redis expiry, orthogonal to the injected
+    application clock that stamps ``generated_at``.
+    """
     now: dt.datetime = request.app.state.clock.now()
-    cached = getattr(request.app.state, "_prompt18_dashboard_cache", None)
-    if cached is not None and cached[0] > now:
-        return dict(cached[1])
+    redis_client = getattr(request.app.state, "redis", None)
+    cache_key: str | None = None
+    if redis_client is not None:
+        async with UnitOfWork(request.app.state.sessionmaker) as uow:
+            role = await uow.session.scalar(
+                select(AdminUser.role).where(AdminUser.id == principal.actor)
+            )
+        if role is None:
+            raise Forbidden()
+        cache_key = f"mokama:admin:dashboard:v1:{role}"
+        cached_raw: Any = None
+        try:
+            cached_raw = await redis_client.get(cache_key)
+        except Exception:  # cache unavailable: fall through to fresh compute
+            logger.warning("dashboard cache read failed; computing fresh")
+            cached_raw = None
+        if cached_raw is not None:
+            try:
+                return dict(json.loads(cached_raw))
+            except (TypeError, ValueError):
+                # Corrupt entry: recompute and overwrite below.
+                logger.warning("dashboard cache entry corrupt; recomputing")
     from app.modules.payments.admin import stuck as stuck_payments
 
     week_ago = now - dt.timedelta(days=7)
@@ -372,10 +402,11 @@ async def dashboard(request: Request, _principal: DashboardRead) -> dict[str, An
                 "scheduler_failed": scheduler_failed,
             },
         }
-    request.app.state._prompt18_dashboard_cache = (
-        now + dt.timedelta(seconds=DASHBOARD_CACHE_SECONDS),
-        payload,
-    )
+    if cache_key is not None and redis_client is not None:
+        try:
+            await redis_client.setex(cache_key, DASHBOARD_CACHE_SECONDS, json.dumps(payload))
+        except Exception:  # best-effort: serving fresh data beats failing
+            logger.warning("dashboard cache write failed")
     return dict(payload)
 
 

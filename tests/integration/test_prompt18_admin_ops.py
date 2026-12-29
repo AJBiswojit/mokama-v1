@@ -207,7 +207,14 @@ async def _set_job_status(sessions: Any, job_id: uuid.UUID, status: str) -> None
 # ---------------------------------------------------------------------------
 
 
+async def _flush_dashboard_cache(ops_env: OpsEnv) -> None:
+    redis_client = ops_env.app.state.redis
+    for role in ("support", "moderator", "super_admin"):
+        await redis_client.delete(f"mokama:admin:dashboard:v1:{role}")
+
+
 async def test_dashboard_counts_and_role_gate(ops_env: OpsEnv) -> None:
+    await _flush_dashboard_cache(ops_env)
     async with UnitOfWork(ops_env.sessions) as uow:
         uow.session.raw.add(
             AISuggestion(
@@ -1824,3 +1831,56 @@ async def test_support_queue_kind_filter_and_role_visibility(ops_env: OpsEnv) ->
 
     unauthenticated = await ops_env.client.get("/api/v1/admin/support-queue")
     assert unauthenticated.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Corrective gate §11: dashboard cache is shared Redis with role-isolated
+# keys; /admin/ai/usage stays a Prompt-19 boundary (recorded suggestions
+# only, no generation surface).
+# ---------------------------------------------------------------------------
+
+
+async def test_dashboard_cache_shared_redis_role_isolated(ops_env: OpsEnv) -> None:
+    await _flush_dashboard_cache(ops_env)
+    redis_client = ops_env.app.state.redis
+    _m, moderator = await ops_env.admin("moderator")
+
+    first = await ops_env.client.get("/api/v1/admin/dashboard", headers=moderator)
+    assert first.status_code == 200, first.text
+    assert first.json()["ai_usage_30d"]["cost_paise"] == 0
+    assert await redis_client.get("mokama:admin:dashboard:v1:moderator") is not None
+
+    # Evidence lands in the DB after the snapshot: moderator keeps being
+    # served the cached snapshot from shared Redis.
+    async with UnitOfWork(ops_env.sessions) as uow:
+        uow.session.raw.add(
+            AISuggestion(
+                feature="dispute_summary",
+                input_ref="prompt18-cache-test",
+                output={},
+                model="test-model",
+                cost_estimate_paise=500,
+            )
+        )
+    second = await ops_env.client.get("/api/v1/admin/dashboard", headers=moderator)
+    assert second.json()["ai_usage_30d"]["cost_paise"] == 0
+    assert second.json()["generated_at"] == first.json()["generated_at"]
+
+    # Support reads under its own isolated key and computes fresh.
+    _s, support = await ops_env.admin("support")
+    support_view = await ops_env.client.get("/api/v1/admin/dashboard", headers=support)
+    assert support_view.json()["ai_usage_30d"]["cost_paise"] == 500
+    assert await redis_client.get("mokama:admin:dashboard:v1:support") is not None
+
+    # Evicting the moderator key (TTL expiry equivalent) forces recompute.
+    await redis_client.delete("mokama:admin:dashboard:v1:moderator")
+    third = await ops_env.client.get("/api/v1/admin/dashboard", headers=moderator)
+    assert third.json()["ai_usage_30d"]["cost_paise"] == 500
+
+    # Prompt 19 boundary: usage reports recorded suggestions only.
+    usage = await ops_env.client.get("/api/v1/admin/ai/usage", headers=moderator)
+    assert usage.status_code == 200, usage.text
+    assert usage.json()["total_cost_paise"] == 500
+    assert usage.json()["by_feature"] == [
+        {"feature": "dispute_summary", "requests": 1, "cost_paise": 500}
+    ]
