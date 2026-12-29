@@ -1,5 +1,121 @@
 # Implementation progress
 
+## Prompt 18 — Admin console APIs (active branch, PR #23; corrective gate complete)
+
+Branch `arena/ddc9146c-mokama-v1`, based on `main` at `ed8a656` (merged Prompt 17).
+Migrations `0010_admin_ops` + `0011_safety_report_urgency` (0011 sole head; 72
+application tables, no new tables):
+explicit `risk_flags.status='escalated'` CHECK, `auth_sessions.restricted` marker,
+`reconciliation_items` disposition columns/CHECK/index; guarded downgrade refuses
+while any escalated flag, restricted session or disposition exists. Decisions
+D-18-A..G (delivery), D-18-H (corrective supersessions) and D-18-I (final closure).
+
+Delivery (commits `57fd99a..706b753`): admin RBAC extensions (D-18-A) incl.
+`users.delete`/`audit.read` super_admin-only; dashboard stats (honest aggregates:
+AI usage = recorded `ai_suggestions`, scheduler lag = overdue actions, failed
+notifications = failed deliveries); user list/detail with audited document access,
+suspend/restore/soft-delete; job list/detail, hide/unhide, force-close via
+`cancel_with_settlement` with `policy`/`refund_all` modes and cumulative-exposure
+maker-checker (D-18-B); risk queue review/dismiss; payments console reuse
+(tranches, stuck list, retry, manual release/refund maker-checker, reconciliation
+list/resolve, per-job ledger); read-mostly settings editor (D-18-D: only
+`REQUEST_TTL_SECONDS` editable through `admin_write_setting`); audit viewer + CSV
+(super_admin); data-requests queue (processing lands in Prompt 20); safety
+blocks/reports with restricted read-only views (D-18-C/E); `HONOUR_APPEAL_OVERDUE`
+timer at appeal submit; role-permission matrix test. Clean baseline on `ed8a656`
+reproduced before delivery: 928 integration / 623 unit / 1,551 full, 85.85%.
+
+Corrective gate (sections §2–§17; commits `b405af3..1352a7c` on top of delivery):
+
+- **§2/E-3** — `refund_all` force-close refused (`409 refund_all_conflicts_with_protected_entitlement`,
+  structured settlement breakdown) when it would destroy protected earned/guarantee
+  entitlement; compensation percentages are never silently zeroed. (`54b880b`)
+- **§3** — positive-exposure force-close is super_admin-only with maker-checker
+  (maker = requester, checker revalidated; same-admin approval refused). (`54b880b`)
+- **§4/E-5** — risk escalation persists explicit `escalated` status (0010 Option B);
+  review requires a reason; escalation never auto-suspends. (`b405af3`)
+- **§5/E-10** — restricted sessions minted only at suspended+phone-verified login,
+  sticky across refresh and account restore; ordinary auth rejects restricted
+  sessions unconditionally (OD-8). (`299105b`)
+- **§6** — suspension notice proven end-to-end through the real `OutboxPublisher`
+  and SMS delivery through the real `DeliveryWorker` to the suspended recipient.
+  Tests only; behaviour was already correct. Suspended-inbox read-back was then
+  `Current`-gated; the owner-approved allowlist projection landed in the final
+  closure below. (`cae8afd`)
+- **§7/E-11** — `delete_user` refuses with a capture-based closure-blocker inventory
+  (`escrow_principal_held`, `payment_operation_in_flight`, `record_only_balance_outstanding`,
+  `assignment_live`, `dispute_open`) naming every blocker before any mutation. (`d041c6b`)
+- **§9** — urgent safety categories write an immediate `user_report.urgent` audit per
+  report (non-urgent writes none). **Blocked-on-policy at the time:** no category
+  catalogue or report/block quota values existed in the contract docs; none were
+  invented. (Resolved by the final closure below; `47864bc`)
+- **§10/E-16** — `GET /admin/support-queue`: one merged, permission-filtered,
+  urgent-first/oldest-first actionable worklist with per-kind counts. (`b69cdfe`)
+- **§11** — dashboard cache moved from in-process to shared Redis
+  (`mokama:admin:dashboard:v1:{role}`, role-isolated keys, 45 s TTL); Redis failure
+  degrades to fresh compute, never a wrong answer. (`235c9f6`)
+- **§12/E-12** — reconciliation disposition lifecycle
+  `unset → acknowledged → investigated → resolved` endpoint; legacy resolve stamps
+  the same terminal disposition. (`dd09526`)
+- **§13** — `GET /audit-log.csv` requires AUDIT_READ + recent TOTP + mandatory
+  non-blank `reason` (422); explicit bounded `limit` (default 1000, max 5000),
+  all-or-nothing (409 naming the limit, never silent truncation); export is
+  self-audited (`admin.audit_log_exported`); column whitelist (no snapshots) and
+  the formula-injection guard retained. (`2516921`)
+- **§15** — `submit_appeal` honours the registered `HONOUR_APPEAL_SLA_SECONDS`
+  setting (was hardcoded 72 h); new `honour/reconcile.py` mirrors the D-15-08 work
+  pattern: batched cursor-resumable dry-run sweep restoring missing appeal timers
+  at `created_at + SLA` (past-due included), cancelling stale timers on decided
+  appeals, review-required for wrong/terminal timers without resurrection. (`68fd484`)
+- **§17** — runtime-grant evidence: fresh-install grants verified on scratch
+  PostgreSQL (table-level `arwd` for `mokama_app` on all 0010-altered tables at the
+  time; narrowed to column grants by the final closure below); permanent real-role
+  test executes the suspension
+  cascade, restricted mint, risk escalation and disposition writes as `mokama_app`.
+  Also fixed two ORM-metadata drifts `alembic check` exposed (restricted column
+  COMMENT, disposition index); check is clean. (`3f3384e`)
+- **§14** — no distinct open defect was identifiable in-tree beyond the items above
+  (dashboard honesty sub-items were closed in delivery/§11); recorded here rather
+  than silently dropped.
+
+- **Final closure (owner items 1-6; D-18-I)** — **E-14 restored**: closed catalogue
+  `unsafe_workplace|harassment|violence|wage_theft|fraud|other`; server-derived,
+  persisted urgency (0011; mandatory-urgent categories cannot be downgraded,
+  harassment escalates only on `immediate_danger`); 10/account/Asia-Kolkata-day
+  ordinary quota enforced transactionally (429 with retry details; replays and
+  rejects consume nothing; urgent bypass with same-transaction audit and immediate
+  support-queue visibility; reporter masking outside `USERS_MODERATE`); blocking has
+  no daily quota and a fresh block now terminates still-PENDING requests through the
+  Prompt 12 edges in the same transaction (reservations/bookings/wages/disputes
+  untouched; PostgreSQL-serialized races against acceptance; unblock never revives).
+  **Suspended read-back**: positive 24-type allowlist projection over restricted
+  sessions on the inbox endpoints only (counts/pagination/mark-read cannot disclose
+  excluded notices; sticky after restore). **§14A**: four-digit suffix only,
+  per-admin 30/60 s fail-closed rate limit, suffix-free audit, access logging
+  disabled in app and Docker CMD. **§14C**: super_admin-only queue with
+  start-processing as the sole transition (Prompt 20 still owns completion).
+  **Force-close**: mandatory example extended through final mock confirmation
+  (earned and guarantee RELEASE legs 10_000 + 10_000, refund 60_000 over the 80_000
+  principal, balanced ledger groups, no Honour attribution, re-confirmation inert).
+  **Grants**: 0010 column-scoped `mokama_app` grants on risk_flags/
+  reconciliation_items (no table INSERT/UPDATE, no DELETE; original evidence
+  unwritable by the runtime), re-verified on freshly rebuilt databases (single head
+  0011, 72 application tables, clean `alembic check`, exact privilege matrix).
+
+Final local gate on the corrective code head (`1352a7c`): `make check` (ruff,
+format, strict mypy over 303 files), `make docs-check` (9 checks) and
+`make docker-validate` pass; `make ci-tests`: integration **976 passed**, unit
+**626 passed**, full **1,602 passed, 0 failed, 0 skipped**, coverage **85.86%**
+(85% floor). Deltas vs the `ed8a656` baseline: +48 integration, +3 unit, +51 full.
+Migration evidence: fresh install to `0010_admin_ops`, guarded downgrade refused
+with populated escalated/restricted/disposition state, clean downgrade/upgrade
+cycle and zero-drift `alembic check` on scratch PostgreSQL. No live escrow is
+enabled; Prompt 19/20 are not started. Remote CI on PR #23 is reported by exact
+SHA separately. On the final closure head the complete chained gate preserves all
+1,602 prior outcomes and adds 16 tests (**992 integration / 626 unit / 1,618
+passed**), coverage at or above the 85% floor (exact figure recorded with the PR
+evidence); fresh-rebuild migration evidence re-run to head `0011_safety_report_urgency`.
+
 ## Prompt 17 — Disputes and adjudication (active branch)
 
 Branch `arena/3a7a3498-mokama-v1`, based on `main` at `9f8b7c6` (merged
@@ -793,7 +909,7 @@ Status options: PLANNED / IN_PROGRESS / IMPLEMENTED / SANDBOX_VERIFIED / CI_VERI
 | 15 | Per-day work execution | IMPLEMENTED | Branch `arena/aae02a25-mokama-v1` (PR pending). Migration `0007_work_execution`; see Prompt 15 section and `docs/WORK_EXECUTION.md`. |
 | 16 | Hourly work execution | IMPLEMENTED | Branch `arena/568ec0a0-mokama-v1` (PR #20). Migration `0008_hourly_work_execution`; see the Prompt 16 section, `docs/WORK_EXECUTION.md` and decisions D-16-A..H. |
 | 17 | Disputes | IMPLEMENTED | Branch `arena/3a7a3498-mokama-v1`. Migration `0009_dispute_adjudication`; see the Prompt 17 section above and decisions D-17-A..I. |
-| 18 | Admin console APIs | PLANNED | — |
+| 18 | Admin console APIs | IMPLEMENTED | Branch `arena/ddc9146c-mokama-v1` (PR #23). Migrations `0010_admin_ops` + `0011_safety_report_urgency`; see the Prompt 18 section above and decisions D-18-A..I. Full gate: 992 integration / 626 unit / 1,618 passed (all 1,602 prior outcomes preserved). |
 | 19 | AI module | PLANNED | — |
 | 20 | Privacy, consent enforcement, data lifecycle | PLANNED | — |
 | 21 | Real payment provider adapter | PLANNED | — |

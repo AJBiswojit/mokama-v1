@@ -27,7 +27,7 @@ from app.db.models.trust_ops import (
 )
 from app.main import create_app
 from app.modules.admin_console.recovery import DatabaseNoticeEvidenceReader
-from app.modules.auth.router import current_user
+from app.modules.auth.router import current_user, current_user_restricted
 from app.modules.auth.tokens import issue_access
 from app.modules.notifications import router as notification_router
 from app.modules.notifications.catalogue import (
@@ -240,6 +240,9 @@ async def test_inbox_router_uses_authenticated_owner_and_explicit_preferences(
     app = create_app(test_settings)
     auth_session = AuthSession(id=uuid.uuid4(), user_id=user_id)
     app.dependency_overrides[current_user] = lambda: (user, auth_session, [])
+    # Inbox read-back accepts restricted authentication (Prompt 18 suspended
+    # projection); the override mirrors the ordinary-session shape.
+    app.dependency_overrides[current_user_restricted] = lambda: (user, auth_session, [])
     async with (
         app.router.lifespan_context(app),
         httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,

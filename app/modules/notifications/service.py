@@ -24,6 +24,7 @@ from app.modules.notifications.catalogue import (
     INTEGRATION_TYPES,
     PARAMETER_SCHEMAS,
     REQUIRED_TYPES,
+    SUSPENDED_READABLE_TYPES,
     TemplateProcessingError,
     render_template,
 )
@@ -38,6 +39,9 @@ from app.modules.notifications.channels import (
 EVENT_NOTIFICATION_TYPES: dict[str, str] = {
     "account_approved": "account_approved",
     "account_rejected": "account_rejected",
+    # Prompt 18: admin suspension queues the existing account_suspended type
+    # through the same durable outbox identity discipline.
+    "account.suspended": "account_suspended",
     "verification-documents.decided": "verification_document_decided",
     "profile-changes.decided": "profile_change_decided",
     "recovery.review_rejected": "recovery_review_rejected",
@@ -110,6 +114,7 @@ EVENT_NOTIFICATION_TYPES: dict[str, str] = {
 EVENT_FIELDS: dict[str, frozenset[str]] = {
     "account_approved": frozenset({"user_id", "role", "state", "language"}),
     "account_rejected": frozenset({"user_id", "role", "state", "language"}),
+    "account.suspended": frozenset({"user_id"}),
     "verification-documents.decided": frozenset({"user_id", "role", "state", "language"}),
     "profile-changes.decided": frozenset({"user_id", "role", "state", "language"}),
     "recovery.review_rejected": frozenset({"request_id", "user_id", "language"}),
@@ -190,7 +195,12 @@ class NotificationService:
         )
 
     async def list_for_user(
-        self, user_id: uuid.UUID, *, cursor_token: str | None, requested_limit: int | None
+        self,
+        user_id: uuid.UUID,
+        *,
+        cursor_token: str | None,
+        requested_limit: int | None,
+        restricted_session: bool = False,
     ) -> dict[str, Any]:
         limit = resolve_limit(
             requested_limit,
@@ -208,9 +218,11 @@ class NotificationService:
                 caller=str(user_id),
             )
         async with UnitOfWork(self.sessions) as uow:
-            await self._authorized_account(uow.session, user_id)
+            types = await self._inbox_types(
+                uow.session, user_id, restricted_session=restricted_session
+            )
             rows = await repository.list_notifications(
-                uow.session, user_id, cursor=decoded, limit=limit
+                uow.session, user_id, cursor=decoded, limit=limit, types=types
             )
             has_more = len(rows) > limit
             items = rows[:limit]
@@ -225,7 +237,7 @@ class NotificationService:
                     now=self.clock.now(),
                     caller=str(user_id),
                 )
-            unread = await repository.unread_count(uow.session, user_id)
+            unread = await repository.unread_count(uow.session, user_id, types=types)
             return {
                 "items": [self._public_item(row) for row in items],
                 "next_cursor": next_cursor,
@@ -235,10 +247,12 @@ class NotificationService:
             }
         raise AssertionError("unreachable")
 
-    async def unread_count(self, user_id: uuid.UUID) -> int:
+    async def unread_count(self, user_id: uuid.UUID, *, restricted_session: bool = False) -> int:
         async with UnitOfWork(self.sessions) as uow:
-            await self._authorized_account(uow.session, user_id)
-            return await repository.unread_count(uow.session, user_id)
+            types = await self._inbox_types(
+                uow.session, user_id, restricted_session=restricted_session
+            )
+            return await repository.unread_count(uow.session, user_id, types=types)
         raise AssertionError("unreachable")
 
     async def stream_position(self, user_id: uuid.UUID) -> int:
@@ -255,11 +269,19 @@ class NotificationService:
             return await repository.stream_after(uow.session, user_id, sequence, limit=limit)
         raise AssertionError("unreachable")
 
-    async def mark_read(self, user_id: uuid.UUID, notification_id: uuid.UUID) -> dict[str, Any]:
+    async def mark_read(
+        self,
+        user_id: uuid.UUID,
+        notification_id: uuid.UUID,
+        *,
+        restricted_session: bool = False,
+    ) -> dict[str, Any]:
         async with UnitOfWork(self.sessions) as uow:
-            await self._authorized_account(uow.session, user_id)
+            types = await self._inbox_types(
+                uow.session, user_id, restricted_session=restricted_session
+            )
             row = await repository.owner_notification(uow.session, user_id, notification_id)
-            if row is None:
+            if row is None or (types is not None and row.notification_type not in types):
                 raise NotFound()
             if row.read_at is None:
                 read_at = self.clock.now()
@@ -271,10 +293,16 @@ class NotificationService:
             }
         raise AssertionError("unreachable")
 
-    async def mark_all_read(self, user_id: uuid.UUID) -> dict[str, int]:
+    async def mark_all_read(
+        self, user_id: uuid.UUID, *, restricted_session: bool = False
+    ) -> dict[str, int]:
         async with UnitOfWork(self.sessions) as uow:
-            await self._authorized_account(uow.session, user_id)
-            count = await repository.mark_all_read(uow.session, user_id, self.clock.now())
+            types = await self._inbox_types(
+                uow.session, user_id, restricted_session=restricted_session
+            )
+            count = await repository.mark_all_read(
+                uow.session, user_id, self.clock.now(), types=types
+            )
             return {"updated": count}
         raise AssertionError("unreachable")
 
@@ -476,6 +504,29 @@ class NotificationService:
             or recovery.old_identity_hash != recovery_old_identity(secret, user)
         ):
             raise TemplateProcessingError("recovery notice prerequisites are not satisfied")
+
+    async def _inbox_types(
+        self,
+        session: TransactionSession,
+        user_id: uuid.UUID,
+        *,
+        restricted_session: bool,
+    ) -> frozenset[str] | None:
+        """Type filter for inbox read-back (Prompt 18 suspended projection).
+
+        Returns ``None`` for an ordinary session of an active account (the
+        full inbox). A suspended account — or any restricted session, which
+        stays restricted even after restoration — sees only the positive
+        ``SUSPENDED_READABLE_TYPES`` allowlist, so pagination, unread
+        counts and mark-read can never disclose excluded notices. Deleted
+        and rejected accounts keep the existing blanket refusal.
+        """
+        user = await repository.account(session, user_id)
+        if user is None or user.deleted_at is not None or user.status in {"deleted", "rejected"}:
+            raise Forbidden(details={"reason": "account_unavailable"})
+        if restricted_session or user.status == "suspended":
+            return SUSPENDED_READABLE_TYPES
+        return None
 
     async def _authorized_account(self, session: TransactionSession, user_id: uuid.UUID) -> User:
         user = await repository.account(session, user_id)

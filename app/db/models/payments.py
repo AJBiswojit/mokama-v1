@@ -488,6 +488,7 @@ class ReconciliationItem(UUIDPrimaryKey, CreatedAt, Base):
     __table_args__ = (
         Index("ix_reconciliation_items_run_type", "run_id", "item_type"),
         Index("ix_reconciliation_items_tranche", "tranche_id"),
+        Index("ix_reconciliation_items_disposition", "disposition", "created_at"),
         enum_check(ReconciliationItemType, column="item_type", name="item_type_valid"),
     )
 
@@ -503,6 +504,13 @@ class ReconciliationItem(UUIDPrimaryKey, CreatedAt, Base):
         ForeignKey("admin_users.id", ondelete="RESTRICT"), nullable=True
     )
     resolved_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    # 0010_admin_ops: operational disposition (acknowledged / investigated /
+    # resolved) — distinct from economic settlement of the underlying payment.
+    disposition: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    disposition_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("admin_users.id", ondelete="RESTRICT"), nullable=True
+    )
+    disposition_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
 
 
 class ExternalPaymentRecord(UUIDPrimaryKey, Timestamped, Base):

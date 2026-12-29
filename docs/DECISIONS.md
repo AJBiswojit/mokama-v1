@@ -2622,3 +2622,214 @@ unconditional vulnerability-free audit: results are stated as
   available, upgrade within the approved major version, regenerate both
   lockfiles, and delete the ignore. Renewal past the deadline requires a
   fresh owner approval recorded in a successor entry; silence is not renewal.
+
+---
+
+## Prompt 18 Decisions — Admin Console, Operations & Safety (2026-12-28)
+
+Owner-approved implementation decisions for Prompt 18 (`0010_admin_ops`).
+
+### D-18-A — Admin RBAC & Permission Extensions
+- Extend `app/modules/admin_auth/permissions.py` with explicit server-side permissions while keeping unknown roles/permissions denied:
+  - `JOBS_READ = "jobs.read"` (`support`, `moderator`, `super_admin`)
+  - `JOBS_FORCE_CLOSE = "jobs.force_close"` (`moderator`, `super_admin`) — subject to cumulative-exposure maker-checker split
+  - `USERS_READ = "users.read"` (`support`, `moderator`, `super_admin`)
+  - `USERS_MODERATE = "users.moderate"` (`moderator`, `super_admin`) — suspension/restoration and user-report resolution
+  - `DASHBOARD_READ = "dashboard.read"` (`support`, `moderator`, `super_admin`)
+  - `RISK_READ = "risk.read"` (`support`, `moderator`, `super_admin`)
+  - `RISK_MANAGE = "risk.manage"` (`moderator`, `super_admin`)
+  - `DATA_REQUESTS_READ = "data_requests.read"` (`support`, `moderator`, `super_admin`)
+  - `DATA_REQUESTS_MANAGE = "data_requests.manage"` (`super_admin`)
+- Maker/checker semantics reuse `app/modules/admin_console/approvals.py`: `approvals.check()` revalidates the maker's current active/TOTP/role/permission state.
+
+### D-18-B — Admin Force-Close Transition Identity
+- The jobs state machine has no `admin` actor kind; `edge_for(Transition.CANCEL)` must **not** be bypassed or reused for admin force-close.
+- Force-close executes through an admin-specific authorized transition path with its own audit occurrence event kind `ADMIN_FORCE_CLOSE`.
+- Cumulative related-exposure threshold mirrors manual settlement: `related_assignment_id` + `OPERATIONS` values across `pending`/`approved`/`executed` (non-expired pending). Sub-threshold executions persist an approval row pre-marked `executed` (no checker).
+
+### D-18-C — Restricted-Session Read-Only Views (OD-8 / E-10)
+- Do **not** widen `Current` for suspended accounts.
+- Expose restricted-session read-only views using `RestrictedCurrent` on `/work-days/{id}` and `/sessions/{id}` (reusing existing party-only service checks) so suspended phone-verified users can inspect dispute/wage context without gaining marketplace mutation privileges.
+
+### D-18-D — Settings Write Surface Remains Read-Mostly
+- `app/modules/admin_console/settings.py` `EDITABLE` stays constrained to `frozenset({"REQUEST_TTL_SECONDS"})`, and `public.admin_write_setting` remains the sole DML path. No expansion of `EDITABLE` or DML grants without an explicit owner decision.
+
+### D-18-E — Safety, Reports & Blocks
+- `user_blocks` already has bidirectional active exclusion in discovery (`_blocks_predicate`) and requests (`blocked_between`). Prompt 18 adds authenticated user block/unblock/list endpoints and user report submission (`user_reports`), plus admin moderation queues for `user_reports`, `risk_flags`, and `data_requests`.
+- Reconciliation listing already exists at `GET /api/v1/admin/payments/reconciliation` and is reused/extended rather than duplicated.
+
+### D-18-F — Unchanged Guardrails
+- No new dependencies without approval.
+- D-17-L Pillow temporary exception remains untouched (`PASS WITH ONE APPROVED TEMPORARY EXCEPTION`).
+- Coverage floor stays 85% with unchanged CI config.
+- `0009_dispute_adjudication` is the base revision for `0010_admin_ops`.
+
+### D-18-G — Completion Decisions (baseline-corrected implementation)
+Recorded after the clean Prompt 17 baseline was reproduced on the exact merged
+tree (`ed8a656`: 928 integration / 623 unit / 1,551 full, 85.85% coverage,
+72 application tables, head `0009_dispute_adjudication`) and the preserved
+Prompt 18 draft was restored byte-identical.
+
+- **Additional permissions.** `USERS_DELETE = "users.delete"` and
+  `AUDIT_READ = "audit.read"` extend D-18-A, both `super_admin` only (G8:
+  user delete and the audit viewer/CSV are super_admin surfaces). No other
+  role gains them; unknown roles/permissions still deny.
+- **No migration `0010_admin_ops` is required.** Verification against the
+  `0009` schema showed every Prompt 18 write fits existing constraints:
+  `WorkActor` already includes `admin` (job/work event `actor_type` checks),
+  `jobs.cancelled_by` already allows `'admin'`, `admin_action_approvals.operation_type`
+  is a free `String(64)`, and `user_reports`/`user_blocks`/`risk_flags`/
+  `data_requests`/`audit_log`/`ai_suggestions` tables already exist. The
+  application-table count therefore stays at 72 and the head stays `0009`.
+- **Safety paths follow the normative M6/G9 shape**:
+  `POST /me/blocks/{user_id}`, `DELETE /me/blocks/{user_id}`, `GET /me/blocks`
+  (the preserved draft's `POST /blocks` body shape is superseded by Part M,
+  which takes precedence). Reports stay `POST /reports` + `GET /me/reports`
+  on `RestrictedCurrent` per M6/G9 wording; blocks stay on `Current`.
+- **User lifecycle semantics.** Suspend sets `status='suspended'` with
+  reason/actor/timestamp, revokes every live auth session, writes an audit
+  row and queues the existing `account.suspended` notification type through
+  the outbox. Restore returns the account to `active` when any role assignment
+  is active, else `phone_verified`. Delete is a soft delete
+  (`status='deleted'`, `deleted_at` set, sessions revoked) because every
+  financial/identity FK is `RESTRICT`; it is refused with `409` while money
+  is pending (held escrow principal, reserved/unconfirmed operations, or an
+  outstanding external-payment balance for an assignment the user is party to).
+- **Force-close semantics.** `mode='policy'` runs the E9 settlement exactly
+  as employer cancellation does (earned wages protected, guarantee/compensation
+  percentages carved from unearned funds). `mode='refund_all'` still protects
+  established earned wages (M3: earned obligations are never forfeited by an
+  admin choice) but pays no guarantee/compensation percentage; every remaining
+  paise is refunded to the employer. Neither mode applies an Honour penalty:
+  fault is not attributed by a force-close. Jobs with an open financial dispute
+  are refused (`409`) because the dispute freeze owns their adjudication.
+- **Dashboard honesty.** AI usage aggregates the real `ai_suggestions` table
+  (count + `cost_estimate_paise`); scheduler lag counts overdue
+  `scheduled_actions`; failed notifications count `notification_deliveries`
+  in `failed`. Responses are cached in-process for 45 seconds using the
+  injected clock (spec: 30-60s).
+
+### D-18-H — Corrective Gate Supersessions (2026-12-28)
+
+Recorded after the Prompt 18 corrective review. Where D-18-G claimed the
+delivery fit the 0009 schema unchanged, the approved E-decisions require
+explicit contracts; migration `0010_admin_ops` therefore exists (sole head,
+no new tables) and supersedes D-18-G's "no migration required" bullet:
+
+- **E-5 Option B.** Risk escalation persists an explicit `escalated` status
+  (0010 CHECK) with its evidence; it is never an audit marker on a `reviewed`
+  row and never auto-suspends. Review requires a reason.
+- **E-10 / OD-8.** `auth_sessions.restricted` marks sessions minted only at
+  suspended+phone-verified login. The marker is sticky across refresh rotation
+  and account restore; ordinary auth rejects restricted sessions
+  unconditionally, so an old restricted token can never gain ordinary
+  privileges. (D-18-C's read-only views stand.)
+- **E-12.** `reconciliation_items` carries an operational disposition
+  (`acknowledged`/`investigated`/`resolved`) distinct from economic
+  settlement; the legacy resolve endpoint stamps the same terminal state.
+- **Dashboard cache.** The in-process cache is superseded by shared Redis
+  (`mokama:admin:dashboard:v1:{role}`, 45 s TTL, role-isolated); cache failure
+  degrades to fresh compute. The honesty aggregates are unchanged.
+- **E-3.** `refund_all` force-close refuses (`409` with a structured
+  settlement breakdown) whenever it would destroy protected earned/guarantee
+  entitlement; positive-exposure force-close is super_admin-only maker-checker.
+- **E-11.** User deletion is refused by a capture-based closure-blocker
+  inventory (held principal, in-flight operations, record-only balances,
+  live assignments, open disputes) evaluated before any mutation.
+- **Audit export.** CSV export requires recent TOTP plus a mandatory reason,
+  is explicitly bounded and all-or-nothing, and audits itself
+  (`admin.audit_log_exported`); snapshots stay out of the CSV (interactive
+  viewer only) and the formula-injection guard is retained.
+- **Appeal timers.** `HONOUR_APPEAL_OVERDUE` scheduling reads the registered
+  `HONOUR_APPEAL_SLA_SECONDS` setting (no hardcoded 72 h); historical timers
+  are restored by the D-15-08-pattern reconciliation command, never by
+  resurrecting terminal actions.
+- **Runtime grants (§17).** 0010 issues no GRANTs: migration-created tables
+  already carry table-level `mokama_app` privileges (0003), verified on a
+  fresh-install scratch database and by a permanent real-role test. No
+  `0011` grant migration is required.
+
+### D-18-I — Final Closure: Restored E-14, Suspended Read-Back, §14, Grant Narrowing
+Supersedes D-18-H's runtime-grants bullet and resolves the previously
+blocked-on-policy safety items with the owner's restored values:
+
+- **E-14 restored.** The safety-report catalogue is closed at
+  `unsafe_workplace|harassment|violence|wage_theft|fraud|other` (unknown
+  values get the standard validation envelope). Urgency is server-derived
+  and persisted (`user_reports.urgent`, migration `0011_safety_report_urgency`,
+  sole head, guarded downgrade): `unsafe_workplace` and `violence` are always
+  urgent; `harassment` is urgent only with `immediate_danger=true`;
+  `wage_theft`/`fraud`/`other` are ordinary. The client cannot downgrade —
+  a client-supplied `urgent` field is refused. The optional evidence note
+  caps at 2000 characters; no safety-upload purpose was added and
+  dispute-evidence authorization is not reused. Ordinary quota is **10 newly
+  accepted ordinary reports per account per Asia/Kolkata calendar day**
+  (account-level across roles), enforced transactionally (advisory lock plus
+  in-transaction count): exhaustion returns `429 RATE_LIMITED` with
+  `retry_after` and `{reason, limit, day, scope}` details; idempotent replays
+  and rejected submissions consume nothing. Urgent reports bypass exhaustion,
+  are never silently discarded, appear immediately in the authorized support
+  queue, and write a `user_report.urgent` audit in the same transaction.
+  Reporter identity is masked in admin queues unless the caller holds
+  `USERS_MODERATE`; distinct incidents about the same subject/category stay
+  reportable (no duplicate window). Blocking/unblocking has no daily quota;
+  self-block and self-report stay refused; a report never changes Honour,
+  suspension, money or employment automatically.
+- **Suspended notification read-back.** A suspended phone-verified user who
+  re-authenticates into a restricted session (D-18-H) may read a strictly
+  allowlisted inbox projection: `SUSPENDED_READABLE_TYPES` (24 types) covers
+  suspension/account standing and recovery security, earned-wage and payment
+  outcomes (including external-payment declarations/responses and
+  cancellation compensation), payout/KYC status, hold-expiry and
+  funded-booking notices, concluded-booking outcomes, dispute updates, and
+  honour changes/appeals. The mapping is positive and closed — solicitation,
+  discovery, matching and live-work negotiation types are absent, and future
+  types stay invisible until allowlisted. It is wired only into the three
+  inbox endpoints via `RestrictedCurrent` (list/mark-read/mark-all filtered
+  in SQL, so pagination and unread counts disclose nothing excluded and
+  direct-ID access to an excluded notice is a plain 404); preferences and
+  the stream stay on `Current`, which is not relaxed globally. The
+  projection follows the session: restricted sessions keep it after account
+  restoration; only a fresh ordinary login regains the full inbox.
+- **§14A masked phone search.** Exactly four numeric suffix digits
+  (pattern-validated; fewer/more/wildcard/non-digit input is refused 422
+  before the handler). Per-admin centralized rate limit (30/60 s, fail
+  closed, `admin_phone_search` policy), literal LIKE escaping, bounded
+  pagination with `has_more`, masked projection. The search writes an
+  actor-attributed audit carrying only `{search_type, result_count,
+  has_more}` — the raw suffix never enters audit snapshots; access logging
+  is disabled in-process (`access_log=False`) and in the Docker CMD
+  (`--no-access-log`) so request URLs never reach ordinary logs.
+- **§14B** needed no change: only `REQUEST_TTL_SECONDS` is HTTP-editable
+  through the existing `admin_write_setting` SECURITY DEFINER allowlist
+  (D-18-D stands).
+- **§14C data requests.** The queue list and updates are super_admin-only
+  (`DATA_REQUESTS_MANAGE`). The only transition is start-processing
+  (`requested -> in_progress`, audited, idempotent; a conflicting second
+  start returns `409 data_request_not_startable` and the row lock serializes
+  racers). Completion/rejection tokens are not in the contract; there is no
+  export, deletion or anonymization — Prompt 20 remains processing owner.
+- **Block creation terminates pending requests.** Creating a fresh block
+  terminates every still-PENDING request between the pair in the same
+  transaction through the existing Prompt 12 edges: an employer-blocker
+  withdraws (`request.withdrawn:blocked`), a worker-blocker rejects a live
+  offer (`request.rejected:blocked`, measured exactly like a manual reject)
+  or expires an already-due one (`request.expired:blocked`); expiry timers
+  are cancelled and honest outbox notices queued to the other party. Lock
+  order (worker profile -> jobs -> requests, id-ordered) mirrors
+  accept/reject/expire, so block-vs-accept races serialize on PostgreSQL row
+  locks with exactly one outcome; accepted bookings, assignments,
+  reservations, confirmed wages, disputes and evidence are never touched.
+  Terminal states are immutable and unblocking never revives a terminated
+  request.
+- **Runtime grants (supersedes D-18-H's last bullet).** Inside still-unmerged
+  `0010`, `risk_flags` and `reconciliation_items` now carry table-level
+  `SELECT` plus exact column-scoped INSERT/UPDATE grants for `mokama_app`
+  and no DELETE: the runtime may insert fresh rows and advance lifecycle
+  columns (review/disposition stamps and status) but cannot rewrite original
+  evidence (score/details/type/tranche identity) or delete rows.
+  `auth_sessions` retains table-level `arwd` (the session lifecycle needs
+  it). Verified on freshly rebuilt databases: single head
+  `0011_safety_report_urgency`, 72 application tables, clean `alembic check`,
+  exact column-privilege matrix, and the permanent real-role suite.
+

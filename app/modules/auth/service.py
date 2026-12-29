@@ -63,6 +63,7 @@ class AuthService:
         ip: str | None,
         user_agent: str | None,
         auth_method: str = "otp",
+        restricted: bool = False,
     ) -> dict[str, str]:
         now = self._now()
         family_id = uuid.uuid4()
@@ -79,6 +80,7 @@ class AuthService:
             auth_method=auth_method,
             issued_at=now,
             expires_at=now + dt.timedelta(days=self.settings.refresh_ttl_days),
+            restricted=restricted,
         )
         uow.session.raw.add(session)
         await uow.session.flush()
@@ -160,9 +162,15 @@ class AuthService:
                 else:
                     if user.deleted_at is not None or user.status in {
                         "deleted",
-                        "suspended",
                         "rejected",
                     }:
+                        raise _invalid_credentials()
+                    # OD-8 (E-10): a suspended, phone-verified account may
+                    # freshly authenticate — but only into a restricted
+                    # session (see _authenticate_access). Suspension revokes
+                    # every prior session, so without this path restricted
+                    # wage/dispute access would be unreachable in practice.
+                    if user.status == "suspended" and user.phone_verified_at is None:
                         raise _invalid_credentials()
                     roles = list(
                         (
@@ -205,6 +213,7 @@ class AuthService:
                     device=device,
                     ip=ip,
                     user_agent=user_agent,
+                    restricted=user.status == "suspended",
                 )
                 return {
                     "user_id": str(user.id),
@@ -326,6 +335,10 @@ class AuthService:
                 or user.status in {"deleted", "rejected"}
                 or (user.status == "suspended" and not suspended_ok)
                 or (user.status == "suspended" and user.phone_verified_at is None)
+                # OD-8: a restricted session stays restricted even after the
+                # account is restored; only a fresh ordinary login (which
+                # mints restricted=False) regains full privileges.
+                or (session.restricted and not suspended_ok)
             ):
                 raise _invalid_credentials()
             roles = list(
@@ -410,6 +423,7 @@ class AuthService:
                     auth_method=old.auth_method,
                     issued_at=now,
                     expires_at=now + dt.timedelta(days=self.settings.refresh_ttl_days),
+                    restricted=old.restricted,
                 )
                 uow.session.raw.add(successor)
                 await uow.session.flush()

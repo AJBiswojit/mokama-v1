@@ -158,6 +158,7 @@ async def create_appeal(
             event_id=event_id,
             statement=body.statement,
             now=now,
+            settings=request.app.state.settings_service,
         )
 
     return await _mutate(

@@ -80,15 +80,20 @@ async def upsert_preferences(
         )
 
 
-async def unread_count(session: TransactionSession, user_id: uuid.UUID) -> int:
-    return int(
-        await session.raw.scalar(
-            select(func.count())
-            .select_from(Notification)
-            .where(Notification.user_id == user_id, Notification.read_at.is_(None))
-        )
-        or 0
+async def unread_count(
+    session: TransactionSession,
+    user_id: uuid.UUID,
+    *,
+    types: frozenset[str] | None = None,
+) -> int:
+    statement = (
+        select(func.count())
+        .select_from(Notification)
+        .where(Notification.user_id == user_id, Notification.read_at.is_(None))
     )
+    if types is not None:
+        statement = statement.where(Notification.notification_type.in_(types))
+    return int(await session.raw.scalar(statement) or 0)
 
 
 async def list_notifications(
@@ -97,8 +102,11 @@ async def list_notifications(
     *,
     cursor: Cursor | None,
     limit: int,
+    types: frozenset[str] | None = None,
 ) -> list[Notification]:
     statement = select(Notification).where(Notification.user_id == user_id)
+    if types is not None:
+        statement = statement.where(Notification.notification_type.in_(types))
     if cursor is not None:
         statement = statement.where(
             cursor_offset_predicate(
@@ -172,13 +180,19 @@ async def mark_read(
     return result.scalar_one_or_none() is not None
 
 
-async def mark_all_read(session: TransactionSession, user_id: uuid.UUID, read_at: Any) -> int:
-    result = await session.raw.execute(
-        update(Notification)
-        .where(Notification.user_id == user_id, Notification.read_at.is_(None))
-        .values(read_at=read_at)
-        .returning(Notification.id)
+async def mark_all_read(
+    session: TransactionSession,
+    user_id: uuid.UUID,
+    read_at: Any,
+    *,
+    types: frozenset[str] | None = None,
+) -> int:
+    statement = update(Notification).where(
+        Notification.user_id == user_id, Notification.read_at.is_(None)
     )
+    if types is not None:
+        statement = statement.where(Notification.notification_type.in_(types))
+    result = await session.raw.execute(statement.values(read_at=read_at).returning(Notification.id))
     return len(result.scalars().all())
 
 

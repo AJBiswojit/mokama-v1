@@ -140,6 +140,60 @@ async def active_assignment_for_job(
     )
 
 
+async def pending_requests_between(
+    session: TransactionSession,
+    *,
+    first_user_id: uuid.UUID,
+    second_user_id: uuid.UUID,
+) -> list[tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]]:
+    """PENDING requests between the pair in either direction.
+
+    Returns ``(job_id, request_id, employer_id, worker_id)`` rows in the
+    deterministic ``(job_id, request_id)`` order the block-termination lock
+    sequence relies on. Unlocked scan only — callers re-lock and revalidate.
+    """
+    result = await session.execute(
+        select(
+            JobRequest.job_id,
+            JobRequest.id,
+            JobRequest.employer_id,
+            JobRequest.worker_id,
+        )
+        .where(
+            JobRequest.status == "PENDING",
+            or_(
+                and_(
+                    JobRequest.employer_id == first_user_id,
+                    JobRequest.worker_id == second_user_id,
+                ),
+                and_(
+                    JobRequest.employer_id == second_user_id,
+                    JobRequest.worker_id == first_user_id,
+                ),
+            ),
+        )
+        .order_by(JobRequest.job_id, JobRequest.id)
+    )
+    return [(row[0], row[1], row[2], row[3]) for row in result.all()]
+
+
+async def lock_worker_profile(
+    session: TransactionSession, user_id: uuid.UUID
+) -> WorkerProfile | None:
+    """Lock the worker profile row alone (no eligibility assertions).
+
+    Block termination refreshes response statistics for a worker-blocker
+    without the acting-worker eligibility chain ``reject`` requires; the
+    lock itself is what serializes against a simultaneous acceptance.
+    """
+    return cast(
+        WorkerProfile | None,
+        await session.scalar(
+            select(WorkerProfile).where(WorkerProfile.user_id == user_id).with_for_update()
+        ),
+    )
+
+
 async def blocked_between(
     session: TransactionSession,
     *,

@@ -562,6 +562,9 @@ class RiskFlagStatus(TextEnum):
     OPEN = "open"
     REVIEWED = "reviewed"
     DISMISSED = "dismissed"
+    # E-5 Option B (0010_admin_ops): explicit escalation state, persisted
+    # and constrained — never a JSON marker on a reviewed row.
+    ESCALATED = "escalated"
 
 
 class DataRequestType(TextEnum):

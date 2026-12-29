@@ -1,5 +1,43 @@
 # Changelog
 
+## Prompt 18 — Admin console APIs + corrective gate (2026-12-28)
+
+Migrations `0010_admin_ops` + `0011_safety_report_urgency` (0011 sole head,
+72 tables, no new tables): explicit `risk_flags.escalated` status,
+`auth_sessions.restricted` marker, `reconciliation_items` disposition lifecycle
+columns, persisted `user_reports.urgent`; guarded downgrades. Final closure
+(D-18-I) also narrows `mokama_app` on risk_flags/reconciliation_items to exact
+column-scoped grants inside unmerged 0010 (no table INSERT/UPDATE, no DELETE).
+
+- **Console surfaces** — RBAC-extended dashboard (shared-Redis 45 s role-isolated
+  cache), user moderation with session revocation and closure-blocker inventory,
+  job force-close (`policy`/`refund_all`; protected-entitlement refusal with
+  structured breakdown; positive-exposure super_admin maker-checker), risk queue
+  with persisted escalation, payments console, read-mostly settings editor, audit
+  viewer and gated CSV export (recent TOTP + reason + bounded all-or-nothing),
+  data-requests queue, safety blocks/reports with OD-8 restricted sessions, and a
+  consolidated permission-filtered support queue.
+- **Honour** — appeal timers honour `HONOUR_APPEAL_SLA_SECONDS`; historical timer
+  reconciliation command (D-15-08 pattern: cursor, dry-run, review-required).
+- **Safety (restored E-14, D-18-I)** — closed category catalogue with
+  server-derived persisted urgency (`unsafe_workplace`/`violence` always urgent,
+  `harassment` urgent only on immediate danger, no client downgrade), evidence
+  note ≤2000 chars, 10/account/Asia-Kolkata-day ordinary quota enforced
+  transactionally (429 with retry details; urgent bypass never discards), HTTP
+  idempotency, reporter masking outside `USERS_MODERATE`. Fresh blocks terminate
+  still-PENDING requests through the Prompt 12 machinery in the same transaction.
+- **Suspended read-back** — restricted sessions read a positive 24-type
+  allowlisted notification projection (wages/payments/disputes/honour/security
+  outcomes); solicitation and future types stay invisible; `Current` unchanged.
+- **§14** — phone-suffix search is exactly four digits, per-admin rate-limited
+  (30/60 s fail-closed), audited without the suffix, access logging off;
+  data-requests are super_admin-only with start-processing as the only transition.
+- **Evidence** — final closure gate 992 integration / 626 unit / 1,618 passed
+  (all 1,602 prior outcomes preserved; coverage ≥85% floor, exact figure in gate
+  evidence); real-`mokama_app` runtime-grant suite incl. column-denial cases;
+  fresh-rebuild migration proof (single head 0011, 72 tables, `alembic check`
+  clean, exact privilege matrix) and guarded-downgrade refusal on scratch.
+
 ## Prompt 17 — Disputes and adjudication (2026-12-28)
 
 Migration `0009_dispute_adjudication` (sole head, 72 ORM tables): decision and

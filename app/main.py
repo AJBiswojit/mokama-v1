@@ -35,6 +35,7 @@ from app.core.redis import SlidingWindowLimiter, create_redis
 from app.core.request_context import RequestContextMiddleware
 from app.modules.admin_auth.credentials import HashSlots
 from app.modules.admin_auth.router import router as admin_auth_router
+from app.modules.admin_console.ops_router import router as admin_ops_router
 from app.modules.admin_console.router import router as admin_console_router
 from app.modules.auth.router import router as auth_router
 from app.modules.discovery.router import router as discovery_router
@@ -49,6 +50,7 @@ from app.modules.reference.settings_service import (
     SettingsService,
 )
 from app.modules.requests.router import router as requests_router
+from app.modules.safety.router import router as safety_router
 from app.modules.users.file_router import router as files_router
 from app.modules.users.recovery_router import router as recovery_router
 from app.modules.users.router import router as users_router
@@ -200,6 +202,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     app.include_router(reference_router, prefix="/api/v1")
     app.include_router(admin_auth_router, prefix="/api/v1")
     app.include_router(admin_console_router, prefix="/api/v1")
+    app.include_router(admin_ops_router, prefix="/api/v1")
     app.include_router(auth_router, prefix="/api/v1")
     app.include_router(honour_router, prefix="/api/v1")
     # Discovery precedes jobs so GET /jobs/feed is not shadowed by /jobs/{id}.
@@ -213,6 +216,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     app.include_router(payments_router, prefix="/api/v1")
     app.include_router(work_router, prefix="/api/v1")
     app.include_router(disputes_router, prefix="/api/v1")
+    app.include_router(safety_router, prefix="/api/v1")
     if not settings.is_production:
         app.include_router(mock_payments_router)
 
@@ -231,6 +235,7 @@ def run() -> None:  # pragma: no cover - console-script convenience wrapper
         port=8000,
         log_config=None,
         log_level=settings.log_level.lower(),
+        access_log=False,
     )
 
 

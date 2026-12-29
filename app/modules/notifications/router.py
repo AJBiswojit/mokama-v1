@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.errors import RateLimited, ServiceUnavailable
 from app.core.security import hmac_sha256
-from app.modules.auth.router import Current, _runtime
+from app.modules.auth.router import Current, RestrictedCurrent, _runtime
 from app.modules.notifications.service import NotificationService
 
 router = APIRouter(tags=["notifications"])
@@ -65,7 +65,7 @@ def _private(response: Response) -> None:
 
 @router.get("/me/notifications")
 async def list_notifications(
-    principal: Current,
+    principal: RestrictedCurrent,
     svc: Svc,
     response: Response,
     cursor: str | None = Query(default=None, max_length=512),
@@ -76,28 +76,33 @@ async def list_notifications(
         principal[0].id,
         cursor_token=cursor,
         requested_limit=limit,
+        restricted_session=principal[1].restricted,
     )
 
 
 @router.post("/me/notifications/{notification_id}/read")
 async def mark_read(
     notification_id: uuid.UUID,
-    principal: Current,
+    principal: RestrictedCurrent,
     svc: Svc,
     response: Response,
 ) -> dict[str, str]:
     _private(response)
-    return await svc.mark_read(principal[0].id, notification_id)
+    return await svc.mark_read(
+        principal[0].id,
+        notification_id,
+        restricted_session=principal[1].restricted,
+    )
 
 
 @router.post("/me/notifications/read-all")
 async def mark_all_read(
-    principal: Current,
+    principal: RestrictedCurrent,
     svc: Svc,
     response: Response,
 ) -> dict[str, int]:
     _private(response)
-    return await svc.mark_all_read(principal[0].id)
+    return await svc.mark_all_read(principal[0].id, restricted_session=principal[1].restricted)
 
 
 @router.get("/me/notification-preferences")

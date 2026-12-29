@@ -752,6 +752,19 @@ async def apply_event(
 # --- appeal and adjustment entry points (TransactionSession cores) ----------
 
 
+async def appeal_sla_seconds(settings: SettingsReader | None) -> int:
+    """Configured appeal-overdue SLA (§15: the timer honours the setting).
+
+    Falls back to the registry default (259200s = 72h) when no settings
+    reader is supplied, mirroring the work-lifecycle defaults pattern.
+    """
+    if settings is None:
+        from app.modules.reference.settings_registry import BY_KEY
+
+        return int(BY_KEY["HONOUR_APPEAL_SLA_SECONDS"].default)
+    return int(await settings.get("HONOUR_APPEAL_SLA_SECONDS"))
+
+
 async def submit_appeal(
     session: TransactionSession,
     *,
@@ -759,6 +772,7 @@ async def submit_appeal(
     event_id: uuid.UUID,
     statement: str | None,
     now: dt.datetime,
+    settings: SettingsReader | None = None,
 ) -> dict[str, Any]:
     """Worker appeal against one of the caller's eligible original events.
 
@@ -789,6 +803,19 @@ async def submit_appeal(
     )
     repo.add_appeal(session, appeal)
     await session.flush()
+    # Prompt 18 (M8) + §15: the appeal-overdue timer is scheduled atomically
+    # with submission at the configured HONOUR_APPEAL_SLA_SECONDS deadline
+    # (registry default 259200s = 72h). Deciding the appeal cancels it; the
+    # handler only ever alerts, never decides.
+    from app.modules.scheduler import service as scheduler_service
+
+    await scheduler_service.schedule(
+        session,
+        action_type="HONOUR_APPEAL_OVERDUE",
+        entity_type="honour_appeal",
+        entity_id=appeal.id,
+        run_at=now + dt.timedelta(seconds=await appeal_sla_seconds(settings)),
+    )
     return {
         "id": str(appeal.id),
         "honour_event_id": str(event.id),
@@ -851,6 +878,22 @@ async def decide_appeal(
     appeal.reviewer_id = admin.actor_id
     appeal.reason = clean_reason
     appeal.decision_at = now
+    # Prompt 18: a decided appeal is never overdue — cancel its timer in the
+    # same transaction. Appeals seeded before Prompt 18 may have no action;
+    # that absence is not an error (the handler would no-op on state anyway).
+    from app.modules.scheduler import service as scheduler_service
+
+    try:
+        await scheduler_service.cancel(
+            session,
+            action_type="HONOUR_APPEAL_OVERDUE",
+            entity_id=appeal.id,
+            reason="appeal_decided",
+            now=now,
+        )
+    except scheduler_service.InvalidActionStateError as exc:
+        if exc.details.get("reason") != "no_such_action":
+            raise
 
     correction: AppliedEvent | None = None
     if decision == "approve":
