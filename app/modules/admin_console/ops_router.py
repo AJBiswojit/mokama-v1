@@ -98,6 +98,7 @@ RiskManageRecent = Annotated[Principal, Depends(authorized(RISK_MANAGE, recent=T
 DataRequestsRead = Annotated[Principal, Depends(authorized(DATA_REQUESTS_READ))]
 DataRequestsManage = Annotated[Principal, Depends(authorized(DATA_REQUESTS_MANAGE))]
 AuditRead = Annotated[Principal, Depends(authorized(AUDIT_READ))]
+AuditExportRecent = Annotated[Principal, Depends(authorized(AUDIT_READ, recent=True))]
 PaymentsRead = Annotated[Principal, Depends(authorized(PAYMENTS_READ))]
 PaymentsManageRecent = Annotated[Principal, Depends(authorized(PAYMENTS, recent=True))]
 AiRead = Annotated[Principal, Depends(authorized(REVIEW))]
@@ -1809,7 +1810,7 @@ def _csv_cell(value: Any) -> str:
 @router.get("/audit-log.csv")
 async def audit_log_csv(
     request: Request,
-    _principal: AuditRead,
+    principal: AuditExportRecent,
     actor_id: uuid.UUID | None = Query(default=None),
     actor_type: str | None = Query(default=None),
     entity_type: str | None = Query(default=None),
@@ -1817,7 +1818,16 @@ async def audit_log_csv(
     action: str | None = Query(default=None),
     created_from: dt.datetime | None = Query(default=None),
     created_to: dt.datetime | None = Query(default=None),
+    limit: int = Query(default=1000, ge=1, le=5000),
+    reason: str | None = Query(default=None, max_length=500),
 ) -> Response:
+    """§13: bulk audit export is super_admin + recent-TOTP + reasoned and
+    audited, size-bounded all-or-nothing (never silently truncated), and
+    column-whitelisted (snapshots never leave in CSV form). The reason is
+    validated in-handler so authorization denials still resolve first.
+    """
+    if reason is None or not reason.strip():
+        raise ValidationFailed(details={"reason": "audit_export_reason_required"})
     stmt = _audit_stmt(
         actor_id=actor_id,
         actor_type=actor_type,
@@ -1826,9 +1836,33 @@ async def audit_log_csv(
         action=action,
         created_from=created_from,
         created_to=created_to,
-    ).limit(1000)
+    ).limit(limit + 1)
     async with UnitOfWork(request.app.state.sessionmaker) as uow:
         rows = (await uow.session.execute(stmt)).scalars().all()
+        if len(rows) > limit:
+            raise Conflict(
+                details={
+                    "reason": "audit_export_exceeds_limit",
+                    "limit": limit,
+                    "hint": "narrow the filters or raise limit (max 5000)",
+                }
+            )
+        audit(
+            uow.session,
+            actor=principal.actor,
+            action="admin.audit_log_exported",
+            entity="audit_log_export",
+            target=principal.actor,
+            now=request.app.state.clock.now(),
+            reason=reason.strip(),
+            after={
+                "rows": len(rows),
+                "limit": limit,
+                "actor_id": str(actor_id) if actor_id else None,
+                "entity_type": entity_type,
+                "action": action,
+            },
+        )
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow(

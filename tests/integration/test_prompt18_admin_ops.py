@@ -1134,11 +1134,27 @@ async def test_audit_log_viewer_and_csv_export(ops_env: OpsEnv) -> None:
     actions = {i["action"] for i in listing.json()["items"]}
     assert "admin.job_hidden" in actions
 
-    csv_resp = await ops_env.client.get("/api/v1/admin/audit-log.csv", headers=super_admin)
-    assert csv_resp.status_code == 200
+    # §13: export requires a recorded reason (validated after authz).
+    unreasoned = await ops_env.client.get("/api/v1/admin/audit-log.csv", headers=super_admin)
+    assert unreasoned.status_code == 422, unreasoned.text
+
+    csv_resp = await ops_env.client.get(
+        "/api/v1/admin/audit-log.csv?reason=forensic_review", headers=super_admin
+    )
+    assert csv_resp.status_code == 200, csv_resp.text
     assert csv_resp.headers["content-type"].startswith("text/csv")
     assert "admin.job_hidden" in csv_resp.text
     assert "'=cmd|calc" in csv_resp.text  # formula-injection guard
+    # Column whitelist: snapshots never leave in CSV form.
+    header = csv_resp.text.splitlines()[0]
+    assert (
+        header == "id,created_at,actor_type,actor_id,action,entity_type,entity_id,reason,request_id"
+    )
+    exported = await _scalar(
+        ops_env.sessions,
+        select(AuditLog.id).where(AuditLog.action == "admin.audit_log_exported"),
+    )
+    assert exported is not None  # the export itself is audited
 
 
 async def test_settings_editor_typed_ranges_validation_and_audit(ops_env: OpsEnv) -> None:
@@ -2028,3 +2044,67 @@ async def test_reconciliation_disposition_resolve_shortcut_and_permissions(
     assert done.json()["disposition"] == "resolved"
     assert done.json()["resolved_at"] is not None
     assert done.json()["resolved_by"] == str(_sa)
+
+
+# ---------------------------------------------------------------------------
+# Corrective gate §13: audit export gates (recent TOTP, mandatory reason,
+# bounded all-or-nothing size). The interactive viewer stays AUDIT_READ.
+# ---------------------------------------------------------------------------
+
+
+async def test_audit_export_recent_totp_reason_and_limit_gates(ops_env: OpsEnv) -> None:
+    _sa, super_admin = await ops_env.admin("super_admin")
+
+    entity_id = uuid.uuid4()
+    async with UnitOfWork(ops_env.sessions) as uow:
+        for index in range(2):
+            uow.session.raw.add(
+                AuditLog(
+                    actor_type="system",
+                    actor_id=None,
+                    action=f"probe13.{index}",
+                    entity_type="probe13",
+                    entity_id=entity_id,
+                    reason="gate13",
+                    created_at=NOW,
+                )
+            )
+
+    filtered = f"/api/v1/admin/audit-log.csv?entity_type=probe13&entity_id={entity_id}"
+
+    blank_reason = await ops_env.client.get(f"{filtered}&reason=%20%20", headers=super_admin)
+    assert blank_reason.status_code == 422, blank_reason.text
+
+    overflow = await ops_env.client.get(
+        f"{filtered}&reason=quarterly_review&limit=1", headers=super_admin
+    )
+    assert overflow.status_code == 409, overflow.text
+    overflow_details = overflow.json()["error"]["details"]
+    assert overflow_details["reason"] == "audit_export_exceeds_limit"
+    assert overflow_details["limit"] == 1
+
+    within = await ops_env.client.get(
+        f"{filtered}&reason=quarterly_review&limit=2", headers=super_admin
+    )
+    assert within.status_code == 200, within.text
+    data_lines = [ln for ln in within.text.splitlines()[1:] if ln.strip()]
+    assert len(data_lines) == 2
+
+    # Stale TOTP: export refuses (403) while the interactive viewer still
+    # serves the super_admin (AUDIT_READ without recency).
+    async with UnitOfWork(ops_env.sessions) as uow:
+        session_row = await uow.session.scalar(
+            select(AdminSession).where(AdminSession.admin_id == _sa)
+        )
+        assert session_row is not None
+        session_row.recent_totp_at = ops_env.clock.now() - dt.timedelta(minutes=10)
+    stale_export = await ops_env.client.get(
+        f"{filtered}&reason=quarterly_review", headers=super_admin
+    )
+    assert stale_export.status_code == 403, stale_export.text
+    viewer = await ops_env.client.get(
+        f"/api/v1/admin/audit-log?entity_type=probe13&entity_id={entity_id}",
+        headers=super_admin,
+    )
+    assert viewer.status_code == 200, viewer.text
+    assert len(viewer.json()["items"]) == 2
