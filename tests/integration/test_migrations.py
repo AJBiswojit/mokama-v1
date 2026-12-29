@@ -1824,6 +1824,16 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
         for table in ("disputes", "dispute_messages", "dispute_evidence")
         for privilege in ("UPDATE", "DELETE")
     }
+    # Prompt 18 item 5: risk flags and reconciliation items lost table-level
+    # INSERT/UPDATE/DELETE in 0010; the runtime keeps only the exact
+    # column-scoped grants (runtime writers insert fresh rows and advance
+    # lifecycle columns — see test_prompt18_runtime_grants.py for the
+    # column matrix and the denial evidence).
+    expected_removed |= {
+        (table, privilege)
+        for table in ("risk_flags", "reconciliation_items")
+        for privilege in ("INSERT", "UPDATE", "DELETE")
+    }
     assert removed == expected_removed, sorted(removed ^ expected_removed)
     assert added == {("recovery_evidence", p) for p in ("SELECT", "INSERT", "UPDATE", "DELETE")} | {
         # Prompt 11's append-only interest history carries the same runtime

@@ -235,6 +235,7 @@ def run() -> None:  # pragma: no cover - console-script convenience wrapper
         port=8000,
         log_config=None,
         log_level=settings.log_level.lower(),
+        access_log=False,
     )
 
 

@@ -91,6 +91,47 @@ INTEGRATION_TYPES: Final[frozenset[str]] = frozenset(
     }
 )
 ALL_TYPES: Final[frozenset[str]] = REQUIRED_TYPES | INTEGRATION_TYPES
+#: Suspended-account read-back projection (Prompt 18 owner decision): a
+#: suspended user who re-authenticates into a restricted session may read
+#: only these already-earned rights / mandatory account-security notices.
+#: The mapping is positive and closed — solicitation, discovery, matching
+#: and live-work negotiation types are absent, and any future catalogue
+#: addition stays invisible until a human allowlists it here. No admin-only
+#: type is ever user-addressable, so none appears below.
+SUSPENDED_READABLE_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        # Suspension and account standing/security decisions.
+        "account_suspended",
+        "account_approved",
+        "account_rejected",
+        "recovery_completed",
+        "recovery_old_phone_notice",
+        "recovery_review_rejected",
+        "verification_document_decided",
+        "profile_change_decided",
+        # Earned wages and existing payment obligations (money outcomes,
+        # external-payment declarations/responses, compensation).
+        "payment_released",
+        "payment_failed_needs_action",
+        "refund_issued",
+        "cancellation_compensation",
+        "external_payment_update",
+        "payout_kyc_status",
+        "hold_expiry_warning",
+        "booking_funded",
+        # Concluded booking outcomes for existing contracts.
+        "job_cancelled",
+        "job_expired",
+        # Existing dispute/complaint updates.
+        "dispute_raised",
+        "dispute_response_due",
+        "dispute_decided",
+        "dispute_message",
+        # Honour standing and appeal outcomes.
+        "honour_changed",
+        "honour_appeal_decided",
+    }
+)
 #: One message communicates both the appeal outcome and any score correction.
 APPEAL_DECISION_STATES: Final[frozenset[str]] = frozenset({"approved", "rejected"})
 EXTERNAL_PAYMENT_UPDATE_KINDS: Final[frozenset[str]] = frozenset(

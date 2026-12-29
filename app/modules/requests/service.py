@@ -93,6 +93,7 @@ from app.modules.requests import masking, offers
 from app.modules.requests import repository as repo
 from app.modules.requests.state import (
     ACCEPTED,
+    EXPIRED,
     PENDING,
     REJECTED,
     WITHDRAWN,
@@ -887,6 +888,211 @@ class RequestService:
         return {
             "request": masking.request_projection(request, job=job, direction="outgoing", now=now)
         }
+
+    # ------------------------------------------------------------------
+    # Block-driven termination (Prompt 18)
+    # ------------------------------------------------------------------
+    async def terminate_pending_between(
+        self,
+        session: TransactionSession,
+        *,
+        blocker_id: uuid.UUID,
+        subject_id: uuid.UUID,
+        now: dt.datetime,
+    ) -> int:
+        """Terminate every PENDING request between blocker and subject.
+
+        Runs inside the block-creation transaction, so the block and the
+        terminations commit or roll back together. Only the existing
+        Prompt 12 edges are used, direction-aware: an employer-blocker
+        withdraws their own offer; a worker-blocker rejects a live offer
+        (measured exactly like ``reject``) or expires an already-due one.
+        Confirmed bookings and everything downstream (assignments,
+        reservations, wages, disputes, evidence) are never touched:
+        candidates are re-locked and revalidated as PENDING, so a
+        concurrently accepted request keeps its booking.
+
+        Lock order mirrors accept/reject/expire (worker profile -> jobs ->
+        requests, each in id order), so block creation cannot deadlock
+        against a simultaneous acceptance — PostgreSQL serializes the
+        race on the row locks and exactly one side's outcome stands.
+        """
+        candidates = await repo.pending_requests_between(
+            session, first_user_id=blocker_id, second_user_id=subject_id
+        )
+        if not candidates:
+            return 0
+        profile: WorkerProfile | None = None
+        if any(worker_id == blocker_id for _, _, _, worker_id in candidates):
+            profile = await repo.lock_worker_profile(session, blocker_id)
+        jobs: dict[uuid.UUID, Job] = {}
+        for job_id in sorted({job_id for job_id, _, _, _ in candidates}):
+            job = await job_repository.lock_job(session, job_id)
+            if job is not None:
+                jobs[job_id] = job
+        requests: dict[uuid.UUID, JobRequest] = {}
+        for request_id in sorted({request_id for _, request_id, _, _ in candidates}):
+            found = await repo.lock_request(session, request_id)
+            if found is not None:
+                requests[request_id] = found
+        terminated = 0
+        for job_id, request_id, employer_id, worker_id in candidates:
+            job = jobs.get(job_id)
+            request = requests.get(request_id)
+            if job is None or request is None or request.status != PENDING:
+                continue
+            if employer_id == blocker_id and worker_id == subject_id:
+                await self._terminate_blocked_withdrawal(
+                    session, job=job, request=request, blocker_id=blocker_id, now=now
+                )
+                terminated += 1
+            elif employer_id == subject_id and worker_id == blocker_id:
+                await self._terminate_blocked_worker_outcome(
+                    session,
+                    job=job,
+                    request=request,
+                    blocker_id=blocker_id,
+                    profile=profile,
+                    now=now,
+                )
+                terminated += 1
+        return terminated
+
+    async def _terminate_blocked_withdrawal(
+        self,
+        session: TransactionSession,
+        *,
+        job: Job,
+        request: JobRequest,
+        blocker_id: uuid.UUID,
+        now: dt.datetime,
+    ) -> None:
+        """Employer blocked the worker: the withdraw edge, block-reasoned."""
+        edge = edge_for(RequestTransition.WITHDRAW, request.status)
+        require_actor(edge, RequestActor.EMPLOYER)
+        request.status = WITHDRAWN
+        request.updated_at = now
+        await session.flush()
+        await self._close_job_after_request(
+            session,
+            job=job,
+            request=request,
+            actor_kind=JobActorKind.EMPLOYER,
+            actor_id=blocker_id,
+            reason="request.withdrawn:blocked",
+            now=now,
+        )
+        await self._cancel_expiry(
+            session, request_id=request.id, now=now, reason="request_withdrawn_blocked"
+        )
+        self._enqueue(
+            session,
+            event_key=f"request.withdrawn:{request.id}",
+            event_type="request.withdrawn",
+            aggregate_type="job_request",
+            aggregate_id=request.id,
+            payload={
+                "user_id": str(request.worker_id),
+                "request_id": str(request.id),
+                "job_id": str(job.id),
+                "role": discovery_eligibility.WORKER_ROLE,
+            },
+            now=now,
+        )
+
+    async def _terminate_blocked_worker_outcome(
+        self,
+        session: TransactionSession,
+        *,
+        job: Job,
+        request: JobRequest,
+        blocker_id: uuid.UUID,
+        profile: WorkerProfile | None,
+        now: dt.datetime,
+    ) -> None:
+        """Worker blocked the employer: reject a live offer, expire a due one."""
+        if now < request.expires_at:
+            edge = edge_for(RequestTransition.REJECT, request.status)
+            require_actor(edge, RequestActor.WORKER)
+            request.status = REJECTED
+            request.responded_at = now
+            request.response_seconds = max(0, int((now - request.sent_at).total_seconds()))
+            request.updated_at = now
+            await session.flush()
+            await self._close_job_after_request(
+                session,
+                job=job,
+                request=request,
+                actor_kind=JobActorKind.EMPLOYER,
+                actor_id=blocker_id,
+                reason="request.rejected:blocked",
+                now=now,
+            )
+            await self._cancel_expiry(
+                session, request_id=request.id, now=now, reason="request_rejected_blocked"
+            )
+            if profile is not None:
+                await self._refresh_response_stats(session, profile=profile, worker_id=blocker_id)
+            self._enqueue(
+                session,
+                event_key=f"request.rejected:{request.id}",
+                event_type="request.rejected",
+                aggregate_type="job_request",
+                aggregate_id=request.id,
+                payload={
+                    "user_id": str(job.employer_id),
+                    "request_id": str(request.id),
+                    "job_id": str(job.id),
+                    "role": discovery_eligibility.EMPLOYER_ROLE,
+                },
+                now=now,
+            )
+            return
+        edge = edge_for(RequestTransition.EXPIRE, request.status)
+        require_actor(edge, RequestActor.SYSTEM)
+        request.status = EXPIRED
+        request.updated_at = now
+        await session.flush()
+        await self._close_job_after_request(
+            session,
+            job=job,
+            request=request,
+            actor_kind=JobActorKind.SYSTEM,
+            actor_id=None,
+            reason="request.expired:blocked",
+            now=now,
+        )
+        await self._cancel_expiry(
+            session, request_id=request.id, now=now, reason="request_expired_blocked"
+        )
+        self._enqueue(
+            session,
+            event_key=f"request.expired:{request.id}",
+            event_type="request.expired",
+            aggregate_type="job_request",
+            aggregate_id=request.id,
+            payload={
+                "user_id": str(job.employer_id),
+                "request_id": str(request.id),
+                "job_id": str(job.id),
+                "role": discovery_eligibility.EMPLOYER_ROLE,
+            },
+            now=now,
+        )
+        if job.status == OPEN:
+            self._enqueue(
+                session,
+                event_key=f"job.reopened:{job.id}:v{job.version}",
+                event_type="job.reopened",
+                aggregate_type="job",
+                aggregate_id=job.id,
+                payload={
+                    "user_id": str(job.employer_id),
+                    "job_id": str(job.id),
+                    "role": discovery_eligibility.EMPLOYER_ROLE,
+                },
+                now=now,
+            )
 
     # ------------------------------------------------------------------
     # Shared transitions

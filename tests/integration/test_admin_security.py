@@ -1136,13 +1136,15 @@ async def test_every_protected_route_checks_current_permission(admin_env: Enviro
                         # §10/E-16: consolidated support-queue is a GET-only
                         # read surface visible to every admin role (kinds are
                         # permission-filtered inside the endpoint).
+                        # §14C: data-requests left this list — the queue is
+                        # super_admin-only (DATA_REQUESTS_MANAGE); super_admin
+                        # reaches it via `section in allowed` above.
                         section
                         in {
                             "users",
                             "jobs",
                             "reports",
                             "risk-flags",
-                            "data-requests",
                             "support-queue",
                         }
                         and method == "get"

@@ -272,7 +272,7 @@ async def test_suspension_revokes_all_families_then_fresh_restricted_auth(
         )
     report = await env.client.post(
         "/api/v1/reports",
-        headers=env.bearer(restricted_tokens),
+        headers={**env.bearer(restricted_tokens), "Idempotency-Key": uuid.uuid4().hex},
         json={"subject_user_id": str(subject), "category": "fraud"},
     )
     assert report.status_code == 201, report.text
@@ -401,3 +401,210 @@ async def test_invalid_otp_and_attempt_exhaustion_refuse_suspended_login(
         json={"phone": phone, "purpose": "login", "challenge_id": challenge, "code": correct},
     )
     assert burned.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Prompt 18 item 2: suspended read-back is a strictly allowlisted projection
+# of the ordinary inbox (positive catalogue mapping; unknown/future types
+# stay invisible). Restricted sessions keep the projection even after the
+# account is restored; only a fresh ordinary login sees the full inbox.
+# ---------------------------------------------------------------------------
+
+_ALLOWED_SEED = (
+    "payment_released",
+    "dispute_decided",
+    "external_payment_update",
+    "cancellation_compensation",
+    "honour_appeal_decided",
+)
+_EXCLUDED_SEED = ("match_blast_new_job", "interest_received", "request_received")
+
+
+async def _seed_notification(
+    env: LifecycleEnv, user_id: uuid.UUID, notification_type: str, sequence: int
+) -> uuid.UUID:
+    from app.db.models.trust_ops import Notification
+
+    row = Notification(
+        user_id=user_id,
+        notification_type=notification_type,
+        title_code=f"notification.{notification_type}.title",
+        body_code=f"notification.{notification_type}.body",
+        params={},
+        dedupe_key=f"suspended-projection:{user_id}:{sequence}",
+        language="en",
+        template_version=1,
+        rendered_title="Seeded",
+        rendered_body="Seeded notification",
+        stream_seq=sequence,
+    )
+    row_id = row.id
+    async with UnitOfWork(env.sessions) as uow:
+        uow.session.raw.add(row)
+        user = await uow.session.scalar(select(User).where(User.id == user_id))
+        assert user is not None
+        user.notification_stream_seq = max(user.notification_stream_seq or 0, sequence)
+        await uow.session.flush()
+    return row_id
+
+
+async def _publish_outbox(env: LifecycleEnv) -> dict[str, int]:
+    from app.workers.outbox_publisher import OutboxPublisher
+
+    redis_client = create_redis(env.settings)
+    try:
+        publisher = OutboxPublisher(env.sessions, env.settings, env.clock, redis_client)
+        return await publisher.run_once()
+    finally:
+        await redis_client.aclose()
+
+
+async def _notification_read_at(env: LifecycleEnv, notification_id: uuid.UUID) -> Any:
+    from app.db.models.trust_ops import Notification
+
+    async with UnitOfWork(env.sessions) as uow:
+        return await uow.session.scalar(
+            select(Notification.read_at).where(Notification.id == notification_id)
+        )
+
+
+def test_suspended_readable_types_are_a_closed_positive_subset() -> None:
+    from app.modules.notifications.catalogue import (
+        ADMIN_ONLY_TYPES,
+        ALL_TYPES,
+        SUSPENDED_READABLE_TYPES,
+    )
+
+    # Every allowlisted type is a real catalogue type, and no admin-only
+    # type can ever leak into a user inbox projection.
+    assert SUSPENDED_READABLE_TYPES <= ALL_TYPES
+    assert not (SUSPENDED_READABLE_TYPES & ADMIN_ONLY_TYPES)
+    # Solicitation/discovery types are never allowlisted.
+    for excluded in (*_EXCLUDED_SEED, "interest_batch_summary", "job_reopened"):
+        assert excluded not in SUSPENDED_READABLE_TYPES
+
+
+async def test_suspended_inbox_is_allowlist_projection_only(
+    lifecycle_env: LifecycleEnv,
+) -> None:
+    env = lifecycle_env
+    phone, user_id, ordinary_tokens = await _register(env, "worker")
+
+    allowed_ids: dict[str, uuid.UUID] = {}
+    sequence = 0
+    for notification_type in _ALLOWED_SEED:
+        sequence += 1
+        allowed_ids[notification_type] = await _seed_notification(
+            env, user_id, notification_type, sequence
+        )
+    excluded_ids: dict[str, uuid.UUID] = {}
+    for notification_type in _EXCLUDED_SEED:
+        sequence += 1
+        excluded_ids[notification_type] = await _seed_notification(
+            env, user_id, notification_type, sequence
+        )
+
+    # Suspend through the real admin path (revokes sessions, queues the
+    # account_suspended outbox event), then materialize via the publisher.
+    await env.suspend(user_id)
+    published = await _publish_outbox(env)
+    assert published["processed"] == 1 and published["failed"] == 0
+
+    # The pre-suspension token is revoked: no inbox access at all.
+    revoked = await env.client.get("/api/v1/me/notifications", headers=env.bearer(ordinary_tokens))
+    assert revoked.status_code == 401, revoked.text
+
+    # Fresh restricted authentication: only allowlisted notices are visible,
+    # including the real suspension notice; unread counts disclose nothing
+    # about the excluded backlog (5 seeded allowed + 1 suspension = 6).
+    fresh = await env.login(phone)
+    assert fresh.status_code == 200, fresh.text
+    restricted_headers = env.bearer(fresh.json())
+
+    listing = await env.client.get("/api/v1/me/notifications?limit=50", headers=restricted_headers)
+    assert listing.status_code == 200, listing.text
+    payload = listing.json()
+    visible_types = {item["type"] for item in payload["items"]}
+    assert visible_types == {*_ALLOWED_SEED, "account_suspended"}
+    assert payload["unread_count"] == 6
+
+    # Pagination walks only the projection (no excluded rows surface).
+    paged_types: list[str] = []
+    cursor: str | None = None
+    for _ in range(10):
+        page = await env.client.get(
+            f"/api/v1/me/notifications?limit=2{'' if cursor is None else f'&cursor={cursor}'}",
+            headers=restricted_headers,
+        )
+        assert page.status_code == 200, page.text
+        body = page.json()
+        paged_types.extend(item["type"] for item in body["items"])
+        if not body["has_more"]:
+            break
+        cursor = body["next_cursor"]
+        assert cursor
+    else:  # pragma: no cover - loop bound guard
+        raise AssertionError("pagination did not terminate")
+    assert set(paged_types) == visible_types
+    assert len(paged_types) == 6
+
+    # Direct-ID access cannot bypass the filter: an excluded own notice is
+    # indistinguishable from a missing one and stays unread.
+    excluded_id = excluded_ids["match_blast_new_job"]
+    bypass = await env.client.post(
+        f"/api/v1/me/notifications/{excluded_id}/read", headers=restricted_headers
+    )
+    assert bypass.status_code == 404, bypass.text
+    assert await _notification_read_at(env, excluded_id) is None
+
+    # Cross-user access is denied the same way.
+    _other_phone, other_id, _other_tokens = await _register(env, "worker")
+    other_notice = await _seed_notification(env, other_id, "payment_released", 1)
+    cross = await env.client.post(
+        f"/api/v1/me/notifications/{other_notice}/read", headers=restricted_headers
+    )
+    assert cross.status_code == 404, cross.text
+    assert await _notification_read_at(env, other_notice) is None
+
+    # Mark-read works inside the projection.
+    one_allowed = allowed_ids["payment_released"]
+    marked = await env.client.post(
+        f"/api/v1/me/notifications/{one_allowed}/read", headers=restricted_headers
+    )
+    assert marked.status_code == 200, marked.text
+    assert await _notification_read_at(env, one_allowed) is not None
+
+    # Mark-all touches only authorized notices: 5 unread allowed remain, the
+    # 3 excluded stay unread, and the count afterwards is zero-disclosing.
+    read_all = await env.client.post(
+        "/api/v1/me/notifications/read-all", headers=restricted_headers
+    )
+    assert read_all.status_code == 200, read_all.text
+    assert read_all.json()["updated"] == 5
+    for excluded_notice_id in excluded_ids.values():
+        assert await _notification_read_at(env, excluded_notice_id) is None
+    after = await env.client.get("/api/v1/me/notifications", headers=restricted_headers)
+    assert after.json()["unread_count"] == 0
+
+    # Full-privilege surfaces stay closed to the restricted session.
+    prefs = await env.client.get("/api/v1/me/notification-preferences", headers=restricted_headers)
+    assert prefs.status_code == 401, prefs.text
+
+    # Restoration does not upgrade the restricted session: still projection.
+    await env.restore(user_id)
+    still_restricted = await env.client.get(
+        "/api/v1/me/notifications?limit=50", headers=restricted_headers
+    )
+    assert still_restricted.status_code == 200, still_restricted.text
+    assert {item["type"] for item in still_restricted.json()["items"]} == visible_types
+
+    # A fresh ordinary login regains the full inbox; the excluded notices
+    # are still there and still unread (mark-all never touched them).
+    full_login = await env.login(phone)
+    assert full_login.status_code == 200, full_login.text
+    full_headers = env.bearer(full_login.json())
+    full_listing = await env.client.get("/api/v1/me/notifications?limit=50", headers=full_headers)
+    assert full_listing.status_code == 200, full_listing.text
+    full_types = {item["type"] for item in full_listing.json()["items"]}
+    assert full_types == {*_ALLOWED_SEED, *_EXCLUDED_SEED, "account_suspended"}
+    assert full_listing.json()["unread_count"] == 3

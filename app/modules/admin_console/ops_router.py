@@ -28,6 +28,7 @@ from app.core.idempotency import (
     validate_key,
 )
 from app.core.logging import get_logger
+from app.core.ratelimit import DEFAULT_POLICIES
 from app.core.uow import TransactionSession, UnitOfWork
 from app.db.models.disputes import Dispute
 from app.db.models.identity import (
@@ -63,7 +64,6 @@ from app.modules.admin_auth.permissions import (
     AUDIT_READ,
     DASHBOARD_READ,
     DATA_REQUESTS_MANAGE,
-    DATA_REQUESTS_READ,
     DISPUTES_READ,
     JOBS_FORCE_CLOSE,
     JOBS_READ,
@@ -80,7 +80,6 @@ from app.modules.admin_auth.permissions import (
 from app.modules.admin_auth.router import authorized
 from app.modules.admin_auth.service import Principal
 from app.modules.admin_console import operations
-from app.modules.safety.router import URGENT_CATEGORIES
 
 router = APIRouter(prefix="/admin", tags=["admin operations"])
 logger = get_logger(__name__)
@@ -95,7 +94,6 @@ JobsModerateRecent = Annotated[Principal, Depends(authorized(JOBS_FORCE_CLOSE, r
 RiskRead = Annotated[Principal, Depends(authorized(RISK_READ))]
 RiskManage = Annotated[Principal, Depends(authorized(RISK_MANAGE))]
 RiskManageRecent = Annotated[Principal, Depends(authorized(RISK_MANAGE, recent=True))]
-DataRequestsRead = Annotated[Principal, Depends(authorized(DATA_REQUESTS_READ))]
 DataRequestsManage = Annotated[Principal, Depends(authorized(DATA_REQUESTS_MANAGE))]
 AuditRead = Annotated[Principal, Depends(authorized(AUDIT_READ))]
 AuditExportRecent = Annotated[Principal, Depends(authorized(AUDIT_READ, recent=True))]
@@ -109,7 +107,7 @@ SupportQueueRead = Annotated[Principal, Depends(authorized())]
 _SUPPORT_QUEUE_PERMISSIONS = {
     "safety_report": USERS_READ,
     "dispute": DISPUTES_READ,
-    "data_request": DATA_REQUESTS_READ,
+    "data_request": DATA_REQUESTS_MANAGE,
     "honour_appeal": REVIEW,
     "risk_flag": RISK_READ,
 }
@@ -149,7 +147,10 @@ class RiskFlagDecision(StrictModel):
 
 
 class DataRequestUpdate(StrictModel):
-    status: Literal["in_progress", "completed", "rejected"]
+    # §3C: Prompt 18 owns only the start-processing transition. Completion,
+    # rejection, export generation and deletion belong to Prompt 20; a
+    # request asking for them is a validation error, not a silent no-op.
+    status: Literal["in_progress"]
     notes: str | None = Field(default=None, max_length=2000)
 
 
@@ -456,29 +457,42 @@ async def ai_usage(
 @router.get("/users")
 async def list_users(
     request: Request,
-    _principal: UsersRead,
+    principal: UsersRead,
     status: str | None = Query(default=None),
     role: str | None = Query(default=None),
     search: str | None = Query(default=None, max_length=100),
-    phone_suffix: str | None = Query(default=None, pattern=r"^[0-9]{4,10}$"),
+    # §14A: exactly four numeric suffix digits. Fewer/more digits, full
+    # numbers, wildcards and any non-digit input fail validation (422)
+    # before this handler runs; the raw suffix is never audited or logged.
+    phone_suffix: str | None = Query(default=None, pattern=r"^[0-9]{4}$"),
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict[str, Any]:
+    if phone_suffix is not None:
+        # Centralized rate limiting (§14A), per-admin actor scope, fail closed.
+        await request.app.state.rate_limiter.enforce(
+            DEFAULT_POLICIES["admin_phone_search"],
+            f"admin:{principal.actor}",
+        )
     async with UnitOfWork(request.app.state.sessionmaker) as uow:
         stmt = (
             select(User, WorkerProfile.full_name, EmployerProfile.display_name)
             .outerjoin(WorkerProfile, WorkerProfile.user_id == User.id)
             .outerjoin(EmployerProfile, EmployerProfile.user_id == User.id)
             .order_by(User.created_at.desc())
-            .limit(limit)
+            .limit(limit + 1)
         )
         if status is not None:
             stmt = stmt.where(User.status == status)
         if phone_suffix is not None:
             stmt = stmt.where(User.phone_e164.like(f"%{phone_suffix}"))
         if search is not None:
-            needle = f"%{search}%"
+            # Literal substring search: LIKE metacharacters in the needle are
+            # escaped so %/_ act as data, never as wildcards (§14A).
+            escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            needle = f"%{escaped}%"
             stmt = stmt.where(
-                WorkerProfile.full_name.ilike(needle) | EmployerProfile.display_name.ilike(needle)
+                WorkerProfile.full_name.ilike(needle, escape="\\")
+                | EmployerProfile.display_name.ilike(needle, escape="\\")
             )
         if role is not None:
             stmt = stmt.where(
@@ -486,7 +500,25 @@ async def list_users(
                     select(UserRoleAssignment.user_id).where(UserRoleAssignment.role == role)
                 )
             )
-        rows = (await uow.session.execute(stmt)).all()
+        fetched = (await uow.session.execute(stmt)).all()
+        has_more = len(fetched) > limit
+        rows = fetched[:limit]
+        if phone_suffix is not None:
+            # Actor-attributed audit (§14A): search type + authorized result
+            # count only. The raw suffix never enters the audit snapshot.
+            audit(
+                uow.session,
+                actor=principal.actor,
+                action="admin.users_phone_search",
+                entity="user",
+                target=principal.actor,
+                now=request.app.state.clock.now(),
+                after={
+                    "search_type": "phone_suffix",
+                    "result_count": len(rows),
+                    "has_more": has_more,
+                },
+            )
         result = {
             "items": [
                 {
@@ -499,7 +531,8 @@ async def list_users(
                     "created_at": user.created_at.isoformat(),
                 }
                 for user, worker_name, employer_name in rows
-            ]
+            ],
+            "has_more": has_more,
         }
     return result
 
@@ -1042,11 +1075,19 @@ async def job_ledger(
 @router.get("/reports")
 async def list_reports(
     request: Request,
-    _principal: UsersRead,
+    principal: UsersRead,
     status: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict[str, Any]:
     async with UnitOfWork(request.app.state.sessionmaker) as uow:
+        # E-14 reporter privacy: the reporter identity is visible only to
+        # USERS_MODERATE holders; read-only triage roles see the report
+        # without it.
+        caller_role = await uow.session.scalar(
+            select(AdminUser.role).where(AdminUser.id == principal.actor)
+        )
+        caller_grants = ROLE_PERMISSIONS.get(str(caller_role or ""), frozenset())
+        reveal_reporter = USERS_MODERATE in caller_grants
         stmt = select(UserReport).order_by(UserReport.created_at.desc()).limit(limit)
         if status is not None:
             stmt = stmt.where(UserReport.status == status)
@@ -1055,11 +1096,12 @@ async def list_reports(
             "items": [
                 {
                     "id": str(r.id),
-                    "reporter_user_id": str(r.reporter_user_id),
+                    "reporter_user_id": str(r.reporter_user_id) if reveal_reporter else None,
                     "subject_user_id": str(r.subject_user_id),
                     "job_id": str(r.job_id) if r.job_id else None,
                     "assignment_id": str(r.assignment_id) if r.assignment_id else None,
                     "category": r.category,
+                    "urgent": r.urgent,
                     "status": r.status,
                     "reviewed_by": str(r.reviewed_by) if r.reviewed_by else None,
                     "reason": r.reason,
@@ -1254,7 +1296,7 @@ async def escalate_risk_flag(
 @router.get("/data-requests")
 async def list_data_requests(
     request: Request,
-    _principal: DataRequestsRead,
+    _principal: DataRequestsManage,
     status: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict[str, Any]:
@@ -1296,11 +1338,19 @@ async def update_data_request(
         if row is None:
             raise NotFound()
         before = row.status
+        if before != "requested":
+            # Concurrent/conflicting starts serialize on the row lock above:
+            # exactly one wins requested -> in_progress; a distinct second
+            # start (new idempotency key) conflicts instead of duplicating.
+            raise Conflict(
+                details={
+                    "reason": "data_request_not_startable",
+                    "current_status": before,
+                }
+            )
         row.status = body.status
         if body.notes is not None:
             row.notes = body.notes
-        if body.status in {"completed", "rejected"}:
-            row.completed_at = now
         audit(
             session,
             actor=principal.actor,
@@ -1395,8 +1445,10 @@ async def support_queue(
                         "id": str(r.id),
                         "status": r.status,
                         "created_at": r.created_at.isoformat(),
-                        "urgent": r.category.lower() in URGENT_CATEGORIES,
-                        "reporter_user_id": str(r.reporter_user_id),
+                        "urgent": r.urgent,
+                        "reporter_user_id": (
+                            str(r.reporter_user_id) if USERS_MODERATE in grants else None
+                        ),
                         "subject_user_id": str(r.subject_user_id),
                         "category": r.category,
                         "job_id": str(r.job_id) if r.job_id else None,

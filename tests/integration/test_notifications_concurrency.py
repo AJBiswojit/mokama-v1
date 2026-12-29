@@ -58,8 +58,10 @@ async def test_read_all_does_not_consume_notification_committed_after_update(
     let_read_all_commit = asyncio.Event()
     original = notification_repository.mark_all_read
 
-    async def paused_mark_all(session: Any, owner: uuid.UUID, read_at: Any) -> int:
-        count = await original(session, owner, read_at)
+    async def paused_mark_all(
+        session: Any, owner: uuid.UUID, read_at: Any, *, types: Any = None
+    ) -> int:
+        count = await original(session, owner, read_at, types=types)
         statement_done.set()
         await let_read_all_commit.wait()
         return count

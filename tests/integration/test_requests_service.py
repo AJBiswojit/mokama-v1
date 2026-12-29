@@ -1817,3 +1817,430 @@ async def test_a_second_active_assignment_for_one_listing_is_rejected(
                 {"j": job_id},
             )
     assert "uq_booking_assignments_active_job" in str(raised.value)
+
+
+# ---------------------------------------------------------------------------
+# Prompt 18: block creation terminates PENDING requests through the existing
+# Prompt 12 machinery (direction-aware edges, timer retirement, honest
+# outbox notices), serialized with simultaneous acceptance on real row locks.
+# ---------------------------------------------------------------------------
+
+
+async def _block_and_terminate(
+    sessionmaker: Any,
+    svc: RequestService,
+    *,
+    blocker_id: uuid.UUID,
+    subject_id: uuid.UUID,
+    now: Any,
+) -> int:
+    """Mirror the safety router: insert the block, terminate in the same tx."""
+    terminated = 0
+    async with UnitOfWork(sessionmaker) as uow:
+        uow.session.raw.add(
+            UserBlock(blocker_user_id=blocker_id, subject_user_id=subject_id, blocked_at=now)
+        )
+        await uow.session.flush()
+        terminated = await svc.terminate_pending_between(
+            uow.session, blocker_id=blocker_id, subject_id=subject_id, now=now
+        )
+    return terminated
+
+
+async def _expire_action(sessionmaker: Any, request_id: uuid.UUID) -> ScheduledAction:
+    action: ScheduledAction
+    async with UnitOfWork(sessionmaker) as uow:
+        action = (
+            await uow.session.execute(
+                select(ScheduledAction).where(
+                    ScheduledAction.action_type == REQUEST_EXPIRE,
+                    ScheduledAction.entity_id == request_id,
+                )
+            )
+        ).scalar_one()
+    return action
+
+
+async def _outbox_for(sessionmaker: Any, event_key: str) -> list[OutboxEvent]:
+    events: list[OutboxEvent] = []
+    async with UnitOfWork(sessionmaker) as uow:
+        events = list(
+            (
+                await uow.session.execute(
+                    select(OutboxEvent).where(OutboxEvent.event_key == event_key)
+                )
+            ).scalars()
+        )
+    return events
+
+
+async def test_block_termination_withdraws_employer_owned_pending(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """Employer blocks the worker: the withdraw edge ends the live offer."""
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    now = frozen_clock.now()
+    employer, _ = await make_employer(sessionmaker, now=now, refs=refs)
+    worker, _ = await make_worker(sessionmaker, now=now, refs=refs)
+    job_id = await create_job(sessionmaker, employer_id=employer, refs=refs, clock=frozen_clock)
+    body = await send_request(
+        sessionmaker, employer_id=employer, job_id=job_id, worker_id=worker, clock=frozen_clock
+    )
+    request_id = uuid.UUID(body["request"]["id"])
+    svc = service_for(frozen_clock)
+
+    terminated = await _block_and_terminate(
+        sessionmaker, svc, blocker_id=employer, subject_id=worker, now=now
+    )
+    assert terminated == 1
+
+    async with UnitOfWork(sessionmaker) as uow:
+        job = (await uow.session.execute(select(Job).where(Job.id == job_id))).scalar_one()
+        request = (
+            await uow.session.execute(select(JobRequest).where(JobRequest.id == request_id))
+        ).scalar_one()
+    assert request.status == "WITHDRAWN"
+    assert request.responded_at is None  # a withdrawal is not a worker response
+    assert job.status == "OPEN"  # listing reopened by the existing close machinery
+    action = await _expire_action(sessionmaker, request_id)
+    assert action.status == "cancelled"
+    assert action.cancel_reason == "request_withdrawn_blocked"
+    outbox = await _outbox_for(sessionmaker, f"request.withdrawn:{request_id}")
+    assert len(outbox) == 1
+    assert outbox[0].payload["user_id"] == str(worker)
+
+
+async def test_block_termination_rejects_worker_owned_pending(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """Worker blocks the employer: the reject edge ends the live offer."""
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    now = frozen_clock.now()
+    employer, _ = await make_employer(sessionmaker, now=now, refs=refs)
+    worker, _ = await make_worker(sessionmaker, now=now, refs=refs)
+    job_id = await create_job(sessionmaker, employer_id=employer, refs=refs, clock=frozen_clock)
+    body = await send_request(
+        sessionmaker, employer_id=employer, job_id=job_id, worker_id=worker, clock=frozen_clock
+    )
+    request_id = uuid.UUID(body["request"]["id"])
+    svc = service_for(frozen_clock)
+
+    terminated = await _block_and_terminate(
+        sessionmaker, svc, blocker_id=worker, subject_id=employer, now=now
+    )
+    assert terminated == 1
+
+    async with UnitOfWork(sessionmaker) as uow:
+        job = (await uow.session.execute(select(Job).where(Job.id == job_id))).scalar_one()
+        request = (
+            await uow.session.execute(select(JobRequest).where(JobRequest.id == request_id))
+        ).scalar_one()
+        profile = (
+            await uow.session.execute(select(WorkerProfile).where(WorkerProfile.user_id == worker))
+        ).scalar_one()
+    assert request.status == "REJECTED"
+    assert request.responded_at is not None
+    assert request.response_seconds is not None and request.response_seconds >= 0
+    # Measured exactly like a manual reject: the answered-response average
+    # is recomputed from authoritative rows (0s here — same frozen instant).
+    assert profile.avg_response_seconds == 0
+    assert job.status == "OPEN"
+    action = await _expire_action(sessionmaker, request_id)
+    assert action.status == "cancelled"
+    assert action.cancel_reason == "request_rejected_blocked"
+    outbox = await _outbox_for(sessionmaker, f"request.rejected:{request_id}")
+    assert len(outbox) == 1
+    assert outbox[0].payload["user_id"] == str(employer)
+
+
+async def test_block_termination_expires_due_worker_owned_pending(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """Worker blocks the employer after the deadline: expire edge, no response."""
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    now = frozen_clock.now()
+    employer, _ = await make_employer(sessionmaker, now=now, refs=refs)
+    worker, _ = await make_worker(sessionmaker, now=now, refs=refs)
+    job_id = await create_job(sessionmaker, employer_id=employer, refs=refs, clock=frozen_clock)
+    body = await send_request(
+        sessionmaker, employer_id=employer, job_id=job_id, worker_id=worker, clock=frozen_clock
+    )
+    request_id = uuid.UUID(body["request"]["id"])
+    # The offer is past its deadline but its timer/handler has not run yet.
+    async with UnitOfWork(sessionmaker) as uow:
+        request = (
+            await uow.session.execute(select(JobRequest).where(JobRequest.id == request_id))
+        ).scalar_one()
+        request.expires_at = now - dt.timedelta(minutes=1)
+        await uow.session.flush()
+    svc = service_for(frozen_clock)
+
+    terminated = await _block_and_terminate(
+        sessionmaker, svc, blocker_id=worker, subject_id=employer, now=now
+    )
+    assert terminated == 1
+
+    async with UnitOfWork(sessionmaker) as uow:
+        request = (
+            await uow.session.execute(select(JobRequest).where(JobRequest.id == request_id))
+        ).scalar_one()
+    assert request.status == "EXPIRED"
+    assert request.responded_at is None  # silence past deadline is not a response
+    action = await _expire_action(sessionmaker, request_id)
+    assert action.status == "cancelled"
+    assert action.cancel_reason == "request_expired_blocked"
+    outbox = await _outbox_for(sessionmaker, f"request.expired:{request_id}")
+    assert len(outbox) == 1
+    assert outbox[0].payload["user_id"] == str(employer)
+
+
+async def test_block_termination_leaves_accepted_booking_untouched(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """A confirmed booking survives blocking whole: status, assignment, job."""
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    now = frozen_clock.now()
+    employer, _ = await make_employer(sessionmaker, now=now, refs=refs)
+    worker, worker_session = await make_worker(sessionmaker, now=now, refs=refs)
+    job_id = await create_job(sessionmaker, employer_id=employer, refs=refs, clock=frozen_clock)
+    body = await send_request(
+        sessionmaker, employer_id=employer, job_id=job_id, worker_id=worker, clock=frozen_clock
+    )
+    request_id = uuid.UUID(body["request"]["id"])
+    svc = service_for(frozen_clock)
+    async with UnitOfWork(sessionmaker) as uow:
+        await svc.accept(
+            uow.session, principal=Principal(worker, worker_session), request_id=request_id
+        )
+
+    terminated = await _block_and_terminate(
+        sessionmaker, svc, blocker_id=employer, subject_id=worker, now=now
+    )
+    assert terminated == 0
+
+    async with UnitOfWork(sessionmaker) as uow:
+        job = (await uow.session.execute(select(Job).where(Job.id == job_id))).scalar_one()
+        request = (
+            await uow.session.execute(select(JobRequest).where(JobRequest.id == request_id))
+        ).scalar_one()
+        assignments = (
+            (
+                await uow.session.execute(
+                    select(BookingAssignment).where(BookingAssignment.job_id == job_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert request.status == "ACCEPTED"
+    assert job.status == "BOOKED"
+    assert len(assignments) == 1
+    assert assignments[0].status == "booked"
+
+
+async def test_unblock_never_revives_a_block_terminated_request(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """Terminal states are immutable: removing the block changes nothing."""
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    now = frozen_clock.now()
+    employer, _ = await make_employer(sessionmaker, now=now, refs=refs)
+    worker, worker_session = await make_worker(sessionmaker, now=now, refs=refs)
+    job_id = await create_job(sessionmaker, employer_id=employer, refs=refs, clock=frozen_clock)
+    body = await send_request(
+        sessionmaker, employer_id=employer, job_id=job_id, worker_id=worker, clock=frozen_clock
+    )
+    request_id = uuid.UUID(body["request"]["id"])
+    svc = service_for(frozen_clock)
+    assert (
+        await _block_and_terminate(
+            sessionmaker, svc, blocker_id=employer, subject_id=worker, now=now
+        )
+        == 1
+    )
+
+    # Unblock (the safety router's removal shape), then try to resurrect.
+    async with UnitOfWork(sessionmaker) as uow:
+        block = (
+            await uow.session.execute(
+                select(UserBlock).where(
+                    UserBlock.blocker_user_id == employer,
+                    UserBlock.subject_user_id == worker,
+                    UserBlock.unblocked_at.is_(None),
+                )
+            )
+        ).scalar_one()
+        # DB created_at is real-clock; keep the coherence check honest.
+        block.unblocked_at = block.created_at + dt.timedelta(seconds=1)
+        await uow.session.flush()
+        assert (
+            await svc.terminate_pending_between(
+                uow.session, blocker_id=employer, subject_id=worker, now=now
+            )
+            == 0
+        )
+
+    with pytest.raises(InvalidStateTransition):
+        async with UnitOfWork(sessionmaker) as uow:
+            await svc.accept(
+                uow.session,
+                principal=Principal(worker, worker_session),
+                request_id=request_id,
+            )
+    async with UnitOfWork(sessionmaker) as uow:
+        request = (
+            await uow.session.execute(select(JobRequest).where(JobRequest.id == request_id))
+        ).scalar_one()
+    assert request.status == "WITHDRAWN"
+
+
+async def test_block_termination_waits_for_inflight_acceptance(
+    sessionmaker: Any, truncate_tables: None, frozen_clock: Any
+) -> None:
+    """Acceptance in flight wins the serialization race; the booking stands."""
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    now = frozen_clock.now()
+    employer, _ = await make_employer(sessionmaker, now=now, refs=refs)
+    worker, worker_session = await make_worker(sessionmaker, now=now, refs=refs)
+    job_id = await create_job(sessionmaker, employer_id=employer, refs=refs, clock=frozen_clock)
+    body = await send_request(
+        sessionmaker, employer_id=employer, job_id=job_id, worker_id=worker, clock=frozen_clock
+    )
+    request_id = uuid.UUID(body["request"]["id"])
+    svc = service_for(frozen_clock)
+
+    accept_holds_lock = asyncio.Event()
+    release_accept = asyncio.Event()
+
+    async def accepting_started() -> str:
+        async with UnitOfWork(sessionmaker) as uow:
+            await svc.accept(
+                uow.session,
+                principal=Principal(worker, worker_session),
+                request_id=request_id,
+            )
+            accept_holds_lock.set()
+            await asyncio.wait_for(release_accept.wait(), timeout=15)
+        return "accepted"
+
+    async def terminating() -> int:
+        return await _block_and_terminate(
+            sessionmaker, svc, blocker_id=employer, subject_id=worker, now=now
+        )
+
+    task_accept = asyncio.create_task(accepting_started())
+    task_terminate: asyncio.Task[int] | None = None
+    try:
+        await asyncio.wait_for(accept_holds_lock.wait(), timeout=15)
+        task_terminate = asyncio.create_task(terminating())
+        await _wait_for_lock_wait(sessionmaker)
+        assert not task_terminate.done(), "block termination must wait on the job lock"
+    finally:
+        release_accept.set()
+        assert await asyncio.wait_for(task_accept, timeout=15) == "accepted"
+
+    assert task_terminate is not None
+    # The acceptance committed first: nothing pending remains to terminate.
+    assert await asyncio.wait_for(task_terminate, timeout=15) == 0
+    async with UnitOfWork(sessionmaker) as uow:
+        request = (
+            await uow.session.execute(select(JobRequest).where(JobRequest.id == request_id))
+        ).scalar_one()
+        assignments = (
+            (
+                await uow.session.execute(
+                    select(BookingAssignment).where(BookingAssignment.job_id == job_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert request.status == "ACCEPTED"
+    assert len(assignments) == 1
+
+
+async def test_acceptance_waits_for_inflight_block_termination(
+    sessionmaker: Any,
+    truncate_tables: None,
+    frozen_clock: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Block termination in flight wins; the late acceptance is refused."""
+    await run_seed(sessionmaker)
+    refs = await reference_data(sessionmaker)
+    now = frozen_clock.now()
+    employer, _ = await make_employer(sessionmaker, now=now, refs=refs)
+    worker, worker_session = await make_worker(sessionmaker, now=now, refs=refs)
+    job_id = await create_job(sessionmaker, employer_id=employer, refs=refs, clock=frozen_clock)
+    body = await send_request(
+        sessionmaker, employer_id=employer, job_id=job_id, worker_id=worker, clock=frozen_clock
+    )
+    request_id = uuid.UUID(body["request"]["id"])
+    svc = service_for(frozen_clock)
+
+    terminate_holds_lock = asyncio.Event()
+    release_terminate = asyncio.Event()
+    pauses = 0
+    original_cancel = RequestService._cancel_expiry
+
+    async def paused_cancel(self: Any, session: Any, **kwargs: Any) -> None:
+        nonlocal pauses
+        pauses += 1
+        if pauses == 1:
+            terminate_holds_lock.set()
+            await asyncio.wait_for(release_terminate.wait(), timeout=15)
+        await original_cancel(self, session, **kwargs)
+
+    monkeypatch.setattr(RequestService, "_cancel_expiry", paused_cancel)
+
+    async def terminating() -> int:
+        return await _block_and_terminate(
+            sessionmaker, svc, blocker_id=employer, subject_id=worker, now=now
+        )
+
+    async def accepting() -> str:
+        try:
+            async with UnitOfWork(sessionmaker) as uow:
+                await svc.accept(
+                    uow.session,
+                    principal=Principal(worker, worker_session),
+                    request_id=request_id,
+                )
+            return "accepted"
+        except (RequestNotAvailableError, RequestConflict, InvalidStateTransition):
+            return "refused"
+
+    task_terminate = asyncio.create_task(terminating())
+    task_accept: asyncio.Task[str] | None = None
+    try:
+        await asyncio.wait_for(terminate_holds_lock.wait(), timeout=15)
+        task_accept = asyncio.create_task(accepting())
+        await _wait_for_lock_wait(sessionmaker)
+        assert not task_accept.done(), "acceptance must wait on the job lock"
+    finally:
+        release_terminate.set()
+        assert await asyncio.wait_for(task_terminate, timeout=15) == 1
+
+    assert task_accept is not None
+    assert await asyncio.wait_for(task_accept, timeout=15) == "refused"
+    async with UnitOfWork(sessionmaker) as uow:
+        request = (
+            await uow.session.execute(select(JobRequest).where(JobRequest.id == request_id))
+        ).scalar_one()
+        assignments = (
+            (
+                await uow.session.execute(
+                    select(BookingAssignment).where(BookingAssignment.job_id == job_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert request.status == "WITHDRAWN"
+    assert assignments == []

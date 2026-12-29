@@ -146,6 +146,11 @@ DEFAULT_POLICIES: dict[str, RateLimitPolicy] = {
     "login": RateLimitPolicy(
         name="login", limit=10, window_seconds=300, scope=client_ip, fail_closed=True
     ),
+    # Admin masked-phone-suffix search: a PII enumeration surface, so a tight
+    # per-admin budget, fail closed (see §14A in docs/PROGRESS.md).
+    "admin_phone_search": RateLimitPolicy(
+        name="admin_phone_search", limit=30, window_seconds=60, fail_closed=True
+    ),
     # Public read-only: allowed to degrade rather than take the product down.
     "public_read": RateLimitPolicy(
         name="public_read", limit=120, window_seconds=60, scope=client_ip, fail_closed=False

@@ -47,6 +47,7 @@ from app.db.models.trust_ops import (
     AISuggestion,
     AuditLog,
     DataRequest,
+    HonourEvent,
     OutboxEvent,
     RiskFlag,
     UserReport,
@@ -170,7 +171,19 @@ async def ops_env(
     app = create_app(settings, clock=frozen_clock)
     async with (
         app.router.lifespan_context(app),
-        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(
+                app=app,
+                client=(
+                    "10.77."
+                    + str(uuid.uuid4().int % 65536 // 256)
+                    + "."
+                    + str(uuid.uuid4().int % 256),
+                    12345,
+                ),
+            ),
+            base_url="http://test",
+        ) as client,
     ):
         yield OpsEnv(settings, frozen_clock, sessionmaker, client, app)
 
@@ -415,6 +428,55 @@ async def test_user_list_and_detail_are_masked_and_audited(ops_env: OpsEnv) -> N
         i["phone_masked"].endswith(phone[-4:]) and phone not in i["phone_masked"] for i in items
     )
 
+    # §14A: exactly four numeric digits; fewer/more/wildcards/non-digits refused.
+    for bad_suffix in ("123", "12345", "12%4", "12_4", "abcd", "12 34"):
+        refused = await ops_env.client.get(
+            f"/api/v1/admin/users?phone_suffix={bad_suffix}", headers=support
+        )
+        assert refused.status_code == 422, (bad_suffix, refused.text)
+
+    # §14A: the search is actor-attributed but the raw suffix never reaches the
+    # audit trail (only the search type and the result count are recorded).
+    search_audits = await _all(
+        ops_env.sessions, select(AuditLog).where(AuditLog.action == "admin.users_phone_search")
+    )
+    assert len(search_audits) == 1
+    snapshot = search_audits[0].after or {}
+    assert snapshot["search_type"] == "phone_suffix"
+    assert snapshot["result_count"] == len(items)
+    assert phone[-4:] not in repr(snapshot)
+    assert phone not in repr(snapshot)
+
+    # §14A: bounded pagination exposes has_more without leaking the suffix.
+    paged = await ops_env.client.get(
+        f"/api/v1/admin/users?phone_suffix={phone[-4:]}&limit=1", headers=support
+    )
+    assert paged.status_code == 200, paged.text
+    assert "has_more" in paged.json()
+
+
+async def test_phone_suffix_search_rate_limited_per_admin(ops_env: OpsEnv) -> None:
+    """§14A: suffix search is centrally rate-limited per administrator
+    (30/minute, fail closed); ordinary administrators are otherwise refused
+    the endpoint entirely."""
+    target_id, _h = await ops_env.user()
+    _s, support = await ops_env.admin("support")
+    async with UnitOfWork(ops_env.sessions) as uow:
+        phone = await uow.session.scalar(select(User.phone_e164).where(User.id == target_id))
+    suffix = phone[-4:]
+    for _ in range(30):
+        ok = await ops_env.client.get(f"/api/v1/admin/users?phone_suffix={suffix}", headers=support)
+        assert ok.status_code == 200, ok.text
+    limited = await ops_env.client.get(
+        f"/api/v1/admin/users?phone_suffix={suffix}", headers=support
+    )
+    assert limited.status_code == 429, limited.text
+    assert limited.json()["error"]["details"]["policy"] == "admin_phone_search"
+    # A different administrator has an independent budget.
+    _s2, support2 = await ops_env.admin("support")
+    fresh = await ops_env.client.get(f"/api/v1/admin/users?phone_suffix={suffix}", headers=support2)
+    assert fresh.status_code == 200, fresh.text
+
     detail = await ops_env.client.get(f"/api/v1/admin/users/{target_id}", headers=support)
     assert detail.status_code == 200, detail.text
     payload = detail.json()
@@ -646,7 +708,7 @@ async def _hourly_booked(ops_env: OpsEnv, **kwargs: Any) -> dict[str, Any]:
 
 
 async def test_force_close_mandatory_example_policy_and_refund_all_refusal(
-    ops_env: OpsEnv,
+    ops_env: OpsEnv, tmp_path: Any
 ) -> None:
     """Gate §2 mandatory example over an 80_000 hourly capture: 10_000
     earned, 20_000 late guarantee (25%), 60_000 refundable under policy;
@@ -667,6 +729,82 @@ async def test_force_close_mandatory_example_policy_and_refund_all_refusal(
     for o in ops:
         by_kind[o.kind] = by_kind.get(o.kind, 0) + int(o.requested_amount_paise)
     assert by_kind == {"RELEASE": 20_000, "REFUND": 60_000}
+
+    # Final mock confirmation (Prompt 18 item 4B): publish -> submit ->
+    # provider-settled events -> publish. Only now may money move.
+    from tests.integration.test_disputes import _confirm_all
+    from tests.integration.test_escrow_lifecycle import settings_for
+
+    confirm_settings = settings_for(ops_env.settings, tmp_path)
+    await _confirm_all(ops_env.sessions, confirm_settings, ops_env.clock)
+    confirmed_ops = await _operations(ops_env, booking["tranches"])
+    # Earned wages and the guarantee top-up settle as separate RELEASE
+    # legs (10_000 + 10_000 = the 20_000 protected entitlement).
+    assert sorted((o.kind, int(o.requested_amount_paise), o.status) for o in confirmed_ops) == [
+        ("REFUND", 60_000, "CONFIRMED"),
+        ("RELEASE", 10_000, "CONFIRMED"),
+        ("RELEASE", 10_000, "CONFIRMED"),
+    ]
+
+    # Principal 80_000 settles exactly: 20_000 worker entitlement (10_000
+    # earned topped up to the 20_000 protected guarantee) released,
+    # 60_000 refunded to the employer, escrow netting to zero.
+    tranche_id = booking["tranches"][0]
+    entries = await _all(
+        ops_env.sessions,
+        select(LedgerEntry).where(LedgerEntry.tranche_id == tranche_id),
+    )
+    credit_totals: dict[str, int] = {}
+    debit_totals: dict[str, int] = {}
+    groups: dict[uuid.UUID, tuple[int, int]] = {}
+    for entry in entries:
+        if entry.direction == "credit":
+            credit_totals[entry.account] = credit_totals.get(entry.account, 0) + int(
+                entry.amount_paise
+            )
+        else:
+            debit_totals[entry.account] = debit_totals.get(entry.account, 0) + int(
+                entry.amount_paise
+            )
+        debit_total, credit_total = groups.get(entry.entry_group_id, (0, 0))
+        if entry.direction == "debit":
+            debit_total += int(entry.amount_paise)
+        else:
+            credit_total += int(entry.amount_paise)
+        groups[entry.entry_group_id] = (debit_total, credit_total)
+    # The seeded capture is rows-only (no capture ledger group in this
+    # fixture), so the principal is evidenced by the tranche/capture rows;
+    # the release and refund groups then carry the full 80_000 out of escrow.
+    tranche = await _first(
+        ops_env.sessions,
+        select(EscrowTranche.amount_paise).where(EscrowTranche.id == tranche_id),
+    )
+    assert tranche[0] == 80_000
+    assert debit_totals["ESCROW_HELD"] == 80_000  # 20_000 released + 60_000 refunded out
+    assert credit_totals["WORKER_PAYABLE"] == 20_000  # worker entitlement settled
+    assert credit_totals["EMPLOYER_REFUNDED"] == 60_000  # employer refund settled
+    assert groups and all(d == c for d, c in groups.values())  # balanced groups
+
+    # Force-close attributes no Honour consequence to either party.
+    honour_events = await _all(
+        ops_env.sessions,
+        select(HonourEvent).where(HonourEvent.assignment_id == booking["assignment"]),
+    )
+    assert honour_events == []
+
+    # Re-confirmation is inert: no duplicate release or refund posting.
+    await _confirm_all(ops_env.sessions, confirm_settings, ops_env.clock)
+    entries_after = await _all(
+        ops_env.sessions,
+        select(LedgerEntry).where(LedgerEntry.tranche_id == tranche_id),
+    )
+    assert len(entries_after) == len(entries)
+    ops_after = await _operations(ops_env, booking["tranches"])
+    assert sorted((o.kind, int(o.requested_amount_paise)) for o in ops_after) == [
+        ("REFUND", 60_000),
+        ("RELEASE", 10_000),
+        ("RELEASE", 10_000),
+    ]
 
     booking2 = await _hourly_booked(ops_env, rate=20_000, payable_minutes=30, max_minutes=240)
     refused = await ops_env.client.post(
@@ -886,7 +1024,7 @@ async def test_safety_blocks_reports_and_urgent_alert(ops_env: OpsEnv) -> None:
 
     report = await ops_env.client.post(
         "/api/v1/reports",
-        headers=headers_a,
+        headers=idem(headers_a),
         json={"subject_user_id": str(user_b), "category": "unsafe_workplace", "reason": "no shade"},
     )
     assert report.status_code == 201, report.text
@@ -932,8 +1070,8 @@ async def test_suspended_user_reports_but_cannot_mutate_marketplace(ops_env: Ops
     # Restricted path: reporting still works for a suspended account.
     report = await ops_env.client.post(
         "/api/v1/reports",
-        headers=headers_a,
-        json={"subject_user_id": str(user_b), "category": "non_payment"},
+        headers=idem(headers_a),
+        json={"subject_user_id": str(user_b), "category": "fraud"},
     )
     assert report.status_code == 201, report.text
     # Full Current path: marketplace mutation is refused (401 invalid credentials).
@@ -1083,7 +1221,10 @@ async def test_risk_flag_review_escalate_and_separate_suspension(ops_env: OpsEnv
     )
 
 
-async def test_data_requests_queue_super_admin_update(ops_env: OpsEnv) -> None:
+async def test_data_requests_queue_super_admin_start_processing(ops_env: OpsEnv) -> None:
+    """§14C: the queue is super_admin-only; the only transition is
+    start-processing (requested -> in_progress); completion/deletion remain
+    Prompt 20's territory and are refused here."""
     user_id, _h = await ops_env.user()
     async with UnitOfWork(ops_env.sessions) as uow:
         row = DataRequest(user_id=user_id, request_type="export", status="requested")
@@ -1092,16 +1233,74 @@ async def test_data_requests_queue_super_admin_update(ops_env: OpsEnv) -> None:
         request_id = row.id
     _s, support = await ops_env.admin("support")
     _sa, super_admin = await ops_env.admin("super_admin")
+
+    # Support triage cannot read the queue at all (super_admin-only, §14C).
     listing = await ops_env.client.get("/api/v1/admin/data-requests", headers=support)
-    assert listing.status_code == 200
+    assert listing.status_code == 403, listing.text
+
+    listing = await ops_env.client.get("/api/v1/admin/data-requests", headers=super_admin)
+    assert listing.status_code == 200, listing.text
     assert any(r["id"] == str(request_id) for r in listing.json()["items"])
-    updated = await ops_env.client.post(
+
+    # Completion / rejection tokens are not part of the contract yet.
+    for target in ("completed", "rejected"):
+        refused = await ops_env.client.post(
+            f"/api/v1/admin/data-requests/{request_id}/update",
+            headers=idem(super_admin),
+            json={"status": target},
+        )
+        assert refused.status_code == 422, (target, refused.text)
+
+    # Start processing: requested -> in_progress, audited, no completion stamp.
+    start_headers = idem(super_admin)
+    started = await ops_env.client.post(
+        f"/api/v1/admin/data-requests/{request_id}/update",
+        headers=start_headers,
+        json={"status": "in_progress", "notes": "triage started"},
+    )
+    assert started.status_code == 200, started.text
+    payload = started.json()
+    assert payload["status"] == "in_progress"
+    assert payload["completed_at"] is None
+    audits = await _all(
+        ops_env.sessions,
+        select(AuditLog).where(
+            AuditLog.action == "admin.data_request_updated",
+            AuditLog.entity_id == request_id,
+        ),
+    )
+    assert len(audits) == 1
+
+    # Idempotent replay returns the same result without a second audit row.
+    replay = await ops_env.client.post(
+        f"/api/v1/admin/data-requests/{request_id}/update",
+        headers=start_headers,
+        json={"status": "in_progress", "notes": "triage started"},
+    )
+    assert replay.status_code == 200, replay.text
+    audits_after = await _all(
+        ops_env.sessions,
+        select(AuditLog).where(
+            AuditLog.action == "admin.data_request_updated",
+            AuditLog.entity_id == request_id,
+        ),
+    )
+    assert len(audits_after) == 1
+
+    # A second, distinct start on an in_progress request conflicts safely.
+    second = await ops_env.client.post(
         f"/api/v1/admin/data-requests/{request_id}/update",
         headers=idem(super_admin),
-        json={"status": "completed", "notes": "export_delivered"},
+        json={"status": "in_progress"},
     )
-    assert updated.status_code == 200, updated.text
-    assert updated.json()["completed_at"] is not None
+    assert second.status_code == 409, second.text
+    assert second.json()["error"]["details"]["reason"] == "data_request_not_startable"
+
+    # The finished state is still untouched: row exists, nothing deleted.
+    still = await _scalar(
+        ops_env.sessions, select(DataRequest.status).where(DataRequest.id == request_id)
+    )
+    assert still == "in_progress"
 
 
 async def test_audit_log_viewer_and_csv_export(ops_env: OpsEnv) -> None:
@@ -1685,35 +1884,77 @@ async def _urgent_alerts_for(ops_env: OpsEnv, report_id: uuid.UUID) -> list[Any]
 
 
 async def test_safety_urgent_categories_route_immediately(ops_env: OpsEnv) -> None:
+    """E-14: mandatory-urgent categories always route immediately; the client
+    cannot downgrade them; harassment escalates only on immediate danger."""
     reporter_id, reporter = await ops_env.user()
 
-    urgent_subject_id, _urgent_headers = await ops_env.user()
-    urgent = await ops_env.client.post(
+    # violence: always urgent, even when the client says no danger.
+    violence_subject_id, _vh = await ops_env.user()
+    violence = await ops_env.client.post(
         "/api/v1/reports",
-        headers=reporter,
-        json={"subject_user_id": str(urgent_subject_id), "category": "safety_urgent"},
+        headers=idem(reporter),
+        json={
+            "subject_user_id": str(violence_subject_id),
+            "category": "violence",
+            "immediate_danger": False,
+        },
     )
-    assert urgent.status_code == 201, urgent.text
-    alerts = await _urgent_alerts_for(ops_env, uuid.UUID(urgent.json()["id"]))
+    assert violence.status_code == 201, violence.text
+    assert violence.json()["urgent"] is True
+    alerts = await _urgent_alerts_for(ops_env, uuid.UUID(violence.json()["id"]))
     assert len(alerts) == 1
-    assert alerts[0].entity_id == urgent_subject_id
+    assert alerts[0].entity_id == violence_subject_id
 
+    # unsafe_workplace: always urgent (case-insensitive catalogue match).
     loud_subject_id, _loud_headers = await ops_env.user()
     loud = await ops_env.client.post(
         "/api/v1/reports",
-        headers=reporter,
+        headers=idem(reporter),
         json={"subject_user_id": str(loud_subject_id), "category": "UNSAFE_WORKPLACE"},
     )
     assert loud.status_code == 201, loud.text
+    assert loud.json()["urgent"] is True
+    assert loud.json()["category"] == "unsafe_workplace"
     assert len(await _urgent_alerts_for(ops_env, uuid.UUID(loud.json()["id"]))) == 1
+
+    # A client-supplied urgency field is not part of the contract (extra=forbid):
+    # downgrading a mandatory category is refused, never silently honored.
+    downgrade_subject_id, _dh = await ops_env.user()
+    downgrade = await ops_env.client.post(
+        "/api/v1/reports",
+        headers=idem(reporter),
+        json={
+            "subject_user_id": str(downgrade_subject_id),
+            "category": "unsafe_workplace",
+            "urgent": False,
+        },
+    )
+    assert downgrade.status_code == 422, downgrade.text
+    assert await _urgent_alerts_for(ops_env, downgrade_subject_id) == []
+
+    # harassment + immediate danger escalates; without it stays ordinary.
+    danger_subject_id, _dang_h = await ops_env.user()
+    danger = await ops_env.client.post(
+        "/api/v1/reports",
+        headers=idem(reporter),
+        json={
+            "subject_user_id": str(danger_subject_id),
+            "category": "harassment",
+            "immediate_danger": True,
+        },
+    )
+    assert danger.status_code == 201, danger.text
+    assert danger.json()["urgent"] is True
+    assert len(await _urgent_alerts_for(ops_env, uuid.UUID(danger.json()["id"]))) == 1
 
     calm_subject_id, _calm_headers = await ops_env.user()
     calm = await ops_env.client.post(
         "/api/v1/reports",
-        headers=reporter,
-        json={"subject_user_id": str(calm_subject_id), "category": "fraud"},
+        headers=idem(reporter),
+        json={"subject_user_id": str(calm_subject_id), "category": "harassment"},
     )
     assert calm.status_code == 201, calm.text
+    assert calm.json()["urgent"] is False
     assert await _urgent_alerts_for(ops_env, uuid.UUID(calm.json()["id"])) == []
     calm_row = await _first(
         ops_env.sessions,
@@ -1721,13 +1962,251 @@ async def test_safety_urgent_categories_route_immediately(ops_env: OpsEnv) -> No
     )
     assert calm_row[0] == "open"
 
+    # fraud stays ordinary: accepted, no urgent alert.
+    fraud_subject_id, _fh = await ops_env.user()
+    fraud = await ops_env.client.post(
+        "/api/v1/reports",
+        headers=idem(reporter),
+        json={"subject_user_id": str(fraud_subject_id), "category": "fraud"},
+    )
+    assert fraud.status_code == 201, fraud.text
+    assert fraud.json()["urgent"] is False
+    assert await _urgent_alerts_for(ops_env, uuid.UUID(fraud.json()["id"])) == []
+
     self_report = await ops_env.client.post(
         "/api/v1/reports",
-        headers=reporter,
+        headers=idem(reporter),
         json={"subject_user_id": str(reporter_id), "category": "fraud"},
     )
     assert self_report.status_code == 409, self_report.text
     assert self_report.json()["error"]["details"]["reason"] == "cannot_report_self"
+
+
+async def _post_report(
+    ops_env: OpsEnv, reporter: dict[str, str], subject_id: uuid.UUID, **extra: Any
+) -> Any:
+    body: dict[str, Any] = {"subject_user_id": str(subject_id), "category": "fraud"}
+    body.update(extra)
+    return await ops_env.client.post("/api/v1/reports", headers=idem(reporter), json=body)
+
+
+async def test_safety_catalogue_and_evidence_note_boundaries(ops_env: OpsEnv) -> None:
+    """E-14 evidence 1-3: every catalogue category accepted; unknown values
+    refused with the standard envelope; the evidence note caps at 2000 chars."""
+    _reporter_id, reporter = await ops_env.user()
+    for category in ("unsafe_workplace", "harassment", "violence", "wage_theft", "fraud", "other"):
+        subject_id, _h = await ops_env.user()
+        resp = await _post_report(ops_env, reporter, subject_id, category=category)
+        assert resp.status_code == 201, (category, resp.text)
+        assert resp.json()["category"] == category
+
+    subject_id, _h = await ops_env.user()
+    for bogus in ("safety_urgent", "non_payment", "unsafe-workplace", ".*", "x" * 65):
+        refused = await _post_report(ops_env, reporter, subject_id, category=bogus)
+        assert refused.status_code == 422, (bogus, refused.text)
+        assert refused.json()["error"]["code"] == "VALIDATION_FAILED"
+
+    note_subject_id, _nh = await ops_env.user()
+    at_limit = await _post_report(
+        ops_env, reporter, note_subject_id, category="other", reason="n" * 2000
+    )
+    assert at_limit.status_code == 201, at_limit.text
+    over_subject_id, _oh = await ops_env.user()
+    over = await _post_report(
+        ops_env, reporter, over_subject_id, category="other", reason="n" * 2001
+    )
+    assert over.status_code == 422, over.text
+    assert over.json()["error"]["code"] == "VALIDATION_FAILED"
+
+
+async def test_safety_ordinary_quota_tenth_eleventh_and_urgent_bypass(
+    ops_env: OpsEnv,
+) -> None:
+    """E-14 evidence 4, 5, 10: the tenth ordinary report succeeds, the
+    eleventh is refused with retry information, and urgent reports remain
+    available after ordinary exhaustion."""
+    _reporter_id, reporter = await ops_env.user()
+    for _ in range(10):
+        subject_id, _h = await ops_env.user()
+        resp = await _post_report(ops_env, reporter, subject_id)
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["urgent"] is False
+
+    exhausted_subject_id, _eh = await ops_env.user()
+    eleventh = await _post_report(ops_env, reporter, exhausted_subject_id)
+    assert eleventh.status_code == 429, eleventh.text
+    error = eleventh.json()["error"]
+    assert error["code"] == "RATE_LIMITED"
+    assert error["details"]["reason"] == "ordinary_report_daily_quota_exhausted"
+    assert error["details"]["limit"] == 10
+    assert error["details"]["scope"] == "account"
+    assert error["details"]["retry_after_seconds"] >= 1
+    assert int(eleventh.headers["retry-after"]) >= 1
+
+    # Urgent reporting is never quota-refused.
+    violence_subject_id, _vh = await ops_env.user()
+    violence = await _post_report(ops_env, reporter, violence_subject_id, category="violence")
+    assert violence.status_code == 201, violence.text
+    assert violence.json()["urgent"] is True
+    assert len(await _urgent_alerts_for(ops_env, uuid.UUID(violence.json()["id"]))) == 1
+
+    danger_subject_id, _dh = await ops_env.user()
+    danger = await _post_report(
+        ops_env,
+        reporter,
+        danger_subject_id,
+        category="harassment",
+        immediate_danger=True,
+    )
+    assert danger.status_code == 201, danger.text
+    assert danger.json()["urgent"] is True
+
+    # Non-danger harassment is ordinary and still refused after exhaustion.
+    calm_subject_id, _ch = await ops_env.user()
+    calm = await _post_report(ops_env, reporter, calm_subject_id, category="harassment")
+    assert calm.status_code == 429, calm.text
+
+    # Invalid and self submissions consumed no quota (validation precedes the
+    # counter): a fresh reporter still gets the full ten after abuse attempts.
+    _r2, reporter2 = await ops_env.user()
+    bogus_subject_id, _bh = await ops_env.user()
+    for _ in range(3):
+        refused = await _post_report(ops_env, reporter2, bogus_subject_id, category="bogus")
+        assert refused.status_code == 422
+    for _ in range(10):
+        subject_id, _h = await ops_env.user()
+        resp = await _post_report(ops_env, reporter2, subject_id)
+        assert resp.status_code == 201, resp.text
+
+
+async def test_safety_quota_ist_rollover_and_dual_role_account(ops_env: OpsEnv) -> None:
+    """E-14 evidence 6, 9: quota is per account (not per role) per Asia/Kolkata
+    calendar day, and the IST midnight rollover restores it exactly."""
+    # 23:59 IST == 18:29 UTC.
+    ops_env.clock.set(dt.datetime(2026, 12, 20, 18, 29, tzinfo=dt.UTC))
+    _reporter_id, reporter = await ops_env.user(roles=("worker", "employer"))
+    for _ in range(10):
+        subject_id, _h = await ops_env.user()
+        resp = await _post_report(ops_env, reporter, subject_id)
+        assert resp.status_code == 201, resp.text
+    dual_subject_id, _dh = await ops_env.user()
+    eleventh = await _post_report(ops_env, reporter, dual_subject_id)
+    assert eleventh.status_code == 429, eleventh.text
+    # At 23:59 IST the retry hint is about a minute (never zero, never a day).
+    retry_after = int(eleventh.json()["error"]["details"]["retry_after_seconds"])
+    assert 1 <= retry_after <= 120, retry_after
+    assert eleventh.json()["error"]["details"]["day"] == "2026-12-20"
+
+    # Cross IST midnight (00:01 IST == 18:31 UTC): the same account, with both
+    # roles, gets a fresh ten — not twenty, and not zero.
+    ops_env.clock.set(dt.datetime(2026, 12, 20, 18, 31, tzinfo=dt.UTC))
+    restored_subject_id, _rh = await ops_env.user()
+    restored = await _post_report(ops_env, reporter, restored_subject_id)
+    assert restored.status_code == 201, restored.text
+
+
+async def test_safety_quota_concurrent_and_idempotent_replay(ops_env: OpsEnv) -> None:
+    """E-14 evidence 7, 8, 12: concurrent ordinary submissions cannot exceed
+    10; an idempotent replay consumes no quota; distinct incidents against
+    the same subject/category remain reportable."""
+    import asyncio as _asyncio
+
+    _reporter_id, reporter = await ops_env.user()
+    subjects = [(await ops_env.user())[0] for _ in range(13)]
+
+    async def submit(subject_id: uuid.UUID) -> Any:
+        return await _post_report(ops_env, reporter, subject_id)
+
+    results = await _asyncio.gather(*(submit(s) for s in subjects))
+    accepted = [r for r in results if r.status_code == 201]
+    refused = [r for r in results if r.status_code == 429]
+    assert len(accepted) == 10, [r.status_code for r in results]
+    assert len(refused) == 3
+    assert len({r.json()["id"] for r in accepted}) == 10
+
+    # Idempotent replay: same key + identical body returns the stored result
+    # and consumes nothing (the reporter is already at the cap here, so a
+    # re-execution would 429 — a 201 with the same id proves pure replay).
+    _r2, reporter2 = await ops_env.user()
+    first_subject_id, _fh = await ops_env.user()
+    keyed_headers = idem(reporter2)
+    first = await ops_env.client.post(
+        "/api/v1/reports",
+        headers=keyed_headers,
+        json={"subject_user_id": str(first_subject_id), "category": "fraud"},
+    )
+    assert first.status_code == 201, first.text
+    replay = await ops_env.client.post(
+        "/api/v1/reports",
+        headers=keyed_headers,
+        json={"subject_user_id": str(first_subject_id), "category": "fraud"},
+    )
+    assert replay.status_code == 201, replay.text
+    assert replay.json()["id"] == first.json()["id"]
+
+    # Nine further distinct incidents fill the day exactly (replay was free),
+    # including repeat reports about the SAME subject (no duplicate window).
+    for _ in range(8):
+        subject_id, _h = await ops_env.user()
+        resp = await _post_report(ops_env, reporter2, subject_id)
+        assert resp.status_code == 201, resp.text
+    repeat = await _post_report(ops_env, reporter2, first_subject_id)
+    assert repeat.status_code == 201, repeat.text
+    assert repeat.json()["id"] != first.json()["id"]
+    exhausted_subject_id, _eh = await ops_env.user()
+    overflow = await _post_report(ops_env, reporter2, exhausted_subject_id)
+    assert overflow.status_code == 429, overflow.text
+
+
+async def test_safety_urgent_visibility_and_reporter_privacy(ops_env: OpsEnv) -> None:
+    """E-14 evidence 13, 14: accepted urgent reports are immediately visible
+    in the authorized support queues; reporter identity is reserved to
+    USERS_MODERATE holders; blocking stays available after quota exhaustion."""
+    reporter_id, reporter = await ops_env.user()
+    subject_id, _sh = await ops_env.user()
+    urgent = await _post_report(ops_env, reporter, subject_id, category="violence")
+    assert urgent.status_code == 201, urgent.text
+    report_id = urgent.json()["id"]
+
+    _sup, support = await ops_env.admin("support")
+    _mod, moderator = await ops_env.admin("moderator")
+
+    support_view = await ops_env.client.get(
+        "/api/v1/admin/support-queue?kind=safety_report", headers=support
+    )
+    assert support_view.status_code == 200, support_view.text
+    item = next(i for i in support_view.json()["items"] if i["id"] == report_id)
+    assert item["urgent"] is True
+    assert item["reporter_user_id"] is None  # privacy: support triage is masked
+
+    moderator_view = await ops_env.client.get(
+        "/api/v1/admin/support-queue?kind=safety_report", headers=moderator
+    )
+    mod_item = next(i for i in moderator_view.json()["items"] if i["id"] == report_id)
+    assert mod_item["reporter_user_id"] == str(reporter_id)
+
+    reports_support = await ops_env.client.get("/api/v1/admin/reports?status=open", headers=support)
+    listed = next(r for r in reports_support.json()["items"] if r["id"] == report_id)
+    assert listed["reporter_user_id"] is None
+    assert listed["urgent"] is True
+    reports_mod = await ops_env.client.get("/api/v1/admin/reports?status=open", headers=moderator)
+    listed_mod = next(r for r in reports_mod.json()["items"] if r["id"] == report_id)
+    assert listed_mod["reporter_user_id"] == str(reporter_id)
+
+    # The reporter sees their own report identity in their own list.
+    mine = await ops_env.client.get("/api/v1/me/reports", headers=reporter)
+    mine_item = next(r for r in mine.json()["items"] if r["id"] == report_id)
+    assert mine_item["reporter_user_id"] == str(reporter_id)
+    assert mine_item["urgent"] is True
+
+    # Exhaust the ordinary quota; blocking remains available (no block quota).
+    _r2, reporter2 = await ops_env.user()
+    for _ in range(10):
+        other_subject_id, _oh = await ops_env.user()
+        assert (await _post_report(ops_env, reporter2, other_subject_id)).status_code == 201
+    block_target_id, _bh = await ops_env.user()
+    blocked = await ops_env.client.post(f"/api/v1/me/blocks/{block_target_id}", headers=reporter2)
+    assert blocked.status_code == 201, blocked.text
 
 
 # ---------------------------------------------------------------------------
@@ -1740,14 +2219,14 @@ async def _seed_support_queue(ops_env: OpsEnv) -> dict[str, Any]:
     urgent_subject_id, _h1 = await ops_env.user()
     urgent = await ops_env.client.post(
         "/api/v1/reports",
-        headers=reporter,
+        headers=idem(reporter),
         json={"subject_user_id": str(urgent_subject_id), "category": "unsafe_workplace"},
     )
     assert urgent.status_code == 201, urgent.text
     calm_subject_id, _h2 = await ops_env.user()
     calm = await ops_env.client.post(
         "/api/v1/reports",
-        headers=reporter,
+        headers=idem(reporter),
         json={"subject_user_id": str(calm_subject_id), "category": "fraud"},
     )
     assert calm.status_code == 201, calm.text
@@ -1799,26 +2278,35 @@ async def test_support_queue_merges_kinds_urgent_first(ops_env: OpsEnv) -> None:
     resp = await ops_env.client.get("/api/v1/admin/support-queue", headers=moderator)
     assert resp.status_code == 200, resp.text
     payload = resp.json()
+    # §14C: the data_request kind is super_admin-only now, so the moderator
+    # queue neither counts nor lists it (super_admin view asserted below).
     assert payload["counts"] == {
         "safety_report": 2,
         "dispute": 1,
-        "data_request": 1,
         "honour_appeal": 1,
         "risk_flag": 1,
     }
-    assert payload["total"] == 6
+    assert payload["total"] == 5
     items = payload["items"]
-    assert len(items) == 6
+    assert len(items) == 5
     # Urgent workplace report leads the queue regardless of insertion order.
     assert items[0]["kind"] == "safety_report" and items[0]["urgent"] is True
     assert items[0]["id"] == seeded["urgent_report"]
     by_kind = {i["kind"]: i for i in items if i["kind"] != "safety_report"}
     assert by_kind["dispute"]["id"] == seeded["dispute"]
-    assert by_kind["data_request"]["id"] == seeded["data_request"]
     assert by_kind["honour_appeal"]["id"] == seeded["appeal"]
     assert by_kind["risk_flag"]["flag_type"] == "rapid_cancellations"
     calm = next(i for i in items if i["id"] == seeded["calm_report"])
     assert calm["kind"] == "safety_report" and calm["urgent"] is False
+
+    _sa, super_admin = await ops_env.admin("super_admin")
+    admin_view = await ops_env.client.get("/api/v1/admin/support-queue", headers=super_admin)
+    assert admin_view.status_code == 200, admin_view.text
+    admin_payload = admin_view.json()
+    assert admin_payload["counts"]["data_request"] == 1
+    assert admin_payload["total"] == 6
+    data_item = next(i for i in admin_payload["items"] if i["kind"] == "data_request")
+    assert data_item["id"] == seeded["data_request"]
 
 
 async def test_support_queue_kind_filter_and_role_visibility(ops_env: OpsEnv) -> None:
@@ -2281,3 +2769,129 @@ async def test_appeal_timer_reconciliation_dry_run_and_cursor(ops_env: OpsEnv) -
         ),
     )
     assert len(actions) == 2
+
+
+# ---------------------------------------------------------------------------
+# Prompt 18: HTTP block creation terminates PENDING requests in the same
+# transaction (wiring proof; lifecycle/serialization evidence lives in
+# test_requests_service.py).
+# ---------------------------------------------------------------------------
+
+
+async def _seed_pending_pair(
+    ops_env: OpsEnv,
+    *,
+    employer_id: uuid.UUID,
+    worker_id: uuid.UUID,
+    now: dt.datetime,
+) -> tuple[uuid.UUID, uuid.UUID]:
+    """One REQUEST_PENDING job, one PENDING request, one live expiry timer."""
+    from app.db.models.jobs import JobRequest
+    from app.db.models.trust_ops import ScheduledAction
+
+    job_id = uuid.uuid4()
+    request_id = uuid.uuid4()
+    await add_job(ops_env.sessions, job_id=job_id, employer_id=employer_id)
+    async with UnitOfWork(ops_env.sessions) as uow:
+        job = (await uow.session.execute(select(Job).where(Job.id == job_id))).scalar_one()
+        job.status = "REQUEST_PENDING"
+        job.created_at = now
+        expires_at = now + dt.timedelta(hours=5)
+        uow.session.raw.add(
+            JobRequest(
+                id=request_id,
+                job_id=job_id,
+                worker_id=worker_id,
+                employer_id=employer_id,
+                sent_at=now - dt.timedelta(hours=1),
+                expires_at=expires_at,
+                status="PENDING",
+                source="employer_search",
+            )
+        )
+        uow.session.raw.add(
+            ScheduledAction(
+                action_type="REQUEST_EXPIRE",
+                entity_type="job_request",
+                entity_id=request_id,
+                logical_key=f"request-expire:{request_id}",
+                run_at=expires_at,
+                original_run_at=expires_at,
+                payload={"request_id": str(request_id), "job_id": str(job_id)},
+            )
+        )
+        await uow.session.flush()
+    return job_id, request_id
+
+
+async def test_http_block_terminates_pending_request_both_directions(
+    ops_env: OpsEnv,
+) -> None:
+    ops_env.clock.set(dt.datetime(2026, 12, 10, 9, 0, tzinfo=dt.UTC))
+    now = ops_env.clock.now()
+    from app.db.models.jobs import JobRequest
+    from app.db.models.trust_ops import ScheduledAction
+
+    # Direction 1: employer blocks worker -> withdraw edge.
+    employer_id, employer = await ops_env.user(roles=("employer",))
+    worker_id, _worker_headers = await ops_env.user(roles=("worker",))
+    job_id, request_id = await _seed_pending_pair(
+        ops_env, employer_id=employer_id, worker_id=worker_id, now=now
+    )
+    blocked = await ops_env.client.post(f"/api/v1/me/blocks/{worker_id}", headers=employer, json={})
+    assert blocked.status_code == 201, blocked.text
+
+    async with UnitOfWork(ops_env.sessions) as uow:
+        request_row = (
+            await uow.session.execute(select(JobRequest).where(JobRequest.id == request_id))
+        ).scalar_one()
+        job_row = (await uow.session.execute(select(Job).where(Job.id == job_id))).scalar_one()
+        action_row = (
+            await uow.session.execute(
+                select(ScheduledAction).where(ScheduledAction.entity_id == request_id)
+            )
+        ).scalar_one()
+    assert request_row.status == "WITHDRAWN"
+    assert job_row.status == "OPEN"
+    assert action_row.status == "cancelled"
+    assert action_row.cancel_reason == "request_withdrawn_blocked"
+    withdrawn_events = await _all(
+        ops_env.sessions,
+        select(OutboxEvent).where(OutboxEvent.event_key == f"request.withdrawn:{request_id}"),
+    )
+    assert len(withdrawn_events) == 1
+    assert withdrawn_events[0].payload["user_id"] == str(worker_id)
+
+    # Direction 2: worker blocks employer -> reject edge (no worker profile
+    # in this fixture: the response is still measured and answered).
+    employer2_id, _employer2_headers = await ops_env.user(roles=("employer",))
+    worker2_id, worker2 = await ops_env.user(roles=("worker",))
+    job2_id, request2_id = await _seed_pending_pair(
+        ops_env, employer_id=employer2_id, worker_id=worker2_id, now=now
+    )
+    blocked2 = await ops_env.client.post(
+        f"/api/v1/me/blocks/{employer2_id}", headers=worker2, json={}
+    )
+    assert blocked2.status_code == 201, blocked2.text
+
+    async with UnitOfWork(ops_env.sessions) as uow:
+        request2_row = (
+            await uow.session.execute(select(JobRequest).where(JobRequest.id == request2_id))
+        ).scalar_one()
+        job2_row = (await uow.session.execute(select(Job).where(Job.id == job2_id))).scalar_one()
+        action2_row = (
+            await uow.session.execute(
+                select(ScheduledAction).where(ScheduledAction.entity_id == request2_id)
+            )
+        ).scalar_one()
+    assert request2_row.status == "REJECTED"
+    assert request2_row.responded_at is not None
+    assert job2_row.status == "OPEN"
+    assert action2_row.status == "cancelled"
+    assert action2_row.cancel_reason == "request_rejected_blocked"
+    rejected_events = await _all(
+        ops_env.sessions,
+        select(OutboxEvent).where(OutboxEvent.event_key == f"request.rejected:{request2_id}"),
+    )
+    assert len(rejected_events) == 1
+    assert rejected_events[0].payload["user_id"] == str(employer2_id)
