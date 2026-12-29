@@ -15,10 +15,17 @@ explicitly:
 3. ``reconciliation_items`` gains an operational ``disposition``
    (acknowledged / investigated / resolved) kept distinct from economic
    settlement: acknowledging an item never hides the unresolved payment.
+4. Final-closure least-privilege narrowing (owner §5): the runtime role's
+   inherited table-level INSERT/UPDATE/DELETE on ``risk_flags`` and
+   ``reconciliation_items`` is replaced with column-scoped grants, so the
+   application role can append original evidence and record operational
+   outcomes but can never rewrite the evidence itself (flag score/details,
+   reconciliation item details/run/type) or delete rows. ``auth_sessions``
+   keeps table-level grants: session rows are inherent runtime state.
 
 Downgrade refuses while any of the new explicit facts exist, so no
 escalation, restricted session or disposition is ever silently discarded.
-Previously merged migrations are untouched; this is the single head.
+Previously merged migrations are untouched.
 """
 
 from __future__ import annotations
@@ -68,6 +75,31 @@ def upgrade() -> None:
         "CREATE INDEX ix_reconciliation_items_disposition "
         "ON public.reconciliation_items (disposition, created_at)"
     )
+    # 4. Least-privilege narrowing for the runtime role (final closure §5).
+    #    Original evidence (who/what/when/how much) is append-only for
+    #    mokama_app; operational outcomes stay writable. SELECT remains
+    #    table-level; DELETE is removed from the runtime role entirely.
+    op.execute("REVOKE INSERT, UPDATE, DELETE ON public.risk_flags FROM mokama_app")
+    op.execute(
+        "GRANT INSERT (id, user_id, flag_type, score, details, status, reviewed_by, reviewed_at) "
+        "ON public.risk_flags TO mokama_app"
+    )
+    op.execute(
+        "GRANT UPDATE (status, reviewed_by, reviewed_at, updated_at) "
+        "ON public.risk_flags TO mokama_app"
+    )
+    op.execute(
+        "REVOKE INSERT, UPDATE, DELETE ON public.reconciliation_items FROM mokama_app"
+    )
+    op.execute(
+        "GRANT INSERT (id, run_id, tranche_id, item_type, details, resolved_by, resolved_at, "
+        "disposition, disposition_by, disposition_at) "
+        "ON public.reconciliation_items TO mokama_app"
+    )
+    op.execute(
+        "GRANT UPDATE (resolved_by, resolved_at, disposition, disposition_by, disposition_at) "
+        "ON public.reconciliation_items TO mokama_app"
+    )
 
 
 def downgrade() -> None:
@@ -81,6 +113,10 @@ def downgrade() -> None:
        END IF;
        END $$"""
     )
+    # Restore the pre-narrowing table-level grants (kept symmetric so an
+    # up -> down -> up round trip lands on identical privileges).
+    op.execute("GRANT INSERT, UPDATE, DELETE ON public.risk_flags TO mokama_app")
+    op.execute("GRANT INSERT, UPDATE, DELETE ON public.reconciliation_items TO mokama_app")
     op.execute("DROP INDEX public.ix_reconciliation_items_disposition")
     op.execute(
         "ALTER TABLE public.reconciliation_items "

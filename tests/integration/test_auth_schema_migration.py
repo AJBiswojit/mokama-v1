@@ -16,7 +16,7 @@ async def test_auth_migration_adds_session_proof_and_recovery_cooldown(
             revision = await connection.scalar(text("SELECT version_num FROM alembic_version"))
             # Current linear head (Prompt 18 corrective gate); auth history remains
             # shared migration chain without a fork.
-            assert revision == "0010_admin_ops"
+            assert revision == "0011_safety_report_urgency"
             session_columns = set(
                 (
                     await connection.execute(

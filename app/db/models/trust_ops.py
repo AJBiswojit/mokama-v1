@@ -454,6 +454,14 @@ class UserReport(UUIDPrimaryKey, Timestamped, Base):
         ForeignKey("booking_assignments.id", ondelete="RESTRICT"), nullable=True
     )
     category: Mapped[str] = mapped_column(String(64), nullable=False)
+    # 0011_safety_report_urgency (E-14): server-derived at acceptance; drives
+    # immediate support routing and exclusion from the ordinary daily quota.
+    urgent: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        server_default=text("false"),
+        comment="Server-derived E-14 urgency at acceptance; drives immediate support routing.",
+    )
     evidence: Mapped[dict[str, Any] | list[Any] | None] = mapped_column(JSONB, nullable=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="open")
     reviewed_by: Mapped[uuid.UUID | None] = mapped_column(
