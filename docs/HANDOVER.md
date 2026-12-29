@@ -1,6 +1,28 @@
 # Session handover
 
-## Current task — Prompt 17: Disputes and adjudication
+## Current task — Prompt 18: Admin console APIs (final closure, PR #23)
+
+Prompt 18 is delivered on branch `arena/ddc9146c-mokama-v1` (PR #23), based on
+`main` at `ed8a656` (merged Prompt 17). Migrations `0010_admin_ops` +
+`0011_safety_report_urgency` (0011 sole head, 72 tables, no new tables).
+Decisions D-18-A..I in `docs/DECISIONS.md`; evidence trail in the Prompt 18
+section of `docs/PROGRESS.md`. Final closure (D-18-I) landed the owner-restored
+E-14 safety values (closed catalogue, server-derived persisted urgency,
+10/account/Asia-Kolkata-day ordinary quota, urgent bypass with same-transaction
+audit, reporter masking), the suspended-user notification allowlist projection
+(24 positive types over restricted sessions; `Current` untouched), §14A
+four-digit rate-limited suffix search with suffix-free audit and disabled access
+logging, §14C super_admin-only start-processing data-request queue, block-driven
+termination of PENDING requests through Prompt 12 machinery, the force-close
+mandatory example confirmed end-to-end under the mock provider (earned +
+guarantee RELEASE legs 10_000 + 10_000, refund 60_000 on the 80_000 principal),
+and column-scoped runtime grants on risk_flags/reconciliation_items verified on
+freshly rebuilt databases. Gate: 992 integration / 626 unit / 1,618 passed (all
+1,602 prior outcomes preserved). Not done / next owners: Prompt 19 (AI) and
+Prompt 20 (data lifecycle — owns data-request completion) are not started; no
+live escrow is enabled; merging PR #23 is the owner's decision.
+
+## Previous task — Prompt 17: Disputes and adjudication
 
 Prompt 17 is delivered on branch `arena/3a7a3498-mokama-v1`, based on `main`
 at `9f8b7c6` (merged Prompt 16, PR #21). Migration `0009_dispute_adjudication`

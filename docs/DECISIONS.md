@@ -2749,3 +2749,87 @@ no new tables) and supersedes D-18-G's "no migration required" bullet:
   fresh-install scratch database and by a permanent real-role test. No
   `0011` grant migration is required.
 
+### D-18-I — Final Closure: Restored E-14, Suspended Read-Back, §14, Grant Narrowing
+Supersedes D-18-H's runtime-grants bullet and resolves the previously
+blocked-on-policy safety items with the owner's restored values:
+
+- **E-14 restored.** The safety-report catalogue is closed at
+  `unsafe_workplace|harassment|violence|wage_theft|fraud|other` (unknown
+  values get the standard validation envelope). Urgency is server-derived
+  and persisted (`user_reports.urgent`, migration `0011_safety_report_urgency`,
+  sole head, guarded downgrade): `unsafe_workplace` and `violence` are always
+  urgent; `harassment` is urgent only with `immediate_danger=true`;
+  `wage_theft`/`fraud`/`other` are ordinary. The client cannot downgrade —
+  a client-supplied `urgent` field is refused. The optional evidence note
+  caps at 2000 characters; no safety-upload purpose was added and
+  dispute-evidence authorization is not reused. Ordinary quota is **10 newly
+  accepted ordinary reports per account per Asia/Kolkata calendar day**
+  (account-level across roles), enforced transactionally (advisory lock plus
+  in-transaction count): exhaustion returns `429 RATE_LIMITED` with
+  `retry_after` and `{reason, limit, day, scope}` details; idempotent replays
+  and rejected submissions consume nothing. Urgent reports bypass exhaustion,
+  are never silently discarded, appear immediately in the authorized support
+  queue, and write a `user_report.urgent` audit in the same transaction.
+  Reporter identity is masked in admin queues unless the caller holds
+  `USERS_MODERATE`; distinct incidents about the same subject/category stay
+  reportable (no duplicate window). Blocking/unblocking has no daily quota;
+  self-block and self-report stay refused; a report never changes Honour,
+  suspension, money or employment automatically.
+- **Suspended notification read-back.** A suspended phone-verified user who
+  re-authenticates into a restricted session (D-18-H) may read a strictly
+  allowlisted inbox projection: `SUSPENDED_READABLE_TYPES` (24 types) covers
+  suspension/account standing and recovery security, earned-wage and payment
+  outcomes (including external-payment declarations/responses and
+  cancellation compensation), payout/KYC status, hold-expiry and
+  funded-booking notices, concluded-booking outcomes, dispute updates, and
+  honour changes/appeals. The mapping is positive and closed — solicitation,
+  discovery, matching and live-work negotiation types are absent, and future
+  types stay invisible until allowlisted. It is wired only into the three
+  inbox endpoints via `RestrictedCurrent` (list/mark-read/mark-all filtered
+  in SQL, so pagination and unread counts disclose nothing excluded and
+  direct-ID access to an excluded notice is a plain 404); preferences and
+  the stream stay on `Current`, which is not relaxed globally. The
+  projection follows the session: restricted sessions keep it after account
+  restoration; only a fresh ordinary login regains the full inbox.
+- **§14A masked phone search.** Exactly four numeric suffix digits
+  (pattern-validated; fewer/more/wildcard/non-digit input is refused 422
+  before the handler). Per-admin centralized rate limit (30/60 s, fail
+  closed, `admin_phone_search` policy), literal LIKE escaping, bounded
+  pagination with `has_more`, masked projection. The search writes an
+  actor-attributed audit carrying only `{search_type, result_count,
+  has_more}` — the raw suffix never enters audit snapshots; access logging
+  is disabled in-process (`access_log=False`) and in the Docker CMD
+  (`--no-access-log`) so request URLs never reach ordinary logs.
+- **§14B** needed no change: only `REQUEST_TTL_SECONDS` is HTTP-editable
+  through the existing `admin_write_setting` SECURITY DEFINER allowlist
+  (D-18-D stands).
+- **§14C data requests.** The queue list and updates are super_admin-only
+  (`DATA_REQUESTS_MANAGE`). The only transition is start-processing
+  (`requested -> in_progress`, audited, idempotent; a conflicting second
+  start returns `409 data_request_not_startable` and the row lock serializes
+  racers). Completion/rejection tokens are not in the contract; there is no
+  export, deletion or anonymization — Prompt 20 remains processing owner.
+- **Block creation terminates pending requests.** Creating a fresh block
+  terminates every still-PENDING request between the pair in the same
+  transaction through the existing Prompt 12 edges: an employer-blocker
+  withdraws (`request.withdrawn:blocked`), a worker-blocker rejects a live
+  offer (`request.rejected:blocked`, measured exactly like a manual reject)
+  or expires an already-due one (`request.expired:blocked`); expiry timers
+  are cancelled and honest outbox notices queued to the other party. Lock
+  order (worker profile -> jobs -> requests, id-ordered) mirrors
+  accept/reject/expire, so block-vs-accept races serialize on PostgreSQL row
+  locks with exactly one outcome; accepted bookings, assignments,
+  reservations, confirmed wages, disputes and evidence are never touched.
+  Terminal states are immutable and unblocking never revives a terminated
+  request.
+- **Runtime grants (supersedes D-18-H's last bullet).** Inside still-unmerged
+  `0010`, `risk_flags` and `reconciliation_items` now carry table-level
+  `SELECT` plus exact column-scoped INSERT/UPDATE grants for `mokama_app`
+  and no DELETE: the runtime may insert fresh rows and advance lifecycle
+  columns (review/disposition stamps and status) but cannot rewrite original
+  evidence (score/details/type/tranche identity) or delete rows.
+  `auth_sessions` retains table-level `arwd` (the session lifecycle needs
+  it). Verified on freshly rebuilt databases: single head
+  `0011_safety_report_urgency`, 72 application tables, clean `alembic check`,
+  exact column-privilege matrix, and the permanent real-role suite.
+
