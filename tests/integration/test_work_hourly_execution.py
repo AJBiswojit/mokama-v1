@@ -978,33 +978,71 @@ async def test_zero_rounded_session_goes_to_review_not_silent_payment(
 # ---------------------------------------------------------------------------
 
 
-async def test_session_view_never_takes_for_update(sessionmaker: Any) -> None:
+async def test_session_view_never_takes_for_update(db_engine: Any, sessionmaker: Any) -> None:
+    """A party read completes while a live transaction holds the session row lock.
+
+    Ordering is driven by events, not wall-clock windows: the writer signals once it
+    holds ``FOR UPDATE``, the reader must finish before the writer is released, and
+    every statement the reader issues is captured and checked for a lock clause. A
+    reader that waited on the row would never finish, so the bounded wait below
+    fails the test instead of letting it pass.
+    """
     import asyncio
 
+    from sqlalchemy import event
+
     _employer, worker, _job_id, session_id = await _seed_hourly(sessionmaker)
+    writer_holds = asyncio.Event()
+    reader_done = asyncio.Event()
+    capturing = False
+    statements: list[str] = []
+
+    def _capture(conn: Any, cursor: Any, statement: str, *_args: Any) -> None:
+        if capturing:
+            statements.append(statement)
+
+    event.listen(db_engine.sync_engine, "before_cursor_execute", _capture)
 
     async def _holding_writer() -> None:
         """Hold the session row lock in one transaction (a live clock-out)."""
         async with UnitOfWork(sessionmaker) as uow:
             await lock_hourly_chain(uow.session, session_id)
-            await asyncio.sleep(2.0)
+            writer_holds.set()
+            await asyncio.wait_for(reader_done.wait(), timeout=30)
 
     async def _reader() -> dict[str, Any]:
-        await asyncio.sleep(0.2)
-        view: dict[str, Any]
-        async with UnitOfWork(sessionmaker) as uow:
-            view = await hourly_lifecycle.hourly_session_view(
-                uow.session, session_id=session_id, actor_id=worker
-            )
+        nonlocal capturing
+        await asyncio.wait_for(writer_holds.wait(), timeout=30)
+        capturing = True
+        try:
+            async with UnitOfWork(sessionmaker) as uow:
+                view = await hourly_lifecycle.hourly_session_view(
+                    uow.session, session_id=session_id, actor_id=worker
+                )
+        finally:
+            capturing = False
+            reader_done.set()
         return view
 
     writer = asyncio.create_task(_holding_writer())
     try:
-        view = await asyncio.wait_for(_reader(), timeout=1.5)
+        view = await asyncio.wait_for(_reader(), timeout=30)
     finally:
+        reader_done.set()
         await writer
+        event.remove(db_engine.sync_engine, "before_cursor_execute", _capture)
     assert view["id"] == str(session_id)
     assert view["status"] == "SCHEDULED"
+    assert statements, "the reader issued no statements to inspect"
+    lock_clauses = [
+        s
+        for s in statements
+        if "FOR UPDATE" in s.upper()
+        or "FOR SHARE" in s.upper()
+        or "FOR NO KEY UPDATE" in s.upper()
+        or "FOR KEY SHARE" in s.upper()
+    ]
+    assert lock_clauses == [], lock_clauses
 
 
 # ---------------------------------------------------------------------------

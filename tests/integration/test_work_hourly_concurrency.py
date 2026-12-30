@@ -16,9 +16,7 @@ import pytest
 from app.core.errors import Conflict
 from app.core.uow import UnitOfWork
 from app.db.models.payments import (
-    EscrowTranche,
     ExternalPaymentRecord,
-    PaymentCapture,
     PaymentOperation,
 )
 from app.db.models.trust_ops import HonourEvent
@@ -28,7 +26,7 @@ from app.modules.payments import service as pay_service
 from app.modules.payments.schemas import ExternalDeclarationCreate
 from app.modules.work import handlers as work_handlers
 from app.modules.work import hourly_lifecycle
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from tests.integration.test_work_hourly_execution import (
     START,
@@ -44,6 +42,11 @@ pytestmark = pytest.mark.integration
 @pytest.fixture(autouse=True)
 def _isolate(truncate_tables: None) -> None:
     return None
+
+
+# Safety net for condition waits only (never a timing assumption): a passing run
+# proceeds as soon as the condition holds; this bound merely prevents an infinite hang.
+_SAFETY_BOUND_SECONDS = 60
 
 
 class _Clock:
@@ -80,6 +83,268 @@ async def _session(sessionmaker: Any, session_id: uuid.UUID) -> HourlySession:
     async with UnitOfWork(sessionmaker) as uow:
         row = await uow.session.raw.get_one(HourlySession, session_id)
     return row
+
+
+async def _assert_held_for_settlement(sessionmaker: Any, session_id: uuid.UUID) -> None:
+    """The principal is held: no operation moved money, and the guarantee is evidenced."""
+    from app.db.models.work import HourlySessionEvent
+
+    assert await _tranche_ops(sessionmaker, session_id) == []
+    async with UnitOfWork(sessionmaker) as uow:
+        hold = (
+            await uow.session.execute(
+                select(HourlySessionEvent).where(
+                    HourlySessionEvent.session_id == session_id,
+                    HourlySessionEvent.reason == "employer_cancel_compensation_hold",
+                )
+            )
+        ).scalar_one()
+    assert hold.evidence["obligation_paise"] == 10_000
+    assert hold.evidence["total_earned_paise"] == 0  # recorded before clock-out
+
+
+async def _settle_at_deadline(
+    sessionmaker: Any, session_id: uuid.UUID, clocked_out_at: dt.datetime
+) -> None:
+    """Existing approval path after the attendance is resolved (AUTO_APPROVE timer)."""
+    deadline = clocked_out_at + dt.timedelta(hours=24)
+    result = await _run_work_handler(
+        sessionmaker, _Clock(deadline), work_handlers.auto_approve, session_id
+    )
+    assert (result.result or {}).get("status") == "AUTO_APPROVED", result.result
+
+
+async def _run_held(
+    sessionmaker: Any,
+    op: Any,
+    entered: asyncio.Event,
+    release: asyncio.Event,
+    pid_out: dict[str, int],
+) -> str:
+    """Run ``op`` in one real transaction and keep it open (locks held) until released.
+
+    The release bound equals the observer's bound, so a slow observer can never see the
+    holder roll back underneath it. A timeout is reported as its own outcome.
+    """
+    try:
+        async with UnitOfWork(sessionmaker) as uow:
+            pid_out["pid"] = int(await uow.session.scalar(text("SELECT pg_backend_pid()")))
+            await op(uow.session)
+            entered.set()
+            await asyncio.wait_for(release.wait(), timeout=_SAFETY_BOUND_SECONDS)
+        return "committed"
+    except Conflict:
+        return "conflict"
+    except TimeoutError:
+        return "released_by_timeout"
+    finally:
+        entered.set()
+
+
+async def _run_plain(sessionmaker: Any, op: Any) -> str:
+    try:
+        async with UnitOfWork(sessionmaker) as uow:
+            await op(uow.session)
+        return "committed"
+    except Conflict:
+        return "conflict"
+
+
+async def _await_blocked_by(
+    sessionmaker: Any, holder_pid: int, *, watched: tuple[asyncio.Task[Any], ...] = ()
+) -> int:
+    """Return the backend pid blocked on a row lock held by ``holder_pid``.
+
+    Polls a condition on pg_stat_activity. The poll stops early and fails with the
+    task's own outcome if a watched operation finishes first, so a mis-ordered run
+    reports what happened instead of waiting out the safety bound.
+    """
+    deadline = asyncio.get_running_loop().time() + _SAFETY_BOUND_SECONDS
+    found: int | None = None
+    async with UnitOfWork(sessionmaker) as uow:
+        while found is None:
+            # Postgres caches pg_stat_activity for the whole transaction; without
+            # this, a waiter that blocks after the first poll is never observed.
+            await uow.session.execute(text("SELECT pg_stat_clear_snapshot()"))
+            waiter = await uow.session.scalar(
+                text(
+                    "SELECT pid FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+                    "AND :holder = ANY(pg_blocking_pids(pid)) ORDER BY pid LIMIT 1"
+                ),
+                {"holder": holder_pid},
+            )
+            if waiter is not None:
+                found = int(waiter)
+                break
+            for task in watched:
+                if task.done():
+                    outcome = "cancelled" if task.cancelled() else repr(_task_result(task))
+                    snapshot = await _activity_snapshot(uow.session)
+                    raise AssertionError(
+                        f"a transaction finished before blocking on holder {holder_pid}: "
+                        f"{outcome}; sessions: {snapshot}; "
+                        f"watched task stacks: {[_task_stack(t) for t in watched]}"
+                    )
+            if asyncio.get_running_loop().time() > deadline:
+                snapshot = await _activity_snapshot(uow.session)
+                stacks = [_task_stack(task) for task in watched]
+                raise AssertionError(
+                    f"no backend blocked on holder pid {holder_pid}; sessions: {snapshot}; "
+                    f"watched task stacks: {stacks}"
+                )
+            await asyncio.sleep(0.02)
+    assert found is not None
+    return found
+
+
+async def _activity_snapshot(session: Any) -> list[dict[str, Any]]:
+    """Diagnostic only: test-database sessions, waits and blockers (no data values)."""
+    await session.execute(text("SELECT pg_stat_clear_snapshot()"))
+    rows = await session.execute(
+        text(
+            "SELECT pid, state, wait_event_type, wait_event, "
+            "pg_blocking_pids(pid) AS blocked_by, left(query, 60) AS query "
+            "FROM pg_stat_activity WHERE datname = current_database() "
+            "AND backend_type = 'client backend'"
+        )
+    )
+    return [dict(row._mapping) for row in rows]
+
+
+def _task_stack(task: asyncio.Task[Any]) -> list[str]:
+    """Diagnostic only: the full await chain of a suspended task (function:line)."""
+    chain: list[str] = []
+    awaited: Any = task.get_coro()
+    while awaited is not None and len(chain) < 30:
+        frame = getattr(awaited, "cr_frame", None) or getattr(awaited, "gi_frame", None)
+        if frame is None:
+            chain.append(f"<{type(awaited).__name__}>")
+            break
+        chain.append(f"{frame.f_code.co_name}:{frame.f_lineno}")
+        awaited = getattr(awaited, "cr_await", None) or getattr(awaited, "gi_yieldfrom", None)
+    return chain
+
+
+def _task_result(task: asyncio.Task[Any]) -> object:
+    """A finished task's exception if it raised, otherwise its result."""
+    error = task.exception()
+    return error if error is not None else task.result()
+
+
+async def _run_ordering(
+    sessionmaker: Any, holder: str
+) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
+    """Drive one forced commit order with real row locks and return the session ids.
+
+    Stops after both transactions have committed; settlement assertions stay in the
+    caller so each consumer states its own expectations.
+    """
+    employer, worker, job_id, session_id = await _seed_hourly(
+        sessionmaker, payment_mode="ESCROW", fund=True
+    )
+    async with UnitOfWork(sessionmaker) as uow:
+        await hourly_lifecycle.clock_in(
+            uow.session, session_id=session_id, actor_id=worker, now=START
+        )
+    out_at = START + dt.timedelta(minutes=60)
+
+    async def do_clock_out(session: Any) -> None:
+        await hourly_lifecycle.clock_out(
+            session, session_id=session_id, actor_id=worker, now=out_at, settings=_settings()
+        )
+
+    async def do_cancel(session: Any) -> None:
+        await pay_cancellation.cancel_with_settlement(
+            session,
+            job_id=job_id,
+            actor=employer,
+            worker_cancel=False,
+            reason="employer cancels at the same instant",
+            now=out_at,
+            settings=_settings(),
+        )
+
+    if holder == "clock_out_first":
+        first, second = do_clock_out, do_cancel
+    else:
+        first, second = do_cancel, do_clock_out
+    entered, release = asyncio.Event(), asyncio.Event()
+    pid: dict[str, int] = {}
+    holder_task = asyncio.create_task(_run_held(sessionmaker, first, entered, release, pid))
+    waiter_task: asyncio.Task[str] | None = None
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=_SAFETY_BOUND_SECONDS)
+        assert pid["pid"] > 0
+        waiter_task = asyncio.create_task(_run_plain(sessionmaker, second))
+        waiter_pid = await _await_blocked_by(
+            sessionmaker, pid["pid"], watched=(waiter_task, holder_task)
+        )
+        assert waiter_pid != pid["pid"]
+        assert not waiter_task.done(), "the second transaction must wait on the first's locks"
+        release.set()
+        assert await holder_task == "committed"
+        assert await waiter_task == "committed"
+    finally:
+        # Failure-path cleanup: every open transaction must end before the test returns,
+        # otherwise the fixture TRUNCATE waits forever on the leaked row locks.
+        release.set()
+        pending = [t for t in (holder_task, waiter_task) if t is not None and not t.done()]
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(
+            holder_task, *([waiter_task] if waiter_task else []), return_exceptions=True
+        )
+    return employer, worker, job_id, session_id
+
+
+@pytest.mark.parametrize("holder", ["clock_out_first", "cancel_first"])
+async def test_clock_out_and_cancellation_orderings_hold_the_earned_wage(
+    sessionmaker: Any, holder: str
+) -> None:
+    """Both commit orders, forced with real row locks, keep the earned wage intact.
+
+    ``clock_out_first``: clock-out holds the locks; cancellation is observed blocked on
+    the clock-out backend, then runs after the commit and settles the 60 recorded
+    minutes immediately.
+
+    ``cancel_first``: cancellation holds the locks while the session is CLOCKED_IN
+    (D-16-J hold); clock-out is observed blocked on the cancellation backend, then
+    records the 60 minutes. Settlement waits for approval and pays the held obligation.
+    """
+    _employer, _worker, job_id, session_id = await _run_ordering(sessionmaker, holder)
+    out_at = START + dt.timedelta(minutes=60)
+    row = await _session(sessionmaker, session_id)
+    assert row.clock_in_at is not None
+    # Settled in-line (clock_out_first) or after approval (cancel_first); never PAID here.
+    assert row.status in {"CLOCKED_OUT", "AUTO_APPROVED"}
+    assert row.clock_out_at is not None and row.worked_minutes == 60
+    if holder == "clock_out_first":
+        ops = await _tranche_ops(sessionmaker, session_id)
+        released = sum(op.requested_amount_paise for op in ops if op.kind == "RELEASE")
+        refunded = sum(op.requested_amount_paise for op in ops if op.kind == "REFUND")
+        assert released == 10_000 and refunded == 30_000
+        assert len({op.id for op in ops}) == len(ops)
+        assert len({op.operation_key for op in ops}) == len(ops)
+    else:
+        await _assert_held_for_settlement(sessionmaker, session_id)
+        await _settle_at_deadline(sessionmaker, session_id, out_at)
+        ops = await _tranche_ops(sessionmaker, session_id)
+        released = sum(op.requested_amount_paise for op in ops if op.kind == "RELEASE")
+        refunded = sum(op.requested_amount_paise for op in ops if op.kind == "REFUND")
+        assert released == 10_000 and refunded == 30_000
+        assert len({op.operation_key for op in ops}) == len(ops)
+    assert released + refunded == 40_000  # principal conserved in both orderings
+    # Honour: no completed-work or penalty event is written for an unpaid settlement.
+    async with UnitOfWork(sessionmaker) as uow:
+        honour = (
+            (await uow.session.execute(select(HonourEvent).where(HonourEvent.job_id == job_id)))
+            .scalars()
+            .all()
+        )
+    assert [(e.event_type, e.delta) for e in honour] == [], [
+        (e.event_type, e.delta) for e in honour
+    ]
 
 
 async def test_concurrent_manual_approve_and_auto_approve_release_once(
@@ -155,7 +420,12 @@ async def test_concurrent_manual_approve_and_auto_approve_release_once(
 async def test_concurrent_clock_out_and_cancellation_preserve_the_earned_wage(
     sessionmaker: Any,
 ) -> None:
-    """A clock-out at the cancellation instant can never lose the earned wage."""
+    """Free race: whichever transaction commits first, the earned wage is preserved.
+
+    This test lets the event loop choose the ordering and accepts either valid
+    outcome. The two orderings are also proven deterministically in
+    ``test_clock_out_and_cancellation_orderings_hold_the_earned_wage``.
+    """
     employer, worker, job_id, session_id = await _seed_hourly(
         sessionmaker, payment_mode="ESCROW", fund=True
     )
@@ -203,52 +473,24 @@ async def test_concurrent_clock_out_and_cancellation_preserve_the_earned_wage(
     released = sum(op.requested_amount_paise for op in ops if op.kind == "RELEASE")
     refunded = sum(op.requested_amount_paise for op in ops if op.kind == "REFUND")
     if row.status == "CLOCKED_IN":
-        # The cancellation won while work was in progress (§4): the principal is
-        # held intact for the earned wage, so nothing has moved yet.
+        # Cancellation won while work was in progress (D-16-J): the principal is held
+        # intact for the earned wage, so nothing has moved yet.
         assert outcomes == ["conflict", "cancelled"], outcomes
         assert ops == []
-    else:
-        # The clock-out committed first, so the cancellation settled the recorded
-        # attendance: the earned 60 minutes pay and only the remainder refunds.
+    elif ops:
+        # Clock-out committed first: cancellation settled the recorded attendance.
+        assert outcomes == ["clocked_out", "cancelled"], outcomes
         assert row.status in {"CLOCKED_OUT", "APPROVED", "AUTO_APPROVED", "PAID"}
         assert row.clock_out_at is not None and row.worked_minutes == 60
         assert released == 10_000
-        assert refunded == 30_000
         assert released + refunded == 40_000
-    async with UnitOfWork(sessionmaker) as uow:
-        captures = list(
-            (
-                await uow.session.execute(
-                    select(PaymentCapture).where(PaymentCapture.assignment_id == row.assignment_id)
-                )
-            )
-            .scalars()
-            .all()
-        )
-        tranches = list(
-            (
-                await uow.session.execute(
-                    select(EscrowTranche).where(EscrowTranche.session_id == session_id)
-                )
-            )
-            .scalars()
-            .all()
-        )
-    assert sum(c.actual_paise for c in captures) == 40_000
-    assert sum(t.amount_paise for t in tranches) == 40_000
-
-    # The earned minutes still settle from the held principal afterwards.
-    if row.status == "CLOCKED_OUT":
-        async with UnitOfWork(sessionmaker) as uow:
-            view = await hourly_lifecycle.approve(
-                uow.session,
-                session_id=session_id,
-                actor_id=employer,
-                actor_type="employer",
-                now=out_at + dt.timedelta(minutes=10),
-                settings=_settings(),
-            )
-        assert view["final_amount_paise"] == 10_000
+    else:
+        # Cancellation committed while CLOCKED_IN (hold recorded); the later clock-out
+        # succeeded. Settlement is deferred to approval, never lost (D-16-J/D-16-O).
+        assert outcomes == ["clocked_out", "cancelled"], outcomes
+        assert row.status == "CLOCKED_OUT" and row.worked_minutes == 60
+        await _assert_held_for_settlement(sessionmaker, session_id)
+        await _settle_at_deadline(sessionmaker, session_id, out_at)
         ops = await _tranche_ops(sessionmaker, session_id)
         released = sum(op.requested_amount_paise for op in ops if op.kind == "RELEASE")
         refunded = sum(op.requested_amount_paise for op in ops if op.kind == "REFUND")
