@@ -239,10 +239,10 @@ def client_for(app: Any) -> httpx.AsyncClient:
     address, so the limiter stays armed and per-test isolation is real rather
     than asserted away by disabling it.
     """
-    octet = uuid.uuid4().int % 65536
-    address = f"10.{(octet >> 8) & 0xFF}.{octet & 0xFF}.{(octet >> 3) & 0xFF}"
+    from tests.support import unique_test_peer
+
     return httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app, client=(address, 49152)),
+        transport=httpx.ASGITransport(app=app, client=(unique_test_peer(), 49152)),
         base_url="http://mokama.test",
     )
 

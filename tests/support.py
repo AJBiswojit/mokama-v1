@@ -9,10 +9,29 @@ code paths that production uses.
 
 from __future__ import annotations
 
+import ipaddress
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import httpx
+
+
+def unique_test_peer() -> str:
+    """A client address that no other test invocation shares.
+
+    Rate-limit counters live in one shared Redis namespace and are not cleared between
+    tests (only PostgreSQL is truncated). Drawing from a small pool such as
+    ``198.51.100.1-240`` lets two tests share a sliding window, so one test's failed
+    logins can make another test's legitimate request return 429. A 96-bit random
+    host part in the IPv6 documentation prefix (2001:db8::/32) makes that collision
+    practically impossible while keeping each peer's counter isolated.
+    """
+    return str(
+        ipaddress.IPv6Address(
+            0x20010DB8000000000000000000000000 | (uuid.uuid4().int & ((1 << 96) - 1))
+        )
+    )
 
 
 @asynccontextmanager

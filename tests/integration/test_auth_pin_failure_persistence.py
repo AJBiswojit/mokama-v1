@@ -17,6 +17,8 @@ from app.main import create_app
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from tests.support import unique_test_peer
+
 pytestmark = pytest.mark.integration
 
 
@@ -69,7 +71,7 @@ async def test_failed_pin_lockout_is_committed_before_http_error(
     app.state.redis = redis_client
     app.state.settings_service = _SettingsService()
     app.state.rate_limiter = RateLimiter(SlidingWindowLimiter(redis_client), settings)
-    client_address = f"198.51.100.{uuid.uuid4().int % 240 + 1}"
+    client_address = unique_test_peer()
     transport = httpx.ASGITransport(app=app, client=(client_address, 1234))
     try:
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:

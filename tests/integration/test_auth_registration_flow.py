@@ -32,6 +32,8 @@ from pydantic import SecretStr
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from tests.support import unique_test_peer
+
 pytestmark = pytest.mark.integration
 
 
@@ -117,9 +119,7 @@ async def test_otp_registration_creates_one_incomplete_role_and_session(
     )
     phone = "+91" + str(6000000000 + uuid.uuid4().int % 3999999999)
     phone = phone[:13]
-    transport = httpx.ASGITransport(
-        app=app, client=(f"198.51.100.{uuid.uuid4().int % 240 + 1}", 4321)
-    )
+    transport = httpx.ASGITransport(app=app, client=(unique_test_peer(), 4321))
     failed_phone = "+91" + str(6000000000 + uuid.uuid4().int % 3999999999)[:10]
     try:
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -142,9 +142,7 @@ async def test_otp_registration_creates_one_incomplete_role_and_session(
                 "role_intent": "worker",
                 "captcha_token": "synthetic-captcha-token",
             }
-            captcha_transport = httpx.ASGITransport(
-                app=app, client=(f"192.0.2.{uuid.uuid4().int % 240 + 1}", 4567)
-            )
+            captcha_transport = httpx.ASGITransport(app=app, client=(unique_test_peer(), 4567))
             async with httpx.AsyncClient(
                 transport=captcha_transport, base_url="http://test"
             ) as captcha_client:
@@ -163,7 +161,7 @@ async def test_otp_registration_creates_one_incomplete_role_and_session(
             provider_failure_phone = "+91" + str(6000000000 + uuid.uuid4().int % 3999999999)[:10]
             sender.fail_next_with_timeout = True
             provider_failure_transport = httpx.ASGITransport(
-                app=app, client=(f"203.0.113.{uuid.uuid4().int % 240 + 1}", 4987)
+                app=app, client=(unique_test_peer(), 4987)
             )
             async with httpx.AsyncClient(
                 transport=provider_failure_transport, base_url="http://test"
@@ -394,9 +392,7 @@ async def test_otp_registration_creates_one_incomplete_role_and_session(
                 uow.session.raw.add(
                     UserRoleAssignment(user_id=intruder.id, role="worker", role_status="incomplete")
                 )
-            intruder_transport = httpx.ASGITransport(
-                app=app, client=(f"192.0.2.{uuid.uuid4().int % 240 + 1}", 7654)
-            )
+            intruder_transport = httpx.ASGITransport(app=app, client=(unique_test_peer(), 7654))
             async with httpx.AsyncClient(
                 transport=intruder_transport, base_url="http://test"
             ) as intruder_client:

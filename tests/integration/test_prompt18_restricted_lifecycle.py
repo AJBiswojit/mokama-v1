@@ -37,6 +37,8 @@ from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from tests.support import unique_test_peer
+
 pytestmark = pytest.mark.integration
 
 
@@ -192,7 +194,7 @@ async def lifecycle_env(
         f"mokama:test:lifecycle:{uuid.uuid4().hex}",
     )
     await run_seed(sessions)
-    ip = f"198.51.100.{uuid.uuid4().int % 240 + 1}"
+    ip = unique_test_peer()
     transport = httpx.ASGITransport(app=app, client=(ip, 4321))
     try:
         async with (
