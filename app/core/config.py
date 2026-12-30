@@ -222,6 +222,9 @@ class Settings(BaseSettings):
 
     # --- AI providers (Part C5) --------------------------------------------
     ai_enabled: bool = False
+    # Comma-separated AIFeature values switched off without a deploy (kill switches).
+    # Not HTTP-editable. Unknown names fail validation at startup.
+    ai_disabled_features: str = ""
     stt_provider: str = "fake"
     tts_provider: str = "fake"
     llm_provider: str = "fake"
