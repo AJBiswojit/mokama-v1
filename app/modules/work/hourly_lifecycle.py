@@ -1042,29 +1042,43 @@ async def _held_guarantee_paise(session: TransactionSession, session_id: uuid.UU
     return int(evidence.get("obligation_paise") or 0)
 
 
-async def _cancellation_supplement(
+async def ensure_protected_obligation(
     session: TransactionSession,
     *,
     assignment: BookingAssignment,
     hourly: HourlySession,
-    primary: ExternalPaymentRecord,
     protected: int,
     now: dt.datetime,
-) -> ExternalPaymentRecord:
-    """Record protected entitlement above an immutable primary obligation, once.
+) -> None:
+    """Reconcile RECORD_ONLY obligations to the protected entitlement, once per amount.
 
-    Uses the same occurrence key as ``cancel_with_settlement`` so a cancellation and
-    a later approval can never create two supplements for the same session.
+    The primary obligation is immutable. Any excess protected entitlement (earned wages or a
+    guarantee raised by an attendance finding) is carried as a cancellation supplement. The
+    total of all records for the session is compared with ``protected``, so cancellation-time
+    and approval-time paths never double count. The occurrence key includes the protected
+    amount, so replaying the same reconciliation is a no-op.
     """
-    supplement_key = f"hourly:{hourly.id}:employer_cancel_supplement:{assignment.id}"
-    existing: ExternalPaymentRecord | None = await session.scalar(
-        select(ExternalPaymentRecord)
-        .where(ExternalPaymentRecord.occurrence_key == supplement_key)
-        .with_for_update()
+    records = list(
+        (
+            await session.raw.execute(
+                select(ExternalPaymentRecord)
+                .where(ExternalPaymentRecord.session_id == hourly.id)
+                .with_for_update()
+            )
+        )
+        .scalars()
+        .all()
+    )
+    total_agreed = sum(int(r.agreed_due_paise) for r in records)
+    if protected <= total_agreed:
+        return
+    key = f"hourly:{hourly.id}:employer_cancel_topup:{assignment.id}:{protected}"
+    existing = await session.scalar(
+        select(ExternalPaymentRecord.id).where(ExternalPaymentRecord.occurrence_key == key)
     )
     if existing is not None:
-        return existing
-    excess = protected - primary.agreed_due_paise
+        return
+    excess = protected - total_agreed
     supplement = ExternalPaymentRecord(
         assignment_id=assignment.id,
         payment_mode="RECORD_ONLY",
@@ -1076,7 +1090,7 @@ async def _cancellation_supplement(
         state="OUTSTANDING",
         version=1,
         kind="cancellation_supplement",
-        occurrence_key=supplement_key,
+        occurrence_key=key,
     )
     session.raw.add(supplement)
     await session.flush()
@@ -1090,7 +1104,6 @@ async def _cancellation_supplement(
             now=now,
             suffix="supplement-due",
         )
-    return supplement
 
 
 async def _release_funded_authorizations(
@@ -1371,26 +1384,22 @@ async def approve(
                 )
                 session.raw.add(record)
                 await session.flush()
-            elif record.agreed_due_paise != earned:
-                # §2: a cancelled session may already carry the authorized
-                # cancellation obligation. That evidence-backed amount is legal;
-                # any other mismatch is still refused.
-                authorized = await cancellation_obligation_paise(session, hourly.id)
-                if record.agreed_due_paise != authorized:
+            else:
+                # D-16-O parity with ESCROW: protected entitlement is
+                # max(earned, latest preserved guarantee). The immutable primary
+                # can never shrink; any excess is carried as a supplement.
+                # The cancellation obligation (RECORD_ONLY writes it as
+                # employer_cancel_compensation) and any held guarantee both count.
+                protected = max(
+                    earned,
+                    await _held_guarantee_paise(session, hourly.id),
+                    await cancellation_obligation_paise(session, hourly.id),
+                )
+                if record.agreed_due_paise > protected:
                     raise Conflict(details={"reason": "obligation_amount_changed"})
-                if earned > record.agreed_due_paise:
-                    # D-16-O parity with ESCROW: the immutable primary keeps the
-                    # guarantee, and earned wages above it survive as the same
-                    # cancellation supplement the cancel-time path uses (one
-                    # obligation per cause, no growth of the 0005 identity).
-                    await _cancellation_supplement(
-                        session,
-                        assignment=assignment,
-                        hourly=hourly,
-                        primary=record,
-                        protected=earned,
-                        now=now,
-                    )
+                await ensure_protected_obligation(
+                    session, assignment=assignment, hourly=hourly, protected=protected, now=now
+                )
             hourly.payment_state = "DUE"
             await scheduler.schedule(
                 session,
