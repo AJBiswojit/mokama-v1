@@ -14,6 +14,7 @@ from app.db.models.jobs import BookingAssignment, Job, JobStatusEvent
 from app.db.models.payments import EscrowTranche, ExternalPaymentRecord, PaymentOperation
 from app.db.models.work import (
     ArrivalCheck,
+    HourlyAttendanceFinding,
     HourlySession,
     HourlySessionEvent,
     WorkDay,
@@ -131,6 +132,21 @@ async def _arrived(
     session: TransactionSession, unit: WorkDay | HourlySession, now: dt.datetime
 ) -> bool:
     """Only trusted evidence qualifies for E9's post-arrival compensation."""
+    if not isinstance(unit, WorkDay):
+        # An explicit, authorized attendance finding is the only non-clock-in route.
+        # It is bound to this session and assignment, and its arrival must precede now.
+        finding = await session.scalar(
+            select(HourlyAttendanceFinding.id)
+            .where(
+                HourlyAttendanceFinding.session_id == unit.id,
+                HourlyAttendanceFinding.assignment_id == unit.assignment_id,
+                HourlyAttendanceFinding.determination == "QUALIFYING_ARRIVAL",
+                HourlyAttendanceFinding.qualifying_arrival_at <= now,
+            )
+            .limit(1)
+        )
+        if finding is not None:
+            return True
     arrival = unit.worker_arrived_at if isinstance(unit, WorkDay) else unit.clock_in_at
     if arrival is None or arrival > now:
         return False
