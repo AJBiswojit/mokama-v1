@@ -2441,6 +2441,15 @@ earned 10 000 → protected 20 000 → refund 20 000; earned 20 000 → protecte
 These are covered by `tests/integration/test_work_hourly_provider_confirmation.py`
 through provider confirmation, replay and ledger balance.
 
+**RECORD_ONLY parity.** The same deferred guarantee applies to RECORD_ONLY. The cancellation
+writes the guarantee as the immutable primary obligation. If approval later finds earned wages
+above that amount, the excess is recorded as the same `cancellation_supplement` the cancel-time
+path uses (single occurrence key, no growth of the immutable primary). Examples on a 40 000
+base with a 20 000 guarantee: earned 10 000 → collectible 20 000; earned 20 000 → 20 000;
+earned 30 000 → 30 000 (primary 20 000 + supplement 10 000). Covered by
+`tests/integration/test_work_hourly_record_only_guarantee.py`, including declaration,
+counterparty confirmation and replay. Before this fix the 30 000 case collected only 20 000.
+
 **Attendance adjudication (gap).** Independently adjudicated qualifying attendance
 does not yet feed the trusted-arrival check. It is not implemented, and no new
 policy is introduced here; the owner must confirm the adjudication contract before
