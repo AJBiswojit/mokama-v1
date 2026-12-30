@@ -1,0 +1,264 @@
+"""AI accounting foundation (Prompt 19, owner-approved design).
+
+Adds four tables. Money is integer micro-INR (1 INR = 1,000,000 micro-INR); no floats.
+
+- ``ai_price_versions``: immutable, verified price versions per provider, model, feature and
+  billing unit. Versions for the same provider, model and feature may never overlap; the
+  effective window is [effective_from, expires_at) with the expiry exclusive.
+- ``ai_budget_counters``: one row per IST month and scope (``global`` or a feature). Database
+  CHECK constraints refuse any row where committed + reserved exceeds the limit. Unknown
+  outcomes stay inside reserved and are tracked separately.
+- ``ai_reservations``: conservative reservations taken before any provider submission. A
+  reservation keeps the price version and IST period it was admitted under, so later price
+  or month changes never alter historical accounting.
+- ``ai_attempts``: durable attempt identity recorded before submission. A partial unique index
+  allows at most one in-flight submission per reservation.
+
+Runtime privileges: ``mokama_app`` has SELECT and INSERT on price versions (UPDATE and DELETE
+are refused by trigger), and SELECT, INSERT and UPDATE on the accounting tables. Downgrade
+refuses while any reservation exists so accounting history is never silently discarded.
+
+Single linear head on top of ``0012_hourly_attendance_findings``. No merged migration is
+modified and no financial migration is mixed into this file beyond AI accounting tables.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from alembic import op
+
+revision: str = "0013_ai_module"
+down_revision: str | None = "0012_hourly_attendance_findings"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+_FEATURES = "('stt', 'tts', 'job_parse', 'dispute_summary')"
+_SCOPES = "('global', 'stt', 'tts', 'job_parse', 'dispute_summary')"
+
+_IMMUTABLE_PRICE = """
+CREATE OR REPLACE FUNCTION public.guard_ai_price_version_immutable()
+RETURNS trigger LANGUAGE plpgsql AS $guard$
+BEGIN
+    RAISE EXCEPTION 'AI price versions are immutable' USING ERRCODE = '55000';
+END
+$guard$
+"""
+
+_NO_OVERLAP = """
+CREATE OR REPLACE FUNCTION public.guard_ai_price_version_overlap()
+RETURNS trigger LANGUAGE plpgsql AS $guard$
+BEGIN
+    PERFORM pg_advisory_xact_lock(
+        hashtext(NEW.provider || '|' || NEW.model || '|' || NEW.feature)
+    );
+    IF EXISTS (
+        SELECT 1 FROM public.ai_price_versions p
+         WHERE p.provider = NEW.provider
+           AND p.model = NEW.model
+           AND p.feature = NEW.feature
+           AND p.id <> NEW.id
+           AND NEW.effective_from < COALESCE(p.expires_at, 'infinity'::timestamptz)
+           AND p.effective_from < COALESCE(NEW.expires_at, 'infinity'::timestamptz)
+    ) THEN
+        RAISE EXCEPTION 'overlapping AI price versions' USING ERRCODE = '23514',
+            CONSTRAINT = 'ai_price_versions_no_overlap';
+    END IF;
+    RETURN NEW;
+END
+$guard$
+"""
+
+
+def upgrade() -> None:
+    op.execute(
+        f"""
+        CREATE TABLE public.ai_price_versions (
+            id uuid NOT NULL DEFAULT gen_random_uuid(),
+            provider text NOT NULL,
+            model text NOT NULL,
+            feature text NOT NULL,
+            billing_unit text NOT NULL,
+            currency text NOT NULL,
+            effective_from timestamptz NOT NULL,
+            expires_at timestamptz NULL,
+            verified_on date NOT NULL,
+            source_url text NOT NULL,
+            input_rate_micro_inr bigint NULL,
+            cached_input_rate_micro_inr bigint NULL,
+            output_rate_micro_inr bigint NULL,
+            rate_micro_inr bigint NULL,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            CONSTRAINT pk_ai_price_versions PRIMARY KEY (id),
+            CONSTRAINT ai_price_versions_identity CHECK (
+                length(btrim(provider)) > 0 AND length(btrim(model)) > 0
+            ),
+            CONSTRAINT ai_price_versions_feature CHECK (feature IN {_FEATURES}),
+            CONSTRAINT ai_price_versions_unit CHECK (billing_unit IN (
+                'per_minute', 'per_1000_chars', 'per_million_tokens')),
+            CONSTRAINT ai_price_versions_currency CHECK (currency = 'INR'),
+            CONSTRAINT ai_price_versions_source CHECK (source_url LIKE 'https://%'),
+            CONSTRAINT ai_price_versions_window CHECK (
+                expires_at IS NULL OR expires_at > effective_from),
+            CONSTRAINT ai_price_versions_rates_nonneg CHECK (
+                COALESCE(input_rate_micro_inr, 0) >= 0
+                AND COALESCE(cached_input_rate_micro_inr, 0) >= 0
+                AND COALESCE(output_rate_micro_inr, 0) >= 0
+                AND COALESCE(rate_micro_inr, 0) >= 0),
+            CONSTRAINT ai_price_versions_rate_shape CHECK (
+                (billing_unit = 'per_million_tokens'
+                    AND input_rate_micro_inr IS NOT NULL
+                    AND cached_input_rate_micro_inr IS NOT NULL
+                    AND output_rate_micro_inr IS NOT NULL)
+                OR (billing_unit <> 'per_million_tokens' AND rate_micro_inr IS NOT NULL)),
+            CONSTRAINT uq_ai_price_versions_start UNIQUE (provider, model, feature, effective_from)
+        )
+        """
+    )
+    op.execute(_IMMUTABLE_PRICE)
+    op.execute(_NO_OVERLAP)
+    op.execute(
+        "CREATE TRIGGER guard_ai_price_versions_immutable BEFORE UPDATE OR DELETE "
+        "ON public.ai_price_versions FOR EACH ROW "
+        "EXECUTE FUNCTION public.guard_ai_price_version_immutable()"
+    )
+    op.execute(
+        "CREATE TRIGGER guard_ai_price_versions_overlap BEFORE INSERT "
+        "ON public.ai_price_versions FOR EACH ROW "
+        "EXECUTE FUNCTION public.guard_ai_price_version_overlap()"
+    )
+
+    op.execute(
+        f"""
+        CREATE TABLE public.ai_budget_counters (
+            period_key text NOT NULL,
+            scope text NOT NULL,
+            limit_micro_inr bigint NOT NULL,
+            committed_micro_inr bigint NOT NULL DEFAULT 0,
+            reserved_micro_inr bigint NOT NULL DEFAULT 0,
+            unknown_micro_inr bigint NOT NULL DEFAULT 0,
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            CONSTRAINT pk_ai_budget_counters PRIMARY KEY (period_key, scope),
+            CONSTRAINT ai_budget_counters_period CHECK (period_key ~ '^[0-9]{{4}}-[0-9]{{2}}$'),
+            CONSTRAINT ai_budget_counters_scope CHECK (scope IN {_SCOPES}),
+            CONSTRAINT ai_budget_counters_limit CHECK (limit_micro_inr >= 0),
+            CONSTRAINT ai_budget_counters_nonneg CHECK (
+                committed_micro_inr >= 0 AND reserved_micro_inr >= 0 AND unknown_micro_inr >= 0),
+            CONSTRAINT ai_budget_counters_unknown_within_reserved CHECK (
+                unknown_micro_inr <= reserved_micro_inr),
+            CONSTRAINT ai_budget_counters_never_overspend CHECK (
+                committed_micro_inr + reserved_micro_inr <= limit_micro_inr)
+        )
+        """
+    )
+    op.execute(
+        f"""
+        CREATE TABLE public.ai_reservations (
+            id uuid NOT NULL DEFAULT gen_random_uuid(),
+            reservation_key text NOT NULL,
+            period_key text NOT NULL,
+            feature text NOT NULL,
+            price_version_id uuid NOT NULL,
+            max_attempts integer NOT NULL,
+            reserved_micro_inr bigint NOT NULL,
+            actual_micro_inr bigint NULL,
+            state text NOT NULL,
+            release_reason text NULL,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            decided_at timestamptz NULL,
+            CONSTRAINT pk_ai_reservations PRIMARY KEY (id),
+            CONSTRAINT uq_ai_reservations_key UNIQUE (reservation_key),
+            CONSTRAINT fk_ai_reservations_price FOREIGN KEY (price_version_id)
+                REFERENCES public.ai_price_versions (id) ON DELETE RESTRICT,
+            CONSTRAINT ai_reservations_feature CHECK (feature IN {_FEATURES}),
+            CONSTRAINT ai_reservations_period CHECK (period_key ~ '^[0-9]{{4}}-[0-9]{{2}}$'),
+            CONSTRAINT ai_reservations_attempts CHECK (max_attempts BETWEEN 1 AND 5),
+            CONSTRAINT ai_reservations_amount CHECK (reserved_micro_inr > 0),
+            CONSTRAINT ai_reservations_actual CHECK (
+                actual_micro_inr IS NULL OR actual_micro_inr >= 0),
+            CONSTRAINT ai_reservations_state CHECK (state IN (
+                'reserved', 'submitting', 'committed', 'released', 'unknown')),
+            CONSTRAINT ai_reservations_committed_has_actual CHECK (
+                (state = 'committed') = (actual_micro_inr IS NOT NULL)),
+            CONSTRAINT ai_reservations_actual_within_reserve CHECK (
+                actual_micro_inr IS NULL OR actual_micro_inr <= reserved_micro_inr),
+            CONSTRAINT ai_reservations_release_reason CHECK (
+                (state = 'released') = (release_reason IS NOT NULL))
+        )
+        """
+    )
+    op.execute(
+        "CREATE INDEX ix_ai_reservations_state_created ON public.ai_reservations "
+        "(state, created_at)"
+    )
+    op.execute(
+        """
+        CREATE TABLE public.ai_attempts (
+            id uuid NOT NULL DEFAULT gen_random_uuid(),
+            reservation_id uuid NOT NULL,
+            attempt_no integer NOT NULL,
+            state text NOT NULL,
+            request_fingerprint text NOT NULL,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            finished_at timestamptz NULL,
+            CONSTRAINT pk_ai_attempts PRIMARY KEY (id),
+            CONSTRAINT fk_ai_attempts_reservation FOREIGN KEY (reservation_id)
+                REFERENCES public.ai_reservations (id) ON DELETE RESTRICT,
+            CONSTRAINT uq_ai_attempts_number UNIQUE (reservation_id, attempt_no),
+            CONSTRAINT ai_attempts_number CHECK (attempt_no >= 1),
+            CONSTRAINT ai_attempts_state CHECK (state IN (
+                'submitting', 'succeeded', 'failed_before_send', 'unknown')),
+            CONSTRAINT ai_attempts_fingerprint CHECK (length(request_fingerprint) = 64),
+            CONSTRAINT ai_attempts_finished CHECK (
+                (state = 'submitting') = (finished_at IS NULL))
+        )
+        """
+    )
+    op.execute(
+        "CREATE UNIQUE INDEX uq_ai_attempts_single_inflight ON public.ai_attempts "
+        "(reservation_id) WHERE state = 'submitting'"
+    )
+    op.execute(
+        "COMMENT ON TABLE public.ai_price_versions IS "
+        "'Immutable verified AI price versions in integer micro-INR. Expiry is exclusive.'"
+    )
+    op.execute(
+        "COMMENT ON TABLE public.ai_budget_counters IS "
+        "'Database-authoritative monthly AI budget per IST period and scope.'"
+    )
+    op.execute(
+        "COMMENT ON TABLE public.ai_reservations IS "
+        "'Conservative AI spend reservations held until committed, released or unknown.'"
+    )
+    op.execute(
+        "COMMENT ON TABLE public.ai_attempts IS "
+        "'Durable provider attempt identity recorded before any submission.'"
+    )
+    op.execute("GRANT SELECT, INSERT ON TABLE public.ai_price_versions TO mokama_app")
+    op.execute("GRANT SELECT, INSERT, UPDATE ON TABLE public.ai_budget_counters TO mokama_app")
+    op.execute("GRANT SELECT, INSERT, UPDATE ON TABLE public.ai_reservations TO mokama_app")
+    op.execute("GRANT SELECT, INSERT, UPDATE ON TABLE public.ai_attempts TO mokama_app")
+
+
+def downgrade() -> None:
+    op.execute(
+        """
+        DO $guard$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM public.ai_reservations)
+               OR EXISTS (SELECT 1 FROM public.ai_budget_counters
+                           WHERE committed_micro_inr > 0 OR reserved_micro_inr > 0) THEN
+                RAISE EXCEPTION 'refusing to discard AI accounting history'
+                    USING DETAIL = 'ai_reservations or ai_budget_counters holds money';
+            END IF;
+        END
+        $guard$
+        """
+    )
+    op.execute("DROP TABLE IF EXISTS public.ai_attempts")
+    op.execute("DROP TABLE IF EXISTS public.ai_reservations")
+    op.execute("DROP TABLE IF EXISTS public.ai_budget_counters")
+    op.execute("DROP TABLE IF EXISTS public.ai_price_versions")
+    op.execute("DROP FUNCTION IF EXISTS public.guard_ai_price_version_overlap()")
+    op.execute("DROP FUNCTION IF EXISTS public.guard_ai_price_version_immutable()")

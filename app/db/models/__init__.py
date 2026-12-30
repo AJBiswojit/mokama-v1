@@ -7,6 +7,7 @@ allowed.
 
 from __future__ import annotations
 
+from app.db.models.ai import AIAttempt, AIBudgetCounter, AIPriceVersion, AIReservation
 from app.db.models.disputes import Dispute, DisputeAllocation, DisputeEvidence, DisputeMessage
 from app.db.models.idempotency import IdempotencyKey
 from app.db.models.identity import (
@@ -81,6 +82,10 @@ from app.db.models.work import (
 )
 
 __all__ = [
+    "AIAttempt",
+    "AIBudgetCounter",
+    "AIPriceVersion",
+    "AIReservation",
     "AISuggestion",
     "AdminActionApproval",
     "AdminSession",
