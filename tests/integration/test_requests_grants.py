@@ -514,7 +514,9 @@ async def test_no_second_offer_table_was_introduced(
     # them is an offer table.
     # +dispute_allocations (Prompt 17); +hourly_attendance_findings (Prompt 19,
     # owner-approved 0012: append-only attendance evidence, not an offer table).
-    assert total == 73
+    # +4 AI accounting tables (Prompt 19, owner-approved 0013): price versions, budget
+    # counters, reservations and attempts. None of them is an offer table.
+    assert total == 77
 
 
 async def test_accepted_assignment_terms_are_immutable_for_the_runtime_role(

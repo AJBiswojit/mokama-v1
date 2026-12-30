@@ -36,7 +36,7 @@ logger = get_logger(__name__)
 
 #: Prompt 01 remains the ancestor; Prompt 02 owns the current linear head.
 PROMPT_01_REVISION = "0001_idempotency_keys"
-HEAD_REVISION = "0012_hourly_attendance_findings"
+HEAD_REVISION = "0013_ai_module"
 #: Prompt 01 alone owns this infrastructure table. Prompt 02 extends, never recreates it.
 PROMPT_01_TABLES = {"idempotency_keys", "alembic_version"}
 
@@ -430,7 +430,7 @@ def test_scratch_table_detection_separates_leaks_from_schema() -> None:
 def test_prompt_02_extends_prompt_01_without_recreating_its_table(alembic_target: str) -> None:
     """Prompt 01's revision/table ownership stays stable as Prompt 02 advances."""
     assert PROMPT_01_REVISION == "0001_idempotency_keys"
-    assert HEAD_REVISION == "0012_hourly_attendance_findings"
+    assert HEAD_REVISION == "0013_ai_module"
     assert "0006_auth_sessions" in _output(_alembic("history", database_url=alembic_target))
     assert {"idempotency_keys", "alembic_version"} == PROMPT_01_TABLES
 
@@ -1855,6 +1855,16 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
         ("hourly_attendance_findings", p)
         for p in ("SELECT", "INSERT")
     } | {
+        # Prompt 19 (owner-approved 0013): AI accounting. Price versions are immutable
+        # (SELECT, INSERT); counters, reservations and attempts are SELECT, INSERT, UPDATE with
+        # no DELETE. Guard triggers and CHECK constraints enforce the rest.
+        ("ai_price_versions", p)
+        for p in ("SELECT", "INSERT")
+    } | {
+        (table, p)
+        for table in ("ai_budget_counters", "ai_reservations", "ai_attempts")
+        for p in ("SELECT", "INSERT", "UPDATE")
+    } | {
         # Prompt 16's two new ledgers are lifecycle records: table-level
         # SELECT/INSERT only, with UPDATE granted per *mutable* column so an
         # agreed authorization term or a worker's correction evidence can never
@@ -1885,6 +1895,11 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
             "hourly_attendance_corrections",
             "dispute_allocations",
             "hourly_attendance_findings",
+            # Prompt 19 (0013) AI accounting tables.
+            "ai_price_versions",
+            "ai_budget_counters",
+            "ai_reservations",
+            "ai_attempts",
         }
     ), "existing table reads must be unchanged by 0005/0006"
 
