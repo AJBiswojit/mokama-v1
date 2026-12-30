@@ -2867,3 +2867,44 @@ blocked-on-policy safety items with the owner's restored values:
   `0011_safety_report_urgency`, 72 application tables, clean `alembic check`,
   exact column-privilege matrix, and the permanent real-role suite.
 
+
+## D-16-P — Attendance findings: explicit, attributable, independently checked (2026-12-29)
+
+**Owner-approved attendance design (amended).** A hourly employer cancellation is
+protected by attendance only through an explicit, authorized adjudication finding.
+Migration `0012_hourly_attendance_findings` adds the append-only table
+`hourly_attendance_findings` (one row per finalized finding) before `0013_ai_module`.
+No merged migration is modified.
+
+- **Trusted arrival** for employer-cancel protection is established only by: employer-
+  confirmed attendance; authorized admin-confirmed attendance; a valid server-verified
+  in-radius arrival under the approved location policy; or an explicit, authorized
+  adjudication finding that qualifying attendance occurred at or before cancellation.
+- **Insufficient on their own:** ON_THE_WAY, worker self-report, unverified coordinates,
+  employer silence, merely raising a dispute, generic FAVOUR_WORKER decisions, generic
+  admin comments and AI outputs. Attendance is never inferred from an unrelated decision.
+- **Employer refusal** to confirm attendance does not remove the worker's route to
+  establish attendance through authorized evidence adjudication.
+- **Authority:** `propose` requires the disputes permission with recent TOTP at the HTTP
+  boundary; the maker is recorded and COI-blocked when the admin is a party or linked to a
+  party (`AdminUser.linked_user_id`). A financially effective finding requires an
+  independent active super-admin checker, maker ≠ checker. Rejected or expired proposals
+  never block a fresh one.
+- **Binding:** a finding is bound to one cancellation occurrence, one session and one
+  assignment. Acceptance refuses a stale `material_digest`. Evidence refs are 1–20 short
+  opaque references with no URLs. Qualifying arrival must be before cancellation and
+  inside the arrival window.
+- **Money effect** (`determination` × state): negative finding → `none_negative`; not
+  cancelled → `none_not_cancelled`; settled → `none_settled_review` (settled money is
+  never reversed; surfaced for existing review); ESCROW held → protected floor
+  `max(earned, guarantee)` through the existing hold path; RECORD_ONLY →
+  `record_only_topup` via `ensure_protected_obligation` (incremental supplement only).
+- **Execution** is idempotent (`idempotency_key = hourly_attendance:{session}:{approval}`),
+  executes exactly once or changes nothing, and is audited. Finalized rows are immutable
+  (trigger, SQLSTATE 55000); `mokama_app` has SELECT and INSERT only.
+- **Errors** use the standard envelope. Reads return privacy-safe projections only.
+- **Not invented:** no timestamps, worked minutes or wages are fabricated; no waiver
+  mechanism is created; no new recovery mechanism; no AI participation in any decision.
+
+Scope limits recorded honestly: the attendance tests are executed, but a full 18-item
+requirement list is not held in the repository (see `docs/ATTENDANCE_EVIDENCE_MAPPING.md`).
