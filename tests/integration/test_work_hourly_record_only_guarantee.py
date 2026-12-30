@@ -52,8 +52,10 @@ async def _records(sessionmaker: Any, session_id: uuid.UUID) -> list[ExternalPay
 
 
 async def _session(sessionmaker: Any, session_id: uuid.UUID) -> HourlySession:
+    row: HourlySession
     async with UnitOfWork(sessionmaker) as uow:
-        return await uow.session.raw.get_one(HourlySession, session_id)
+        row = await uow.session.raw.get_one(HourlySession, session_id)
+    return row
 
 
 @pytest.mark.parametrize(
