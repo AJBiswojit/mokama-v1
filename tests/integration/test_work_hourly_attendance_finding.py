@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from app.core.errors import Conflict, Forbidden
@@ -113,7 +113,7 @@ async def _propose(
     *,
     actor: uuid.UUID,
     session_id: uuid.UUID,
-    determination: str,
+    determination: Literal["QUALIFYING_ARRIVAL", "NOT_ESTABLISHED"],
     arrival: dt.datetime | None,
     now: dt.datetime,
 ) -> str:
@@ -135,14 +135,16 @@ async def _propose(
 async def _decide(
     sessions: Any, *, actor: uuid.UUID, approval_id: str, accept: bool, now: dt.datetime
 ) -> dict[str, Any]:
+    result: dict[str, Any] = {}
     async with UnitOfWork(sessions) as uow:
-        return await attendance.decide_finding(
+        result = await attendance.decide_finding(
             uow.session,
             actor=actor,
             approval_id=uuid.UUID(approval_id),
             accept=accept,
             now=now,
         )
+    return result
 
 
 async def test_negative_finding_changes_no_money_and_no_penalty(
