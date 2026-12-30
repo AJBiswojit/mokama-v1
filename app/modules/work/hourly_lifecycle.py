@@ -1022,6 +1022,26 @@ async def cancellation_obligation_paise(session: TransactionSession, session_id:
     return int(evidence.get("obligation_paise") or 0)
 
 
+async def _held_guarantee_paise(session: TransactionSession, session_id: uuid.UUID) -> int:
+    """The D-16-O guarantee preserved by an employer cancellation while CLOCKED_IN.
+
+    The hold writes the protected guarantee as append-only evidence and leaves the
+    principal reserved. Approval must consume it: protected base = max(earned, guarantee).
+    """
+    evidence = await session.scalar(
+        select(HourlySessionEvent.evidence)
+        .where(
+            HourlySessionEvent.session_id == session_id,
+            HourlySessionEvent.reason == "employer_cancel_compensation_hold",
+        )
+        .order_by(HourlySessionEvent.created_at.desc())
+        .limit(1)
+    )
+    if not evidence:
+        return 0
+    return int(evidence.get("obligation_paise") or 0)
+
+
 async def _release_funded_authorizations(
     session: TransactionSession,
     assignment: BookingAssignment,
@@ -1196,7 +1216,13 @@ async def approve(
     settled_elsewhere = False
     if assignment.payment_mode == "ESCROW":
         assert base_tranche is not None
-        base_release = hourly_amount(hourly.rate_per_hour_paise, base_approved)
+        # D-16-O: protected base = max(earned base wage, preserved cancellation guarantee).
+        # The guarantee is carved from this base tranche only, and the already-released
+        # check below still prevents any amount from being paid twice.
+        base_release = max(
+            hourly_amount(hourly.rate_per_hour_paise, base_approved),
+            await _held_guarantee_paise(session, hourly.id),
+        )
         if already_released.get("hourly", 0) >= base_release and base_release > 0:
             # §4: the earned base minutes were already settled from this tranche
             # (cancellation after clock-out). Record the approval, never re-pay.

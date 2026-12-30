@@ -1985,11 +1985,13 @@ async def test_cancellation_during_work_holds_the_principal_for_the_earned_wage(
             settings=_settings(),
         )
     assert view["approved_minutes"] == 90
-    assert view["final_amount_paise"] == 15_000
+    assert view["final_amount_paise"] == 15_000  # earned wage is unchanged
+    # D-16-O: cancelled after employer-confirmed arrival, so the protected base is
+    # max(earned 15 000, 50 % guarantee 20 000) = 20 000; the rest is refunded.
     ops = await _tranche_ops(sessionmaker, session_id)
     assert sorted((op.kind, op.requested_amount_paise) for op in ops) == [
-        ("REFUND", 25_000),
-        ("RELEASE", 15_000),
+        ("REFUND", 20_000),
+        ("RELEASE", 20_000),
     ]
     row = await _session_row(sessionmaker, session_id)
     assert row.computed_amount_paise == BASE_AMOUNT
