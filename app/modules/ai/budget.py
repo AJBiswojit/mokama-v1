@@ -178,7 +178,7 @@ async def reserve(
     )
     session.raw.add(reservation)
     await session.flush()
-    await repo.adjust_counters(session, period, scopes, reserved=amount)
+    await repo.adjust_counters(session, period, scopes, reserved=amount, now=now)
     return _view(reservation, replayed=False)
 
 
@@ -241,6 +241,7 @@ async def record_success(
         [GLOBAL, reservation.feature],
         reserved=-amount,
         committed=actual_micro_inr,
+        now=now,
     )
     attempt.state = "succeeded"
     attempt.finished_at = now
@@ -270,6 +271,7 @@ async def record_pre_send_failure(
             reservation.period_key,
             [GLOBAL, reservation.feature],
             reserved=-reservation.reserved_micro_inr,
+            now=now,
         )
         reservation.state = "released"
         reservation.release_reason = "attempts_exhausted_before_send"
@@ -295,6 +297,7 @@ async def _mark_unknown(
         reservation.period_key,
         [GLOBAL, reservation.feature],
         unknown=reservation.reserved_micro_inr,
+        now=now,
     )
     await session.flush()
 
@@ -334,6 +337,7 @@ async def release_stale_pre_submission(
         reservation.period_key,
         [GLOBAL, reservation.feature],
         reserved=-reservation.reserved_micro_inr,
+        now=now,
     )
     reservation.state = "released"
     reservation.release_reason = "stale_pre_submission"
@@ -390,6 +394,7 @@ async def reconcile_unknown(
             reserved=-amount,
             unknown=-amount,
             committed=actual_micro_inr,
+            now=now,
         )
         reservation.state = "committed"
         reservation.actual_micro_inr = actual_micro_inr
@@ -402,6 +407,7 @@ async def reconcile_unknown(
             [GLOBAL, reservation.feature],
             reserved=-amount,
             unknown=-amount,
+            now=now,
         )
         reservation.state = "released"
         reservation.release_reason = "reconciled_not_billed"

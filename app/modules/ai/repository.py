@@ -114,6 +114,7 @@ async def adjust_counters(
     period: str,
     scopes: list[str],
     *,
+    now: dt.datetime,
     reserved: int = 0,
     committed: int = 0,
     unknown: int = 0,
@@ -127,7 +128,7 @@ async def adjust_counters(
                 reserved_micro_inr=AIBudgetCounter.reserved_micro_inr + reserved,
                 committed_micro_inr=AIBudgetCounter.committed_micro_inr + committed,
                 unknown_micro_inr=AIBudgetCounter.unknown_micro_inr + unknown,
-                updated_at=dt.datetime.now(dt.UTC),
+                updated_at=now,
             )
         )
 
