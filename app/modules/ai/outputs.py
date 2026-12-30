@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import enum
-from typing import Literal
+from typing import Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -28,7 +28,10 @@ class AIRiskFlag(StrictModel):
     review_only: Literal[True] = True
 
 
-def parse_strict(model: type[StrictModel], raw_json: str) -> StrictModel:
+_M = TypeVar("_M", bound=StrictModel)
+
+
+def parse_strict(model: type[_M], raw_json: str) -> _M:
     """Parse model output strictly. Any deviation fails with a validation error."""
     try:
         return model.model_validate_json(raw_json, strict=True)

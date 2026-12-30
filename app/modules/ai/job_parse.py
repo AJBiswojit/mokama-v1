@@ -1,0 +1,150 @@
+"""Job-parse assistance: converts sanitised free text into a draft the employer must confirm.
+
+Contract (Prompt 19):
+- An AI result is only a draft. This module never creates or publishes a job; only the
+  confirmed ``POST /jobs`` path persists jobs.
+- Every step that spends money runs in its own short transaction. The provider call happens
+  between transactions, never inside an open one.
+- Invalid model output is rejected with the manual fallback (AI_UNAVAILABLE); it is not repaired.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+from typing import Any
+
+from pydantic import Field
+
+from app.core.errors import AppError
+from app.core.uow import UnitOfWork
+from app.db.models.enums import AIFeature
+from app.modules.ai import budget, repository
+from app.modules.ai.budget import Bound
+from app.modules.ai.gate import AIGate
+from app.modules.ai.outputs import StrictModel, parse_strict
+from app.modules.ai.pricing import Feature, PriceVersion, llm_cost_micro_inr
+from app.modules.ai.privacy import sanitize_for_model
+from app.modules.ai.providers import LLMProvider, LLMResult, NotSentError
+
+MAX_OUTPUT_TOKENS = 512
+PROVIDER, MODEL = "sarvam", "sarvam-105b"
+PROMPT_OVERHEAD_CHARS = 600
+
+
+class JobDraft(StrictModel):
+    """Structured draft shown to the employer for confirmation. Not persisted."""
+
+    trade: str = Field(min_length=1, max_length=64)
+    city: str = Field(min_length=1, max_length=64)
+    headcount: int = Field(ge=1, le=50)
+    hourly_rate_paise: int | None = Field(default=None, ge=0, le=1_000_000)
+
+
+class ParseOutcome(StrictModel):
+    status: str
+    draft: JobDraft | None = None
+    reason: str | None = None
+
+
+def _fingerprint(prompt: str) -> str:
+    return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+
+
+def _prompt(text: str) -> str:
+    return (
+        "Extract a job draft as JSON with keys trade, city, headcount, hourly_rate_paise. "
+        "Return JSON only.\n---\n" + text
+    )
+
+
+def _bound_for(prompt: str) -> Bound:
+    # Conservative: one token is never assumed to be shorter than one character.
+    return Bound(input_tokens=len(prompt), output_tokens=MAX_OUTPUT_TOKENS)
+
+
+def _actual_cost(price: PriceVersion, result: LLMResult) -> int:
+    u = result.usage
+    return llm_cost_micro_inr(
+        price,
+        input_tokens=u.input_tokens,
+        cached_input_tokens=u.cached_input_tokens,
+        output_tokens=u.output_tokens,
+    )
+
+
+async def parse_job_text(
+    sessionmaker: Any,
+    *,
+    gate: AIGate,
+    provider: LLMProvider,
+    text: str,
+    key: str,
+    now: dt.datetime,
+) -> ParseOutcome:
+    """Run one job-parse attempt. Returns a draft, or the manual fallback. Never persists."""
+    gate.require(AIFeature.JOB_PARSE)
+    try:
+        clean = sanitize_for_model(text)
+    except AppError:
+        return ParseOutcome(status="manual_fallback", reason="input_refused")
+    prompt = _prompt(clean)
+    if len(prompt) > PROMPT_OVERHEAD_CHARS + 4000:
+        return ParseOutcome(status="manual_fallback", reason="input_too_long")
+
+    # Transaction 1: admission. Refuses with AI_UNAVAILABLE before any provider call.
+    async with UnitOfWork(sessionmaker) as uow:
+        reservation = await budget.reserve(
+            uow.session,
+            key=key,
+            feature=Feature.JOB_PARSE,
+            provider=PROVIDER,
+            model=MODEL,
+            bound=_bound_for(prompt),
+            max_attempts=1,
+            now=now,
+            enabled=True,
+        )
+    if reservation["replayed"]:
+        return ParseOutcome(status="manual_fallback", reason="replay_not_resubmitted")
+
+    # Transaction 2: durable attempt identity, committed before any network activity.
+    async with UnitOfWork(sessionmaker) as uow:
+        attempt = await budget.begin_attempt(
+            uow.session,
+            reservation_id=reservation["id"],
+            fingerprint=_fingerprint(prompt),
+            now=now,
+        )
+
+    # The provider call is outside every transaction.
+    try:
+        result = provider.complete(prompt=prompt, max_output_tokens=MAX_OUTPUT_TOKENS)
+    except NotSentError:
+        async with UnitOfWork(sessionmaker) as uow:
+            await budget.record_pre_send_failure(
+                uow.session, attempt_id=attempt["attempt_id"], now=now
+            )
+        return ParseOutcome(status="manual_fallback", reason="not_sent")
+    except Exception:
+        async with UnitOfWork(sessionmaker) as uow:
+            await budget.record_unknown(uow.session, attempt_id=attempt["attempt_id"], now=now)
+        return ParseOutcome(status="manual_fallback", reason="unknown_outcome")
+
+    # Transaction 3: commit the actual cost from the admitted price version.
+    async with UnitOfWork(sessionmaker) as uow:
+        price = await repository.price_row(uow.session, reservation["price_version_id"])
+        actual = _actual_cost(price, result)
+        settled = await budget.record_success(
+            uow.session,
+            attempt_id=attempt["attempt_id"],
+            actual_micro_inr=actual,
+            now=now,
+        )
+    if settled["state"] != "committed":
+        return ParseOutcome(status="manual_fallback", reason="usage_over_reservation")
+    try:
+        draft = parse_strict(JobDraft, result.text)
+    except AppError:
+        return ParseOutcome(status="manual_fallback", reason="invalid_output")
+    return ParseOutcome(status="draft", draft=draft)

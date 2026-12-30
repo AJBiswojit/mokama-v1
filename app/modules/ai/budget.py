@@ -230,9 +230,10 @@ async def record_success(
     if attempt.state != "submitting" or reservation.state != "submitting":
         raise Conflict(details={"reason": "attempt_not_in_flight"})
     if actual_micro_inr < 0 or actual_micro_inr > reservation.reserved_micro_inr:
-        # Usage above the reservation is never absorbed silently; it stays UNKNOWN for review.
+        # Usage above the reservation is never absorbed silently. It stays UNKNOWN for review.
+        # Returned rather than raised: a raise would roll back the UNKNOWN marking itself.
         await _mark_unknown(session, attempt, reservation, now)
-        raise _refuse("usage_exceeds_reservation")
+        return {"reservation_id": reservation.id, "state": "unknown", "reason": "usage_over"}
     amount = reservation.reserved_micro_inr
     await repo.adjust_counters(
         session,
