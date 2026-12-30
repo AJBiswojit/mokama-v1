@@ -42,6 +42,47 @@ $guard$
 """
 
 
+_PROVENANCE = """
+CREATE OR REPLACE FUNCTION public.guard_attendance_finding_provenance()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $guard$
+DECLARE
+    a RECORD;
+    checker_is_super BOOLEAN;
+BEGIN
+    SELECT state, operation_type, target_type, target_id, maker_admin_id,
+           checker_admin_id, related_assignment_id
+      INTO a
+      FROM public.admin_action_approvals
+     WHERE id = NEW.approval_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'attendance finding requires an approval'
+            USING ERRCODE = '23514', CONSTRAINT = 'finding_requires_approval';
+    END IF;
+    SELECT EXISTS (
+        SELECT 1 FROM public.admin_users u
+         WHERE u.id = NEW.checker_admin_id AND u.role = 'super_admin' AND u.status = 'active'
+    ) INTO checker_is_super;
+    IF a.state IS DISTINCT FROM 'executed'
+       OR a.operation_type IS DISTINCT FROM 'hourly_attendance_finding'
+       OR a.target_type IS DISTINCT FROM 'hourly_session'
+       OR a.target_id IS DISTINCT FROM NEW.session_id
+       OR a.related_assignment_id IS DISTINCT FROM NEW.assignment_id
+       OR a.maker_admin_id IS DISTINCT FROM NEW.maker_admin_id
+       OR a.checker_admin_id IS DISTINCT FROM NEW.checker_admin_id
+       OR NEW.maker_admin_id = NEW.checker_admin_id
+       OR NOT checker_is_super
+    THEN
+        RAISE EXCEPTION 'attendance finding provenance is not an executed independent approval'
+            USING ERRCODE = '23514', CONSTRAINT = 'finding_provenance';
+    END IF;
+    RETURN NEW;
+END
+$guard$
+"""
+
+
 def upgrade() -> None:
     op.create_table(
         "hourly_attendance_findings",
@@ -128,9 +169,7 @@ def upgrade() -> None:
             "jsonb_typeof(evidence_refs) = 'array' AND jsonb_array_length(evidence_refs) >= 1",
             name="evidence_refs_present",
         ),
-        sa.CheckConstraint(
-            "length(btrim(reason)) BETWEEN 1 AND 2000", name="reason_bounded"
-        ),
+        sa.CheckConstraint("length(btrim(reason)) BETWEEN 1 AND 2000", name="reason_bounded"),
         sa.CheckConstraint("maker_admin_id <> checker_admin_id", name="maker_not_checker"),
         sa.CheckConstraint(
             "executed_at >= decided_at",
@@ -145,10 +184,17 @@ def upgrade() -> None:
     )
     op.execute(
         "COMMENT ON TABLE public.hourly_attendance_findings IS "
-        "'Append-only adjudicated attendance for hourly sessions. Not a clock-in, wage or settlement.'"
+        "'Append-only adjudicated attendance for hourly sessions. "
+        "Not a clock-in, wage or settlement.'"
     )
 
     op.execute(_GUARD)
+    op.execute(_PROVENANCE)
+    op.execute(
+        "CREATE TRIGGER guard_hourly_attendance_findings_provenance "
+        "BEFORE INSERT ON public.hourly_attendance_findings "
+        "FOR EACH ROW EXECUTE FUNCTION public.guard_attendance_finding_provenance()"
+    )
     op.execute(
         "CREATE TRIGGER guard_hourly_attendance_findings_immutable "
         "BEFORE UPDATE OR DELETE ON public.hourly_attendance_findings "
@@ -175,6 +221,11 @@ def downgrade() -> None:
         "DROP TRIGGER IF EXISTS guard_hourly_attendance_findings_immutable "
         "ON public.hourly_attendance_findings"
     )
+    op.execute(
+        "DROP TRIGGER IF EXISTS guard_hourly_attendance_findings_provenance "
+        "ON public.hourly_attendance_findings"
+    )
+    op.execute("DROP FUNCTION IF EXISTS public.guard_attendance_finding_provenance()")
     op.execute("DROP FUNCTION IF EXISTS public.guard_attendance_finding_immutability()")
     op.drop_index(
         "ix_hourly_attendance_findings_assignment", table_name="hourly_attendance_findings"

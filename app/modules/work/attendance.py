@@ -381,6 +381,9 @@ async def decide_finding(
     await approvals.check(session, approval, actor, DISPUTES, accept=True)
     # Flush the checker decision before consuming, so each database transition is valid.
     await session.flush()
+    # Consume before any finding row exists: the database accepts a finding only when its
+    # approval is already executed (provenance trigger, migration 0012).
+    await approvals.consume(session, approval, actor, DISPUTES, now)
     determination = str(payload["determination"])
     arrival_raw = payload.get("qualifying_arrival_at")
     arrival = dt.datetime.fromisoformat(str(arrival_raw)) if arrival_raw else None
@@ -416,7 +419,6 @@ async def decide_finding(
             executed_at=now,
         )
     )
-    await approvals.consume(session, approval, actor, DISPUTES, now)
     admin_audit(
         session,
         actor=actor,

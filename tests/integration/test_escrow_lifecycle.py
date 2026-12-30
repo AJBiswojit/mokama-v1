@@ -1164,6 +1164,11 @@ async def test_hourly_checkout_uses_one_funded_cap(
             )
         )
         await uow.session.flush()
+        # A bare employer-actor event is not the service's explicit confirmation (D-16-P).
+        assert not await _arrived(uow.session, session, shift)
+        # The service records an employer confirmation as clock_in_confirmed_by/_at.
+        session.clock_in_confirmed_by = "employer"
+        await uow.session.flush()
         assert await _arrived(uow.session, session, shift)
 
 

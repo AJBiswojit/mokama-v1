@@ -158,21 +158,14 @@ async def _arrived(
         ):
             return True
     else:
-        # Hourly confirmation has no actor column. The employer's auditable
-        # event is distinct from a worker clock-in or platform auto-confirm.
-        confirmation = await session.scalar(
-            select(HourlySessionEvent.id)
-            .where(
-                HourlySessionEvent.session_id == unit.id,
-                HourlySessionEvent.assignment_id == unit.assignment_id,
-                HourlySessionEvent.actor_type.in_(("employer", "admin")),
-                HourlySessionEvent.after_status == "CLOCKED_IN",
-                HourlySessionEvent.created_at >= arrival,
-                HourlySessionEvent.created_at <= now,
-            )
-            .limit(1)
-        )
-        if confirmation is not None:
+        # Only an explicit employer or admin confirmation of this session's clock-in is
+        # trusted. Dispute outcomes, cancellation side effects and system auto-confirm write
+        # other events or actors and never establish arrival (D-16-P).
+        if (
+            unit.clock_in_confirmed_by in {"employer", "admin"}
+            and unit.clock_in_confirmed_at is not None
+            and arrival <= unit.clock_in_confirmed_at <= now
+        ):
             return True
     # Optional location is useful when present, but its absence never blocks
     # work or ordinary cancellation. It must belong to this unit/assignment.
