@@ -294,3 +294,26 @@ async def test_database_refuses_overspend_and_second_inflight_attempt(
                 )
             )
             await uow.session.flush()
+
+
+async def test_usage_above_reservation_is_unknown_not_silently_absorbed(
+    sessionmaker: Any, truncate_tables: None
+) -> None:
+    await _seed_prices(sessionmaker)
+    res = await _reserve(sessionmaker)
+    async with UnitOfWork(sessionmaker) as uow:
+        attempt = await budget.begin_attempt(
+            uow.session, reservation_id=res["id"], fingerprint=FP, now=NOW
+        )
+    async with UnitOfWork(sessionmaker) as uow:
+        settled = await budget.record_success(
+            uow.session,
+            attempt_id=attempt["attempt_id"],
+            actual_micro_inr=PER_ATTEMPT + 1,
+            now=NOW,
+        )
+    assert settled["state"] == "unknown"
+    counters = await _counter(sessionmaker, "global")
+    assert counters["committed"] == 0
+    assert counters["reserved"] == PER_ATTEMPT
+    assert counters["unknown"] == PER_ATTEMPT
