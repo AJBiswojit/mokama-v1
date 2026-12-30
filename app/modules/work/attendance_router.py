@@ -35,7 +35,7 @@ from app.core.uow import TransactionSession, UnitOfWork
 from app.db.models.identity import AdminActionApproval
 from app.db.models.work import HourlyAttendanceFinding
 from app.modules.admin_auth import repository as admin_repo
-from app.modules.admin_auth.permissions import DISPUTES, DISPUTES_READ
+from app.modules.admin_auth.permissions import DISPUTES
 from app.modules.admin_auth.router import authorized
 from app.modules.admin_auth.service import Principal
 from app.modules.work import attendance
@@ -44,7 +44,8 @@ router = APIRouter(tags=["attendance"])
 
 Key = Annotated[str | None, Header(alias="Idempotency-Key")]
 ManageRecent = Annotated[Principal, Depends(authorized(DISPUTES, recent=True))]
-ReadPrincipal = Annotated[Principal, Depends(authorized(DISPUTES_READ))]
+# Attendance adjudication reads are reviewer-level: support holds only the masked dispute read.
+ReadPrincipal = Annotated[Principal, Depends(authorized(DISPUTES))]
 
 
 class ProposeFinding(BaseModel):

@@ -1057,6 +1057,11 @@ async def test_every_protected_route_checks_current_permission(admin_env: Enviro
             "honour",
             "workers",
             "disputes",
+            # Prompt 19 (D-16-P): attendance findings are reviewer-level adjudication records.
+            # Proposals and decisions pass the disputes.manage dependency; a moderator's approval
+            # is still refused by the service (403 checker_requires_super_admin).
+            "hourly-sessions",
+            "attendance-findings",
             *(set(QUEUES) - {"phone-recoveries"}),
         },
         "super_admin": {
@@ -1067,6 +1072,8 @@ async def test_every_protected_route_checks_current_permission(admin_env: Enviro
             "workers",
             "payments",
             "disputes",
+            "hourly-sessions",
+            "attendance-findings",
             # Prompt 18 operations console (D-18-A/G): super_admin holds
             # every permission behind these sections, including the
             # super_admin-only delete / data-request manage / audit read.
