@@ -1,86 +1,177 @@
-# Sarvam provider contract (Prompt 19, Phase 1)
+# Sarvam provider contract (Prompt 19, Phase 1, corrected)
 
-Status: **verified from official documentation on 2026-12-29. No adapter exists yet, and
-no live call has been made.** Verified facts only. Anything not listed here is not
-assumed.
+Status: **verified from official Sarvam documentation on 2026-12-29. No adapter exists yet,
+and no live call has been made.** Only verified facts are recorded. Anything not verified
+is listed under "Open items" and must not be implemented as fact.
 
-Sources (official, fetched for this record):
+## Approved selection (owner)
 
-- Speech to text, REST: https://docs.sarvam.ai/api-reference/speech-to-text/transcribe
-- Text to speech, REST: https://docs.sarvam.ai/api-reference/text-to-speech/convert
-- Text to speech overview (language list, formats, limits): https://docs.sarvam.ai/api/api-guides-tutorials/text-to-speech/overview
-- Pricing (earlier fetch, page 1 only; see "Open items"): https://docs.sarvam.ai/api/getting-started/pricing
+| Capability | Approved provider model | Status |
+| --- | --- | --- |
+| Speech to text | `saaras:v4` | Default. Legacy `saaras:v3` not used. |
+| Text to speech | **`bulbul:v3`** | Approved default. Must be sent explicitly. |
+| Language model | `sarvam-105b` | Approved. Introductory pricing, time-limited (see below). |
 
-## Speech to text (REST)
+`bulbul:v4-flash` is documented here as a **future alternative only**. It is not used, and the
+adapter must never fall back to it or to any other model automatically. Switching models
+requires a new decision record and a new price version.
+
+## Source documents
+
+| Area | Official URL | Verified |
+| --- | --- | --- |
+| STT REST | https://docs.sarvam.ai/api-reference/speech-to-text/transcribe | 2026-12-29 |
+| TTS REST | https://docs.sarvam.ai/api-reference/text-to-speech/convert | 2026-12-29 |
+| TTS overview (languages, formats, limits) | https://docs.sarvam.ai/api/api-guides-tutorials/text-to-speech/overview | 2026-12-29 |
+| Chat completion v1 (Sarvam-105B) | https://docs.sarvam.ai/api-reference/chat/chat-completions-v1 (search-indexed official reference; primary page content seen through search extract) | 2026-12-29 |
+| Chat completion guide | https://docs.sarvam.ai/api/api-guides-tutorials/chat-completion/overview | 2026-12-29 |
+| Pricing (pages 1 and 2) | https://docs.sarvam.ai/api/getting-started/pricing | 2026-12-29 |
+| Rate limits | https://docs.sarvam.ai/api/getting-started/rate-limits | 2026-12-29 |
+| Commercial licensing | https://docs.sarvam.ai/api/getting-started/commercial-licensing | 2026-12-29 |
+
+## Authentication
+
+- STT and TTS: header `api-subscription-key: <key>`.
+- Chat completions `POST /v1/chat/completions`: `api-subscription-key` header, or
+  `Authorization: Bearer <token>`. The adapter uses the `api-subscription-key` header only.
+- Keys are read from configuration, never printed, logged or stored in repository files.
+
+## Speech to text: `POST https://api.sarvam.ai/speech-to-text`
 
 | Item | Verified value |
 | --- | --- |
-| Method and URL | `POST https://api.sarvam.ai/speech-to-text` |
-| Auth | header `api-subscription-key` |
-| Body | multipart form with a `file` field |
-| Audio length | up to 30 seconds on REST; longer audio requires the Batch API (not used here) |
+| Body | multipart form, field `file` |
+| Model | `saaras:v4` (default); `mode` defaults to `transcribe` |
+| Audio length | up to 30 s on REST (longer needs the Batch API, out of scope) |
 | Formats | WAV, MP3, AAC, AIFF, OGG, OPUS, FLAC, MP4/M4A, AMR, WMA, WebM, PCM |
-| Raw PCM | `input_audio_codec=pcm_s16le` at 16 kHz mono 16-bit only; `pcm_l16` and `pcm_raw` are not supported on this endpoint |
-| Model | `saaras:v4` (default and recommended); `saaras:v3` is legacy |
-| Mode | `transcribe` (default), `translate`, `verbatim`, `translit`, `codemix` |
-| `language_code` | BCP-47 from the list below, or `unknown` for auto-detect |
-| Odia code | **`od-IN`** (not `or-IN`) |
-| Timestamps | `timestamp_granularity` (`word` supported only by `saaras:v4` in transcribe, codemix, verbatim and translit; `segment`). `with_timestamps` is legacy |
-| Diarization | Not on REST; Batch API only, separate pricing (out of scope) |
-| Keyterms | up to 50 terms, 64 characters each, `saaras:v4` only, JSON array in one field |
-| Response | `request_id`, `transcript`, `language_code` (nullable), optional `words`/`segments`, optional `language_probability` |
+| Raw PCM | `input_audio_codec=pcm_s16le` at 16 kHz mono 16-bit only; `pcm_l16`, `pcm_raw` unsupported |
+| Language | `language_code` BCP-47; `unknown` auto-detects |
+| Odia | **`od-IN`** (not `or-IN`) |
+| Timestamps | `timestamp_granularity` (`word` only on `saaras:v4`); `with_timestamps` is legacy |
+| Keyterms | up to 50 terms, 64 characters each, `saaras:v4` only |
+| Response | `request_id`, `transcript`, `language_code` (nullable), optional `language_probability`, optional `words`/`segments` |
 | Errors | 400, 402, 403, 429, 500, 503 |
 
-Supported `language_code` values: `unknown`, `hi-IN`, `bn-IN`, `kn-IN`, `ml-IN`, `mr-IN`,
-`od-IN`, `pa-IN`, `ta-IN`, `te-IN`, `en-IN`, `gu-IN`, `as-IN`, `ur-IN`, `ne-IN`,
-`kok-IN`, `ks-IN`, `sd-IN`, `sa-IN`, `sat-IN`, `mni-IN`, `brx-IN`, `mai-IN`, `doi-IN`.
+STT `language_code` values: `unknown`, `hi-IN`, `bn-IN`, `kn-IN`, `ml-IN`, `mr-IN`, `od-IN`,
+`pa-IN`, `ta-IN`, `te-IN`, `en-IN`, `gu-IN`, `as-IN`, `ur-IN`, `ne-IN`, `kok-IN`, `ks-IN`,
+`sd-IN`, `sa-IN`, `sat-IN`, `mni-IN`, `brx-IN`, `mai-IN`, `doi-IN`.
 
-## Text to speech (REST)
+## Text to speech: `POST https://api.sarvam.ai/text-to-speech`
 
 | Item | Verified value |
 | --- | --- |
-| Method and URL | `POST https://api.sarvam.ai/text-to-speech` |
-| Auth | header `api-subscription-key` |
 | Body | JSON object |
-| `text` | 1 to 2,500 characters (REST) |
-| `language_code` | required; one of the 11 codes below |
-| Models | `bulbul:v4-flash` (recommended for new integrations); `bulbul:v3` is the API default when `model` is omitted, so the adapter must always send `model` explicitly |
-| Speakers | not shared between models; a mismatched speaker returns 400. v3 default `shubh`; v4-flash default `shubh_enhi_ads` |
-| `pace` | 0.5 to 2.0 (default 1.0) |
-| `pitch` | -0.5 to 0.5 (default 0.0) |
-| `loudness` | 0.1 to 2.5 (default 1.0) |
-| `temperature` | 0.01 to 1.0 (default 0.6) |
-| `speech_sample_rate` | 8000, 16000, 22050, 24000, 32000, 44100, 48000 Hz (REST; default 22050) |
-| `output_audio_codec` | default `wav`; `opus` requires a rate of 8000, 16000, 24000 or 48000 (not 22050) |
+| Model | **`bulbul:v3`** sent explicitly (API default when omitted is also v3; the adapter never relies on the default) |
+| Text | 1 to 2,500 characters (REST); the product cap is smaller and defined by the template layer |
+| `language_code` | required; one of `hi-IN`, `en-IN`, `bn-IN`, `gu-IN`, `kn-IN`, `ml-IN`, `mr-IN`, `od-IN`, `pa-IN`, `ta-IN`, `te-IN` |
+| Speaker | must match the model. v3 has 37 names; default `shubh` |
+| Ranges | `pace` 0.5–2.0 (1.0); `pitch` -0.5–0.5 (0.0); `loudness` 0.1–2.5 (1.0); `temperature` 0.01–1.0 (0.6) |
+| `speech_sample_rate` | REST: 8000, 16000, 22050, 24000, 32000, 44100, 48000 (default 22050) |
+| `output_audio_codec` | default `wav`; `mp3`, `aac`, `flac`, `opus`, `linear16`, `mulaw`, `alaw` also listed. `opus` needs 8000/16000/24000/48000 Hz |
+| `enable_cached_responses` | Beta; behaviour not guaranteed. **Must be `false`** for this product |
 | `enable_preprocessing` | default false |
-| `enable_cached_responses` | Beta; behaviour not guaranteed. **Must stay false** for this product |
-| `dict_id` | `p_` + 8 hex characters; unknown ID returns 404 |
-| Response | `request_id`, `audios` (list of base64 strings, decode before use) |
+| `dict_id` | `p_` + 8 hex; unknown returns 404 |
+| Response | `request_id`, `audios` (base64; decode before use) |
 | Errors | 400, 402, 403, 422, 429, 500 |
 
-Supported `language_code` values for TTS: `hi-IN`, `en-IN`, `bn-IN`, `gu-IN`, `kn-IN`,
-`ml-IN`, `mr-IN`, **`od-IN`**, `pa-IN`, `ta-IN`, `te-IN`. The TTS page calls these 11
-languages; the Odia code matches the STT code.
+Bulbul v3 limits equal Bulbul v4-flash limits per the official TTS page.
 
-## Decisions taken from this contract
+### Speakers for Bulbul v3 (official list)
 
-1. Odia code is `od-IN` for both STT and TTS. The adapter maps the app's `or` locale to
-   `od-IN` at one place, with a test. Odia remains **gated on native evaluation**
-   (D-19/Part M). Nothing here authorizes Odia production.
-2. STT is capped at 30 s and 6 MiB on the app side, which matches the Prompt 19 audio
-   limits. Longer audio is rejected, never truncated silently.
-3. TTS sends `model` explicitly as `bulbul:v4-flash`, and `enable_cached_responses=false`.
-   Private audio is never cached by the provider.
-4. TTS input is limited to the approved fixed templates and authorized job summaries.
-   The 2,500 character provider cap is not a product limit; the product cap is smaller
-   and defined by the template layer.
+shubh, aditya, ritu, priya, neha, rahul, pooja, rohan, simran, kavya, amit, dev, ishita,
+shreya, ratan, varun, manan, sumit, roopa, kabir, aayan, ashutosh, advait, anand, tanya,
+tarun, sunny, mani, gokul, vijay, shruti, suhani, mohit, kavitha, rehan, soham, rupali.
 
-## Open items (not verified; do not implement until verified)
+## Language model: `POST https://api.sarvam.ai/v1/chat/completions` (Sarvam-105B)
 
-- Pricing page 2 and the rupee-per-unit values for `saaras:v4` are not confirmed.
-  Earlier page 1 values (STT ₹0.49/min PAYG, TTS Bulbul v3 ₹3.00 and v4-flash ₹2.00 per
-  1,000 characters) must be re-verified before any micro-rupee price version is written.
-- Rate limits: the verified official page is https://docs.sarvam.ai/api/getting-started/rate-limits.
-  Not yet fetched; the search-snippet figures (20 req/min REST) are not authoritative.
-- Batch API, streaming and WebSocket are out of scope for Prompt 19.
-- Live provider execution stays disabled. No API key or account is used by this work.
+| Item | Verified value |
+| --- | --- |
+| Model | `sarvam-105b` (128K context). `sarvam-105b-conversations` (32K) is **not** approved |
+| Auth | `api-subscription-key` header |
+| Body | `model`, `messages` (roles per API), optional `temperature`, `top_p`, `reasoning_effort`, `max_tokens`, `stream`, `stop`, `response_format` |
+| Structured output | `response_format: {"type":"json_schema","json_schema":{...}}` (guaranteed schema) or `json_object` (valid JSON, no schema). The adapter uses `json_schema` only |
+| Reasoning | **on by default** (`reasoning_effort` default `medium`). Reasoning tokens bill as completion tokens and count toward `max_tokens`. The adapter sets `reasoning_effort` explicitly and records it in the price version |
+| `max_tokens` | default 2048; plan ceiling (Starter 4096, Pro 16384, Business 128000) |
+| Response | `choices[].message.content` (may be null when `finish_reason` is `length`), `usage.prompt_tokens`, `usage.completion_tokens`, `usage.total_tokens` |
+| Errors | 400, 403, 422, 429, 500 |
+
+Pre-release detail to re-verify before go-live: the v1 reference page is only seen through a
+search extract. Parameter ranges above come from that extract and must be rechecked against
+the live reference when the adapter is written.
+
+## Pricing (official, INR, excludes GST, verified 2026-12-29)
+
+Pay as you go (PAYG) rates. Plan rates are lower; this product uses **PAYG only**, because no
+plan or credit purchase is authorized.
+
+| Service | PAYG rate | Unit and rounding | Expiry |
+| --- | --- | --- | --- |
+| STT `saaras:v4` (REST) | ₹0.49 per minute | billed per second | none stated |
+| TTS `bulbul:v3` | ₹3.00 per 1,000 characters | rounded to the nearest character | none stated |
+| TTS `bulbul:v4-flash` (not used) | ₹2.00 per 1,000 characters | as above | none stated |
+| Sarvam-105B input | ₹10 per 1M tokens | per token | **Introductory pricing**, see below |
+| Sarvam-105B cached input | ₹0.25 per 1M tokens | per token | introductory |
+| Sarvam-105B output | ₹25 per 1M tokens | reasoning tokens bill as output | introductory |
+
+**Sarvam-105B introductory pricing.** The official pricing page lists `sarvam-105b` under
+"Introductory pricing", and states that introductory pricing applies to `sarvam-105b`,
+`sarvam-105b-conversations` and two DeepSeek models "through the end of 2026". The page does
+not state a separate end date for `sarvam-105b`. The conservative reading used here is
+**expiry at the end of 2026-12-31 Asia/Kolkata**. The price-version record must carry that
+expiry, and admission must fail closed after it unless a verified successor price is recorded.
+
+Currency note: the pricing page is in INR and states approximately ₹94 = $1. No conversion is
+used by this product.
+
+## Rate limits (PAYG, per account, verified 2026-12-29)
+
+| API | Limit |
+| --- | --- |
+| STT REST | 150 req/min |
+| TTS REST and HTTP stream | 150 req/min |
+| Sarvam-105B (`sarvam-105b`) | 60 req/min |
+| Batch STT (not used) | 20 req/min |
+
+Per-account enforcement, token-bucket replenishment. Over-limit responses are `429`. Plan
+limits are higher but not applicable (no paid plan authorized). Our own quotas (Prompt 19
+authorization) are stricter and are enforced in the application, not by the provider.
+
+## Errors and billing-relevant responses
+
+- `402` (`insufficient_quota_error`): credits exhausted. Distinct from `429`. Treated as
+  **provider refusal before execution** only when the response proves no work ran; otherwise
+  the attempt is UNKNOWN.
+- `429`: rate limit. The application never retries a billable call after an ambiguous submission.
+- `5xx` and timeouts after submission: UNKNOWN cost unless provider usage proves otherwise.
+
+## Commercial terms (official, verified 2026-12-29)
+
+- Output generated while credits are consumed on the account carries a production license
+  (per the Sarvam EULA). Free credits (₹100 for verified users) count.
+- Re-selling Sarvam voices or models as a standalone product is not permitted.
+- Instant voice cloning is out of scope. Only preset voices are approved.
+- Generated audio must be created on the company's own account and stored under the
+  retention rules of this product (no retention by default).
+
+## Locale mapping (application locale stays unchanged)
+
+| App locale | STT / TTS code | Note |
+| --- | --- | --- |
+| `en` | `en-IN` | verified |
+| `hi` | `hi-IN` | verified |
+| `or` | `od-IN` | verified in both STT and TTS lists; Odia production gated on native evaluation |
+
+## Open items (not verified; must not be implemented as fact)
+
+1. **Sarvam-105B pricing after the introductory period.** Expiry reading (2026-12-31) must be
+   confirmed on the live pricing page before any post-2026 charge is admitted.
+2. **Data retention, provider logging and caching for these endpoints.** The privacy and data
+   pages were not fetched. Until verified, the product treats every request as potentially
+   retained by the provider and sends redacted input only.
+3. **`sarvam-105b` v1 reference details** (exact `response_format` schema shape, `max_tokens`
+   plan ceiling by product tier) are seen only through search extracts. Recheck before the
+   adapter is written.
+4. **Pricing for STT `saaras:v4` at plan tiers and for Dictate** is not used.
+5. **Bulbul v3 output format support for `opus` on v3 specifically** is inherited from the
+   shared TTS page; not separately verified for v3.
+6. No live calls have been made. Every provider behaviour above is documentation-based.
