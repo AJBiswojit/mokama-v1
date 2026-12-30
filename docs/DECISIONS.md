@@ -2908,3 +2908,26 @@ No merged migration is modified.
 
 Scope limits recorded honestly: the attendance tests are executed, but a full 18-item
 requirement list is not held in the repository (see `docs/ATTENDANCE_EVIDENCE_MAPPING.md`).
+
+## D-16-Q — Attendance corrections from gap closure: arrival confirmation and finding provenance (2026-12-29)
+
+Two defects were found by executed gap tests and fixed with their regression tests.
+
+- **Arrival gate.** An hourly employer cancellation's trusted arrival is established by an
+  explicit employer or admin confirmation (`clock_in_confirmed_by` and `clock_in_confirmed_at`),
+  as for daily work, or by the other routes in D-16-O. Any admin or employer `CLOCKED_IN` event
+  is no longer sufficient. Dispute outcomes, including generic FAVOUR_WORKER decisions, and
+  cancellation side effects never establish arrival.
+- **Finding provenance.** Migration `0012` (unmerged on this branch) gains a BEFORE INSERT
+  trigger. A finding is accepted only when its approval is executed, for this operation, session,
+  assignment, maker and checker, with an active super-admin checker and maker ≠ checker. The
+  restricted role's INSERT privilege therefore cannot create an unapproved finding.
+
+**Waiver reachability (owner question, requirement 31).** Dispute waivers on service-created
+RECORD_ONLY obligations are structurally zero, because the protected entitlement equals the
+agreed obligation. A positive waiver is not reachable through the attendance sequence. This is
+proven by execution, not assumed. Positive-waiver identity is covered only by labelled
+database-fixture evidence. No waiver mechanism, financial policy or dispute eligibility was
+changed.
+
+Evidence: `docs/ATTENDANCE_EVIDENCE_MAPPING.md`.
