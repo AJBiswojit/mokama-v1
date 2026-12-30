@@ -217,22 +217,8 @@ async def test_g_favour_worker_decision_cannot_establish_qualifying_attendance(
         _decide_body(decision="FAVOUR_WORKER", split_worker_pct=None),
     )
     assert await _findings(sessionmaker, session_id) == []
-    from app.db.models.work import HourlySessionEvent
-
     async with UnitOfWork(sessionmaker) as uow:
-        events = (
-            (
-                await uow.session.raw.execute(
-                    select(HourlySessionEvent).where(HourlySessionEvent.session_id == session_id)
-                )
-            )
-            .scalars()
-            .all()
-        )
-        for e in events:
-            print("EVENT", e.actor_type, e.after_status, e.created_at, e.event_key)
         session_row = await uow.session.raw.get_one(HourlySession, session_id)
-        print("CLOCK_IN", session_row.clock_in_at, "CANCEL", CANCEL_AT)
         assert (
             await pay_cancellation._arrived(
                 uow.session, session_row, CANCEL_AT + dt.timedelta(hours=1)
