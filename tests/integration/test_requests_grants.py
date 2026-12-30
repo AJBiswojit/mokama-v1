@@ -512,7 +512,9 @@ async def test_no_second_offer_table_was_introduced(
     # ledger (work_finish_requests); Prompt 16 adds the additional-hours
     # authorization ledger and the worker attendance-correction ledger. None of
     # them is an offer table.
-    assert total == 72  # +dispute_allocations (Prompt 17)
+    # +dispute_allocations (Prompt 17); +hourly_attendance_findings (Prompt 19,
+    # owner-approved 0012: append-only attendance evidence, not an offer table).
+    assert total == 73
 
 
 async def test_accepted_assignment_terms_are_immutable_for_the_runtime_role(
