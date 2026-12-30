@@ -483,3 +483,101 @@ class HourlyAttendanceCorrection(UUIDPrimaryKey, Timestamped, Base):
     evidence: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="PENDING")
     resolved_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+
+
+class HourlyAttendanceFinding(UUIDPrimaryKey, CreatedAt, Base):
+    """Append-only adjudicated attendance for one hourly session (0012).
+
+    A qualifying determination establishes trusted arrival for the D-16-O guarantee. It is
+    not a clock-in, a wage or a settlement. Rows are guarded against UPDATE and DELETE.
+    """
+
+    __tablename__ = "hourly_attendance_findings"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["session_id"],
+            ["hourly_sessions.id"],
+            name="hourly_attendance_findings_session",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["assignment_id"],
+            ["booking_assignments.id"],
+            name="hourly_attendance_findings_assignment",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["dispute_id"],
+            ["disputes.id"],
+            name="hourly_attendance_findings_dispute",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["approval_id"],
+            ["admin_action_approvals.id"],
+            name="hourly_attendance_findings_approval",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["maker_admin_id"],
+            ["admin_users.id"],
+            name="hourly_attendance_findings_maker",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["checker_admin_id"],
+            ["admin_users.id"],
+            name="hourly_attendance_findings_checker",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint("session_id", name="uq_hourly_attendance_findings_session"),
+        UniqueConstraint("approval_id", name="uq_hourly_attendance_findings_approval"),
+        UniqueConstraint("idempotency_key", name="uq_hourly_attendance_findings_idem"),
+        CheckConstraint(
+            "determination IN ('QUALIFYING_ARRIVAL', 'NOT_ESTABLISHED')",
+            name="determination_valid",
+        ),
+        CheckConstraint(
+            "(determination = 'QUALIFYING_ARRIVAL') = (qualifying_arrival_at IS NOT NULL)",
+            name="arrival_matches_determination",
+        ),
+        CheckConstraint(
+            "money_effect IN ('none_negative', 'none_not_cancelled', 'held_protected_floor', "
+            "'record_only_topup', 'none_settled_review')",
+            name="money_effect_valid",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(evidence_refs) = 'array' AND jsonb_array_length(evidence_refs) >= 1",
+            name="evidence_refs_present",
+        ),
+        CheckConstraint("length(btrim(reason)) BETWEEN 1 AND 2000", name="reason_bounded"),
+        CheckConstraint("maker_admin_id <> checker_admin_id", name="maker_not_checker"),
+        CheckConstraint("executed_at >= decided_at", name="decision_order"),
+        Index("ix_hourly_attendance_findings_assignment", "assignment_id"),
+        {
+            "comment": (
+                "Append-only adjudicated attendance for hourly sessions. "
+                "Not a clock-in, wage or settlement."
+            )
+        },
+    )
+
+    session_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    assignment_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    dispute_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
+    approval_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    determination: Mapped[str] = mapped_column(String(32), nullable=False)
+    qualifying_arrival_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+    evidence_refs: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    evidence_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    material_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    policy_provenance: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    money_effect: Mapped[str] = mapped_column(String(40), nullable=False)
+    maker_admin_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    checker_admin_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    decided_at: Mapped[dt.datetime] = mapped_column(nullable=False)
+    executed_at: Mapped[dt.datetime] = mapped_column(nullable=False)
