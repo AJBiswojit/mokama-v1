@@ -14,6 +14,8 @@ approved overrides and exact policy wording are in `docs/DECISIONS.md`.
 | `e1c2efb7c74c` | `0002_postgresql_extensions` | Frozen DDL for the complete Prompt 02 table/index/constraint inventory. |
 | `0003_runtime_permissions` | `e1c2efb7c74c` | Non-owner `mokama_app` grants and deferred append-only/balanced ledger protections. |
 | `0004_schema_integrity` | `0003_runtime_permissions` | Immutable accepted-assignment and escrow-tranche terms; use persisted employment timezone rather than constraining every job to one timezone. |
+| `0005` through `0012` | see per-prompt sections below | Prompt 03 to Prompt 19 attendance revisions, each documented in its own section. |
+| `0013_ai_module` | `0012_hourly_attendance_findings` | Prompt 19 AI accounting: immutable price versions, database-enforced monthly budget counters, reservations and attempts. |
 
 At the end of Prompt 02 the linear head was `0004_schema_integrity`; later
 prompts advanced it through `0005_reference_data_contract`, `0006_auth_sessions`,
@@ -456,3 +458,21 @@ restrict `money_effect` to `none_negative`, `none_not_cancelled`, `held_protecte
 Unique keys: `session_id`, `approval_id`, `idempotency_key`. Trigger
 `guard_attendance_finding_immutability` rejects UPDATE and DELETE (SQLSTATE 55000).
 Grants: SELECT and INSERT only, for `mokama_app`.
+
+## Prompt 19 — AI accounting (`0013_ai_module`)
+
+Four tables. 77 application tables in total after this revision (73 at `0012`).
+
+| Table | Purpose | Database protections |
+| --- | --- | --- |
+| `ai_price_versions` | Verified provider price per provider, model, feature and billing unit, in integer micro-INR. | Immutable (UPDATE and DELETE refused, SQLSTATE 55000). Overlap refused per provider, model and feature under an advisory lock (SQLSTATE 23514). Expiry exclusive. Currency `INR` only. Source must be `https`. |
+| `ai_budget_counters` | Monthly `committed`, `reserved` and `unknown` micro-INR per IST period and scope (`global` or a feature). | `committed + reserved <= limit` and `unknown <= reserved` as CHECK constraints. Non-negative. Period format `YYYY-MM`. |
+| `ai_reservations` | One admitted request, holding its price version, IST period and reserved amount until committed, released or UNKNOWN. | Unique `reservation_key`. State check. Downgrade refused while any row exists. |
+| `ai_attempts` | Durable attempt identity, committed before any provider call. | Single in-flight attempt per reservation (partial unique index). Unique attempt number per reservation. |
+
+Runtime grants for `mokama_app`: `ai_price_versions` SELECT and INSERT; `ai_budget_counters`,
+`ai_reservations` and `ai_attempts` SELECT, INSERT and UPDATE. No DELETE. No TRUNCATE.
+
+Downgrade: guarded. Refuses with "refusing to discard AI accounting history" when any
+reservation or nonzero counter exists. Verified on the migration database: guard refusal with a live
+reservation, clean downgrade after a reset, and re-upgrade.
