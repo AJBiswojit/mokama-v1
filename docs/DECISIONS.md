@@ -2400,7 +2400,7 @@ never bonuses or additional-hour top-ups.
 | more than 12 h (`cancel_free_window_hours`) before start | none — principal refunded | none |
 | exactly 12 h before start | 25 % (`cancel_late_comp_pct`) | **none** (boundary equality is not "late") |
 | less than 12 h before start | 25 % | existing `employer_late_cancel` rule |
-| after trusted arrival / commencement | 50 % (`cancel_after_arrival_pct`) | existing rules |
+| after trusted arrival (employer/admin-confirmed clock-in, or an in-radius arrival check, or independently adjudicated qualifying attendance) | 50 % (`cancel_after_arrival_pct`) | existing rules |
 | after completion | full earned wages, no guarantee | existing rules |
 
 The worker receives `max(earned_base_wage, guarantee)`; the guarantee is carved
@@ -2408,8 +2408,19 @@ only from the session's own **base** principal (never an additional-work
 tranche), never beyond captured-and-available capacity, and never re-pays an
 amount already released by an earlier settlement. Earned wages are never
 refunded, reduced or replaced; the remainder of the base principal is refunded.
-`ON_THE_WAY` is not a trusted arrival — only the employer/admin clock-in
-confirmation (or a verified in-radius arrival check) is.
+`ON_THE_WAY` is not a trusted arrival. A worker's self-report alone does not
+establish the 50 % guarantee either. Trusted arrival is established only by an
+employer/admin-confirmed clock-in, a verified in-radius arrival check, or
+independently adjudicated qualifying attendance, under the applicable contract.
+The current code implements the first two; adjudicated attendance is recorded
+as a gap (see the attendance-adjudication note below) and does not yet establish
+trusted arrival.
+
+**Employer refusal does not block the worker.** An employer's refusal to confirm
+attendance must not remove the worker's ability to dispute and establish
+attendance through authorized evidence adjudication. Refusal is a signal, not a
+veto. Disputes may be raised from `CLOCKED_IN`, so the worker can always reach
+adjudication.
 
 **Unresolved attendance.** When the session is clocked in but not clocked out,
 the held-principal rule (D-16-J) still wins: an immediate percentage refund could
@@ -2420,6 +2431,20 @@ protected amount, and the principal stays reserved for the earned obligation. No
 minute is invented and nothing is force-settled. "Trusted arrival without
 performed work" therefore settles through a resolved clock-out (one recorded
 minute in the §3 regression): 20 000 paid, 20 000 refunded on a 40 000 session.
+
+**Deferred approval consumes the hold.** At approval (manual or auto), the
+protected base is `max(earned base, employer_cancel_compensation_hold guarantee)`,
+released only from the session's own base tranche and never twice. Examples on a
+40 000-paise base principal at the 50 % trusted guarantee (20 000):
+earned 10 000 → protected 20 000 → refund 20 000; earned 20 000 → protected
+20 000 → refund 20 000; earned 30 000 → protected 30 000 → refund 10 000.
+These are covered by `tests/integration/test_work_hourly_provider_confirmation.py`
+through provider confirmation, replay and ledger balance.
+
+**Attendance adjudication (gap).** Independently adjudicated qualifying attendance
+does not yet feed the trusted-arrival check. It is not implemented, and no new
+policy is introduced here; the owner must confirm the adjudication contract before
+it is wired in.
 
 **RECORD_ONLY.** The same policy is applied as an authorized obligation: the
 cancellation transition writes an `ExternalPaymentRecord` (and the evidence
