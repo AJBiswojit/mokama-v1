@@ -357,3 +357,27 @@ async def test_session_revoked_between_authorization_and_transaction_writes_noth
             )
             == 0
         )
+
+
+async def test_b_recent_totp_boundary_is_exact_at_the_http_boundary(env: Any) -> None:
+    """Requirement B: recent TOTP is valid strictly inside the five-minute window.
+
+    The recent-TOTP check runs in the request's authorization with the server clock. A
+    timestamp exactly five minutes old is expired; one second less is accepted.
+    """
+    client, e = env["client"], env["env"]
+    _employer, _worker, session_id = await _cancelled_session(e.sessionmaker)
+    now = e.clock.now()
+    admin = await e.admin()
+
+    expired_headers = await e.headers(admin, recent_at=now - dt.timedelta(minutes=5))
+    expired = await _propose(client, expired_headers, session_id)
+    assert expired.status_code == 403
+    assert expired.json()["error"]["details"]["reason"] == "recent_totp_required"
+
+    fresh_headers = await e.headers(
+        admin, recent_at=now - dt.timedelta(minutes=5) + dt.timedelta(seconds=1)
+    )
+    fresh = await _propose(client, fresh_headers, session_id)
+    assert fresh.status_code == 200, fresh.text
+    assert await _snapshot(e.sessionmaker, session_id) is not None
