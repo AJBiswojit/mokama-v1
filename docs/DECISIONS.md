@@ -2931,3 +2931,50 @@ database-fixture evidence. No waiver mechanism, financial policy or dispute elig
 changed.
 
 Evidence: `docs/ATTENDANCE_EVIDENCE_MAPPING.md`.
+
+## D-19 — AI module foundation: database-authoritative budget, draft-only outputs (2026-12-29)
+
+Status: implemented foundation. Not a complete AI rollout; see "Open" below.
+
+- **Default off.** `AI_ENABLED=false`. `AI_DISABLED_FEATURES` switches single features off without a
+  deploy; unknown names fail at startup. A disabled feature returns `AI_UNAVAILABLE` (HTTP 503),
+  and the caller presents the manual fallback.
+- **Money.** Integer micro-INR for AI cost and budgets; INR only; IST month periods from the
+  injectable Clock. Actual authorised provider expenditure is ₹0; the monthly ₹2,000 budget and
+  per-feature limits (STT ₹700, TTS ₹800, job parsing ₹300, dispute summaries ₹200) are simulated.
+- **Price versions** (`ai_price_versions`, migration `0013_ai_module`). Immutable. Exclusive expiry
+  at `2027-01-01T00:00:00+05:30`, documented as a MoKama internal safety boundary (not a
+  Sarvam-supplied timezone). Overlaps per provider, model and feature are refused by a trigger under
+  an advisory lock. Selection fails closed on none or ambiguous matches. Introductory Sarvam-105B
+  rates: ₹10 input, ₹0.25 cached, ₹25 output per 1M tokens. Cached input is never rounded to zero and
+  never assumed discounted. Rounding is conservative (ceiling on the aggregate).
+- **Database-authoritative admission** (`ai_budget_counters`). Counters are locked in a fixed order;
+  `committed + reserved <= limit` is enforced by a CHECK, so an overspend cannot be committed even if
+  application code is bypassed. A reservation holds the admitted price version and IST period;
+  later price changes never re-price it.
+- **Attempts and UNKNOWN.** A durable attempt row is committed before any provider call. At most one
+  attempt may be in flight per reservation (partial unique index). Only a provably unsent failure
+  releases capacity. A timeout, a lost response or usage above the reservation becomes UNKNOWN.
+  UNKNOWN stays inside `reserved` (`unknown <= reserved`), is never auto-released, and is cleared only
+  by an authorised reconciliation (`committed` with billing evidence, or `released` when the provider
+  evidences nothing billed). No public route exposes reconciliation yet.
+- **Outputs are drafts.** Strict Pydantic parsing with `extra="forbid"`; no repair-by-guessing.
+  Invalid output yields the manual fallback, and the usage is still charged. Job parsing returns a
+  draft only and never persists a job (only the confirmed `POST /jobs` path does).
+- **Risk flags are human-review only.** `AIRiskFlag.review_only` is a literal `True`. No automatic
+  suspension, rejection, Honour deduction or wage restriction exists or may be added without a new
+  decision.
+- **Model input.** `sanitize_for_model` masks phone numbers (including unprefixed Indian mobiles),
+  Aadhaar- and PAN-shaped IDs, long bank-like numbers, IFSC, e-mail, URLs and signed links. It
+  refuses EXIF-like metadata. It re-scans after masking and fails on any residue. The shared
+  `mask_phone_in_text` helper, which masks only `+`-prefixed numbers, is a known gap and is not
+  changed here.
+- **Providers.** Deterministic fakes only. A `NotSentError` is the sole path to a release. No live
+  Sarvam call exists in this repository state. The real adapter needs owner-supplied credentials and
+  spend approval.
+
+**Open (not implemented in this foundation):** STT and TTS pipelines, including safe audio
+validation and deletion, dispute assistance, duplicate detection, feedback and evaluation storage,
+admin usage and cost reporting, consent and retention enforcement for AI purposes, the reconciliation
+route, the AI_UNAVAILABLE error catalogue entry, and the 40-case inventory. Each is a separate
+workstream; none is claimed complete.
