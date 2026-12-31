@@ -145,6 +145,7 @@ async def reserve(
             or existing.period_key != period
         ):
             raise Conflict(details={"reason": "reservation_key_reused"})
+        await _assert_same_intent(session, existing, provider, model, bound)
         return _view(existing, replayed=True)
 
     try:
@@ -180,6 +181,30 @@ async def reserve(
     await session.flush()
     await repo.adjust_counters(session, period, scopes, reserved=amount, now=now)
     return _view(reservation, replayed=False)
+
+
+async def _assert_same_intent(
+    session: TransactionSession,
+    existing: AIReservation,
+    provider: str,
+    model: str,
+    bound: Bound,
+) -> None:
+    """A replayed key must describe the same request, not merely the same feature.
+
+    The stored price version is the one admitted, so recomputing the bound under it reproduces
+    the original reservation exactly without a schema change. Anything else is a conflicting
+    intent and is refused rather than silently returning the older reservation.
+    """
+    price = await repo.price_row(session, existing.price_version_id)
+    if price.provider != provider or price.model != model:
+        raise Conflict(details={"reason": "reservation_key_reused"})
+    try:
+        per_attempt = bound_cost_micro_inr(price, bound)
+    except PricingError as exc:
+        raise Conflict(details={"reason": "reservation_key_reused"}) from exc
+    if per_attempt * existing.max_attempts != existing.reserved_micro_inr:
+        raise Conflict(details={"reason": "reservation_key_reused"})
 
 
 async def begin_attempt(

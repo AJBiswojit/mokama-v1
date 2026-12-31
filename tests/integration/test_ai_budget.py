@@ -317,3 +317,18 @@ async def test_usage_above_reservation_is_unknown_not_silently_absorbed(
     assert counters["committed"] == 0
     assert counters["reserved"] == PER_ATTEMPT
     assert counters["unknown"] == PER_ATTEMPT
+
+
+async def test_same_key_conflicting_bound_is_refused_not_silently_replayed(
+    sessionmaker: Any, truncate_tables: None
+) -> None:
+    """A replay must match the original intent (provider, model, bound), not only the feature."""
+    await _seed_prices(sessionmaker)
+    original = await _reserve(sessionmaker, key="intent-key")
+    bigger = Bound(input_tokens=5000, output_tokens=2000)
+    with pytest.raises(Conflict) as info:
+        await _reserve(sessionmaker, key="intent-key", bound=bigger)
+    assert info.value.details["reason"] == "reservation_key_reused"
+    counter = await _counter(sessionmaker, "global")
+    assert counter["reserved"] == original["reserved_micro_inr"]
+    assert counter["committed"] == 0
