@@ -9,11 +9,17 @@ from typing import Any
 from sqlalchemy import func, select, text, update
 
 from app.core.uow import TransactionSession
-from app.db.models.ai import AIAttempt, AIBudgetCounter, AIPriceVersion, AIReservation
+from app.db.models.ai import (
+    AIAttempt,
+    AIBudgetCounter,
+    AIPriceClosure,
+    AIPriceVersion,
+    AIReservation,
+)
 from app.modules.ai.pricing import BillingUnit, Feature, PriceVersion
 
 
-def to_price(row: AIPriceVersion) -> PriceVersion:
+def to_price(row: AIPriceVersion, effective_until: dt.datetime | None = None) -> PriceVersion:
     return PriceVersion(
         version_id=str(row.id),
         provider=row.provider,
@@ -29,6 +35,7 @@ def to_price(row: AIPriceVersion) -> PriceVersion:
         cached_input_rate_micro_inr=row.cached_input_rate_micro_inr,
         output_rate_micro_inr=row.output_rate_micro_inr,
         rate_micro_inr=row.rate_micro_inr,
+        effective_until=effective_until,
     )
 
 
@@ -56,25 +63,41 @@ async def insert_price_version(session: TransactionSession, version: PriceVersio
 async def price_versions_for(
     session: TransactionSession, *, provider: str, model: str, feature: str
 ) -> list[PriceVersion]:
-    rows = (
-        (
-            await session.execute(
-                select(AIPriceVersion).where(
-                    AIPriceVersion.provider == provider,
-                    AIPriceVersion.model == model,
-                    AIPriceVersion.feature == feature,
-                )
-            )
+    result = await session.execute(
+        select(AIPriceVersion, AIPriceClosure.effective_until)
+        .outerjoin(AIPriceClosure, AIPriceClosure.price_version_id == AIPriceVersion.id)
+        .where(
+            AIPriceVersion.provider == provider,
+            AIPriceVersion.model == model,
+            AIPriceVersion.feature == feature,
         )
-        .scalars()
-        .all()
     )
-    return [to_price(row) for row in rows]
+    return [to_price(row, until) for row, until in result.all()]
 
 
 async def price_row(session: TransactionSession, price_id: uuid.UUID) -> PriceVersion:
     row: AIPriceVersion = await session.raw.get_one(AIPriceVersion, price_id)
-    return to_price(row)
+    until = await session.scalar(
+        select(AIPriceClosure.effective_until).where(AIPriceClosure.price_version_id == price_id)
+    )
+    return to_price(row, until)
+
+
+async def insert_price_closure(
+    session: TransactionSession,
+    *,
+    price_version_id: uuid.UUID,
+    effective_until: dt.datetime,
+    reason: str,
+) -> None:
+    session.raw.add(
+        AIPriceClosure(
+            price_version_id=price_version_id,
+            effective_until=effective_until,
+            reason=reason,
+        )
+    )
+    await session.flush()
 
 
 async def ensure_counters(

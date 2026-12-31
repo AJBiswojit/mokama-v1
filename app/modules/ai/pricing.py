@@ -11,6 +11,11 @@ Internal safety boundary (not a Sarvam-supplied timezone claim): an introductory
 admissible from ``effective_from`` (inclusive) to ``expires_at`` (exclusive). The Sarvam-105B
 introductory cutoff is ``2027-01-01T00:00:00+05:30`` as chosen by MoKama policy.
 
+Verification age (owner decision D-19-J): every price is stale at the start (00:00 IST) of the
+90th calendar day after ``verified_on``. The effective end of a version is the earliest of its
+explicit ``expires_at``, that stale instant, and any operator closure recorded in
+``ai_price_closures`` (a closure can only shorten a window, never extend it).
+
 This module is pure: it takes the current time as an argument and never reads a clock, never
 touches the database and never calls a provider.
 """
@@ -23,6 +28,16 @@ from enum import StrEnum
 
 MICRO_INR_PER_INR = 1_000_000
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30), name="Asia/Kolkata")
+
+# Owner-approved maximum verification age (D-19-J), in calendar days in IST.
+PRICE_MAX_VERIFICATION_AGE_DAYS = 90
+
+
+def stale_at(verified_on: dt.date) -> dt.datetime:
+    """The instant a verified price stops being admissible: 00:00 IST, 90 calendar days later."""
+    day = verified_on + dt.timedelta(days=PRICE_MAX_VERIFICATION_AGE_DAYS)
+    return dt.datetime.combine(day, dt.time(0, 0, 0), tzinfo=IST)
+
 
 # Sarvam-105B introductory pricing, verified 2026-12-29 (see docs/ai/SARVAM_PROVIDER_CONTRACT.md).
 SARVAM_105B_INTRO_EXPIRES_AT = dt.datetime(2027, 1, 1, 0, 0, 0, tzinfo=IST)
@@ -81,6 +96,9 @@ class PriceVersion:
     cached_input_rate_micro_inr: int | None = None
     output_rate_micro_inr: int | None = None
     rate_micro_inr: int | None = None
+    # Earliest operator closure (replacement or suspension) loaded from ``ai_price_closures``.
+    # It can only shorten the window. It is never part of the version's stored identity.
+    effective_until: dt.datetime | None = None
 
     def __post_init__(self) -> None:
         if not self.version_id or not self.provider or not self.model:
@@ -96,6 +114,11 @@ class PriceVersion:
                 raise PriceVersionInvalidError("expires_at_must_be_aware")
             if self.expires_at <= self.effective_from:
                 raise PriceVersionInvalidError("expiry_not_after_effective")
+        if self.effective_until is not None:
+            if self.effective_until.tzinfo is None:
+                raise PriceVersionInvalidError("closure_must_be_aware")
+            if self.effective_until <= self.effective_from:
+                raise PriceVersionInvalidError("closure_not_after_effective")
         for name in (
             "input_rate_micro_inr",
             "cached_input_rate_micro_inr",
@@ -115,13 +138,27 @@ class PriceVersion:
         elif self.rate_micro_inr is None:
             raise PriceVersionInvalidError("rate_required")
 
+    def effective_end(self) -> dt.datetime:
+        """The exclusive end of the admissible window: the earliest of expiry, stale, closure."""
+        ends = [stale_at(self.verified_on)]
+        if self.expires_at is not None:
+            ends.append(self.expires_at)
+        if self.effective_until is not None:
+            ends.append(self.effective_until)
+        return min(ends)
+
     def is_admissible(self, at: dt.datetime) -> bool:
-        """True only inside [effective_from, expires_at). Naive datetimes are refused."""
+        """True only inside [effective_from, effective_end). Naive datetimes are refused.
+
+        A version verified after ``at`` (in IST) is never admissible at ``at``.
+        """
         if at.tzinfo is None:
             raise PriceVersionInvalidError("clock_value_must_be_aware")
         if at < self.effective_from:
             return False
-        return self.expires_at is None or at < self.expires_at
+        if at.astimezone(IST).date() < self.verified_on:
+            return False
+        return at < self.effective_end()
 
 
 def require_admissible(version: PriceVersion, at: dt.datetime) -> PriceVersion:

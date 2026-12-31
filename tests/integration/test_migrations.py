@@ -1922,10 +1922,12 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
         ("hourly_attendance_findings", p)
         for p in ("SELECT", "INSERT")
     } | {
-        # Prompt 19 (0013): AI accounting. Price versions are read-only at runtime (SELECT).
-        # Counters, reservations and attempts are SELECT, INSERT, with UPDATE granted only per
-        # column (table-level UPDATE is absent; see test_ai_accounting_update_is_column_scoped).
+        # Prompt 19 (0013): AI accounting. Price versions and their closures are read-only at
+        # runtime (SELECT). Counters, reservations and attempts are SELECT, INSERT, with UPDATE
+        # granted only per column (table-level UPDATE is absent; see
+        # test_ai_accounting_update_is_column_scoped).
         ("ai_price_versions", "SELECT"),
+        ("ai_price_closures", "SELECT"),
     } | {
         (table, p)
         for table in ("ai_budget_counters", "ai_reservations", "ai_attempts")
@@ -1968,6 +1970,7 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
             "hourly_attendance_findings",
             # Prompt 19 (0013) AI accounting tables.
             "ai_price_versions",
+            "ai_price_closures",
             "ai_budget_counters",
             "ai_reservations",
             "ai_attempts",

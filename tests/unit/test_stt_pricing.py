@@ -61,8 +61,12 @@ def test_repeated_one_second_requests_never_cost_less_than_their_rounded_seconds
 
 
 def test_speech_price_has_no_invented_expiry_and_is_not_the_llm_window(stt: PriceVersion) -> None:
+    # No provider expiry is invented. The only end is the D-19-J staleness boundary: 90 calendar
+    # days after verification, at 00:00 IST. The price is admissible up to that instant only.
     assert stt.expires_at is None
-    assert stt.is_admissible(dt.datetime(2027, 6, 1, tzinfo=IST))
+    assert stt.is_admissible(dt.datetime(2027, 3, 28, 23, 59, 59, 999_999, tzinfo=IST))
+    assert not stt.is_admissible(dt.datetime(2027, 3, 29, 0, 0, tzinfo=IST))
+    assert not stt.is_admissible(dt.datetime(2027, 6, 1, tzinfo=IST))
     # The LLM introductory window is unrelated and still ends at its approved cutoff.
     llm = sarvam_105b_intro_versions(verified_on=VERIFIED)[0]
     assert llm.expires_at == SARVAM_105B_INTRO_EXPIRES_AT

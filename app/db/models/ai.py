@@ -61,6 +61,30 @@ class AIPriceVersion(UUIDPrimaryKey, CreatedAt, Base):
     rate_micro_inr: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
 
+class AIPriceClosure(Base):
+    """Append-only operator closure that ends one price version's window early (D-19-J).
+
+    A closure is written only by the operator path with its replacement or suspension. It never
+    extends a window, and the database refuses every update and delete.
+    """
+
+    __tablename__ = "ai_price_closures"
+    __table_args__ = (
+        CheckConstraint("length(btrim(reason)) BETWEEN 1 AND 200", name="ai_price_closures_reason"),
+        {"comment": ("Append-only operator closures that end an AI price window early (D-19-J).")},
+    )
+
+    price_version_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(
+            "ai_price_versions.id", ondelete="RESTRICT", name="fk_ai_price_closures_version"
+        ),
+        primary_key=True,
+    )
+    effective_until: Mapped[dt.datetime] = mapped_column(nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    recorded_at: Mapped[dt.datetime] = mapped_column(nullable=False, server_default=text("now()"))
+
+
 class AIBudgetCounter(Base):
     """Monthly budget per IST period and scope. ``committed + reserved <= limit`` in the DB."""
 

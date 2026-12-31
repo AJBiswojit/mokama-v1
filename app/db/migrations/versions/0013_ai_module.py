@@ -3,8 +3,13 @@
 Adds four tables. Money is integer micro-INR (1 INR = 1,000,000 micro-INR); no floats.
 
 - ``ai_price_versions``: immutable, verified price versions per provider, model, feature and
-  billing unit. Versions for the same provider, model and feature may never overlap; the
-  effective window is [effective_from, expires_at) with the expiry exclusive.
+  billing unit. Versions for the same provider, model and feature may never overlap. The
+  effective window ends at the earliest of ``expires_at`` (exclusive), 00:00 IST on the 90th day
+  after ``verified_on`` (owner decision D-19-J), and any closure. A version may not start at or
+  after its own stale instant.
+- ``ai_price_closures``: append-only operator closures. A closure ends a version's window early
+  at ``effective_until``, so a replacement or suspension can start at that instant. Closures only
+  shorten windows. They are immutable, one per version, and SELECT-only for the runtime role.
 - ``ai_budget_counters``: one row per IST month and scope (``global`` or a feature). Database
   CHECK constraints refuse any row where committed + reserved exceeds the limit. Unknown
   outcomes stay inside reserved and are tracked separately.
@@ -47,26 +52,77 @@ END
 $guard$
 """
 
+# Owner decision D-19-J: a verified price is stale at 00:00 IST on the 90th day after verified_on.
+# The same expression is used for every window end below, so the database and the Python selector
+# (``app.modules.ai.pricing.PriceVersion.effective_end``) agree on every instant.
+_STALE_AT = "((verified_on + 90)::timestamp AT TIME ZONE 'Asia/Kolkata')"
+
 _NO_OVERLAP = """
 CREATE OR REPLACE FUNCTION public.guard_ai_price_version_overlap()
 RETURNS trigger LANGUAGE plpgsql AS $guard$
+DECLARE
+    new_end timestamptz;
 BEGIN
     PERFORM pg_advisory_xact_lock(
         hashtext(NEW.provider || '|' || NEW.model || '|' || NEW.feature)
     );
+    new_end := LEAST(
+        COALESCE(NEW.expires_at, 'infinity'::timestamptz),
+        (NEW.verified_on + 90)::timestamp AT TIME ZONE 'Asia/Kolkata'
+    );
+    IF NEW.effective_from >= (NEW.verified_on + 90)::timestamp AT TIME ZONE 'Asia/Kolkata' THEN
+        RAISE EXCEPTION 'AI price version starts after its verification window'
+            USING ERRCODE = '23514',
+                  CONSTRAINT = 'ai_price_versions_not_stale_at_start';
+    END IF;
     IF EXISTS (
         SELECT 1 FROM public.ai_price_versions p
          WHERE p.provider = NEW.provider
            AND p.model = NEW.model
            AND p.feature = NEW.feature
            AND p.id <> NEW.id
-           AND NEW.effective_from < COALESCE(p.expires_at, 'infinity'::timestamptz)
-           AND p.effective_from < COALESCE(NEW.expires_at, 'infinity'::timestamptz)
+           AND NEW.effective_from < LEAST(
+                 COALESCE(p.expires_at, 'infinity'::timestamptz),
+                 (p.verified_on + 90)::timestamp AT TIME ZONE 'Asia/Kolkata',
+                 COALESCE((SELECT c.effective_until FROM public.ai_price_closures c
+                            WHERE c.price_version_id = p.id), 'infinity'::timestamptz))
+           AND p.effective_from < new_end
     ) THEN
         RAISE EXCEPTION 'overlapping AI price versions' USING ERRCODE = '23514',
             CONSTRAINT = 'ai_price_versions_no_overlap';
     END IF;
     RETURN NEW;
+END
+$guard$
+"""
+
+_CLOSURE_GUARD = """
+CREATE OR REPLACE FUNCTION public.guard_ai_price_closure_insert()
+RETURNS trigger LANGUAGE plpgsql AS $guard$
+DECLARE
+    v_provider text;
+    v_model text;
+    v_feature text;
+    v_from timestamptz;
+BEGIN
+    SELECT p.provider, p.model, p.feature, p.effective_from
+      INTO v_provider, v_model, v_feature, v_from
+      FROM public.ai_price_versions p WHERE p.id = NEW.price_version_id;
+    PERFORM pg_advisory_xact_lock(hashtext(v_provider || '|' || v_model || '|' || v_feature));
+    IF NEW.effective_until <= v_from THEN
+        RAISE EXCEPTION 'closure must end after the version starts' USING ERRCODE = '23514',
+            CONSTRAINT = 'ai_price_closures_after_start';
+    END IF;
+    RETURN NEW;
+END
+$guard$
+"""
+
+_CLOSURE_IMMUTABLE = """
+CREATE OR REPLACE FUNCTION public.guard_ai_price_closure_immutable()
+RETURNS trigger LANGUAGE plpgsql AS $guard$
+BEGIN
+    RAISE EXCEPTION 'AI price closures are immutable' USING ERRCODE = '55000';
 END
 $guard$
 """
@@ -128,6 +184,32 @@ def upgrade() -> None:
         "CREATE TRIGGER guard_ai_price_versions_overlap BEFORE INSERT "
         "ON public.ai_price_versions FOR EACH ROW "
         "EXECUTE FUNCTION public.guard_ai_price_version_overlap()"
+    )
+    op.execute(
+        """
+        CREATE TABLE public.ai_price_closures (
+            price_version_id uuid NOT NULL,
+            effective_until timestamptz NOT NULL,
+            reason text NOT NULL,
+            recorded_at timestamptz NOT NULL DEFAULT now(),
+            CONSTRAINT pk_ai_price_closures PRIMARY KEY (price_version_id),
+            CONSTRAINT fk_ai_price_closures_version FOREIGN KEY (price_version_id)
+                REFERENCES public.ai_price_versions (id) ON DELETE RESTRICT,
+            CONSTRAINT ai_price_closures_reason CHECK (length(btrim(reason)) BETWEEN 1 AND 200)
+        )
+        """
+    )
+    op.execute(_CLOSURE_GUARD)
+    op.execute(_CLOSURE_IMMUTABLE)
+    op.execute(
+        "CREATE TRIGGER guard_ai_price_closures_insert BEFORE INSERT "
+        "ON public.ai_price_closures FOR EACH ROW "
+        "EXECUTE FUNCTION public.guard_ai_price_closure_insert()"
+    )
+    op.execute(
+        "CREATE TRIGGER guard_ai_price_closures_immutable BEFORE UPDATE OR DELETE "
+        "ON public.ai_price_closures FOR EACH ROW "
+        "EXECUTE FUNCTION public.guard_ai_price_closure_immutable()"
     )
 
     op.execute(
@@ -246,6 +328,11 @@ def upgrade() -> None:
     )
     # Least privilege (Prompt 19 §6): the runtime role reads prices but never creates them.
     op.execute("GRANT SELECT ON TABLE public.ai_price_versions TO mokama_app")
+    op.execute("GRANT SELECT ON TABLE public.ai_price_closures TO mokama_app")
+    op.execute(
+        "COMMENT ON TABLE public.ai_price_closures IS "
+        "'Append-only operator closures that end an AI price window early (D-19-J).'"
+    )
     # Column-scoped UPDATE (Prompt 19 §6). Financial facts and identities are never writable by the
     # runtime role: reserved amounts, price bindings, limits, request fingerprints and linkage stay
     # read-only. The runtime writes only the lifecycle and settlement columns it owns.
@@ -440,6 +527,10 @@ def downgrade() -> None:
                 RAISE EXCEPTION 'refusing to discard AI accounting history'
                     USING DETAIL = 'ai_reservations or ai_budget_counters holds money';
             END IF;
+            IF EXISTS (SELECT 1 FROM public.ai_price_closures) THEN
+                RAISE EXCEPTION 'refusing to discard AI price history'
+                    USING DETAIL = 'ai_price_closures holds replacement or suspension records';
+            END IF;
         END
         $guard$
         """
@@ -447,6 +538,9 @@ def downgrade() -> None:
     op.execute("DROP TABLE IF EXISTS public.ai_attempts")
     op.execute("DROP TABLE IF EXISTS public.ai_reservations")
     op.execute("DROP TABLE IF EXISTS public.ai_budget_counters")
+    op.execute("DROP TABLE IF EXISTS public.ai_price_closures")
     op.execute("DROP TABLE IF EXISTS public.ai_price_versions")
+    op.execute("DROP FUNCTION IF EXISTS public.guard_ai_price_closure_immutable()")
+    op.execute("DROP FUNCTION IF EXISTS public.guard_ai_price_closure_insert()")
     op.execute("DROP FUNCTION IF EXISTS public.guard_ai_price_version_overlap()")
     op.execute("DROP FUNCTION IF EXISTS public.guard_ai_price_version_immutable()")

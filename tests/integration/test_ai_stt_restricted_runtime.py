@@ -101,6 +101,9 @@ async def test_stt_lifecycle_and_privilege_boundaries_under_mokama_app(
         assert recovered["attempts"].count("unknown") == 2  # both earlier attempts stay UNKNOWN
         assert "submitting" not in recovered["attempts"]
         assert recovered["committed"] == ONE_SECOND_COST  # recovery never settles or releases
+        # The confirmed reservation stays committed. Both exposures stay UNKNOWN at full bound.
+        assert sorted(recovered["reservations"]) == ["committed", "unknown", "unknown"]
+        assert recovered["unknown"] == 2 * RESERVED_BOUND
 
         # Privilege boundaries. Each statement is refused in its own transaction.
         await _denied(
