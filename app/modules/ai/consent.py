@@ -53,7 +53,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Final, Literal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.core.clock import Clock
 from app.core.errors import AppError, Forbidden, ValidationFailed
@@ -337,6 +337,8 @@ async def grant(
                     version=notice.version,
                     content_sha256=notice.content_sha256,
                     language=language,
+                    # Stamped inside the account lock: stamp order equals commit order.
+                    created_at=func.clock_timestamp(),
                     granted=True,
                     granted_at=now,
                     withdrawn_at=None,
@@ -381,6 +383,8 @@ async def withdraw(
                     version=latest.version,
                     content_sha256=latest.content_sha256,
                     language=latest.language,
+                    # Stamped inside the account lock: stamp order equals commit order.
+                    created_at=func.clock_timestamp(),
                     granted=False,
                     granted_at=None,
                     withdrawn_at=now,
