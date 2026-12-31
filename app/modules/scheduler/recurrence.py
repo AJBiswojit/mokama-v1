@@ -38,6 +38,30 @@ def occurrence_run_at(ist_date: dt.date, spec: RecurrenceSpec) -> dt.datetime:
     return local.replace(tzinfo=BUSINESS_TZ).astimezone(dt.UTC)
 
 
+def latest_due_hour(now: dt.datetime) -> dt.datetime:
+    """The most recent top-of-hour IST instant at or before ``now`` (hourly catch-up)."""
+    local = now.astimezone(BUSINESS_TZ).replace(minute=0, second=0, microsecond=0)
+    return local.astimezone(dt.UTC)
+
+
+def hourly_entity_id(action_type: str, hour_utc: dt.datetime) -> uuid.UUID:
+    """Deterministic entity id for one hourly occurrence.
+
+    Per hour, not per day: ``uq_scheduled_actions_active_entity`` allows one pending or running
+    action per ``(action_type, entity_id)``, so a shared daily id would block the next hour.
+    """
+    local = hour_utc.astimezone(BUSINESS_TZ)
+    return uuid.uuid5(
+        uuid.NAMESPACE_URL,
+        f"https://mokama.invalid/scheduler/hourly/{action_type}/{local.strftime('%Y-%m-%dT%H')}",
+    )
+
+
+def hourly_logical_key(action_type: str, hour_utc: dt.datetime, generation: int) -> str:
+    local = hour_utc.astimezone(BUSINESS_TZ)
+    return f"{action_type}:hourly:{local.strftime('%Y-%m-%dT%H')}:v{generation}"
+
+
 def latest_due_occurrence(spec: RecurrenceSpec, now: dt.datetime) -> tuple[dt.date, dt.datetime]:
     """The most recent occurrence whose run time is <= ``now`` (due boundary)."""
     now_local = now.astimezone(BUSINESS_TZ)
@@ -65,6 +89,24 @@ async def materialize_due(
         if registry.get(spec.action_type) is None:
             continue  # never schedule an unimplemented action
         assert spec.recurrence is not None
+        if spec.recurrence.hourly:
+            run_at = latest_due_hour(now)
+            key = hourly_logical_key(spec.action_type, run_at, 1)
+            if await repository.existing_occurrence(session, key) is not None:
+                continue
+            result = await service.schedule(
+                session,
+                action_type=spec.action_type,
+                entity_type="recurring_occurrence",
+                entity_id=hourly_entity_id(spec.action_type, run_at),
+                run_at=run_at,
+                registry=registry,
+                payload={},
+                logical_key=key,
+            )
+            if result.created:
+                created.append(result.action)
+            continue
         ist_date, run_at = latest_due_occurrence(spec.recurrence, now)
         key = service.occurrence_logical_key(spec.action_type, ist_date, 1)
         if await repository.existing_occurrence(session, key) is not None:

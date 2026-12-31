@@ -130,10 +130,16 @@ class RequestExpirePayload(BaseModel):
 
 @dataclass(frozen=True, slots=True)
 class RecurrenceSpec:
-    """Daily recurrence in Asia/Kolkata with bounded catch-up (decision a)."""
+    """Recurrence with bounded catch-up (decision a).
 
-    ist_time: str
+    Daily by default (``ist_time`` in Asia/Kolkata). ``hourly=True`` runs at the top of every
+    IST hour and ignores ``ist_time``; it exists for the TTS cache sweep (D-19-M, target physical
+    deletion within 24 hours). Catch-up is still the latest due occurrence only.
+    """
+
+    ist_time: str = "00:00"
     catch_up: str = "latest_due_occurrence_only"
+    hourly: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +220,34 @@ def _recurring(
         notifications_audit=notifications,
         readiness=readiness,
         recurrence=RecurrenceSpec(ist_time=ist_time),
+    )
+
+
+def _hourly(
+    action_type: str,
+    owner: str,
+    outcome: str,
+    notifications: str,
+    *,
+    readiness: str = "future",
+) -> TimerSpec:
+    return TimerSpec(
+        action_type=action_type,
+        owner_prompt=owner,
+        entity_type="recurring_occurrence",
+        payload_model=EmptyPayload,
+        identity_scope=f"{action_type}:hourly:<IST hour>:v<generation>",
+        due_rule=(
+            "hourly at the top of each hour, Asia/Kolkata; catch-up: latest due occurrence only"
+        ),
+        timezone="Asia/Kolkata business hour; stored UTC",
+        prerequisites="occurrence not already materialized in any lifecycle state",
+        outcome=outcome,
+        cancellation="cancelled when the owning maintenance feature is withdrawn",
+        retry_contract=DEFAULT_RETRY,
+        notifications_audit=notifications,
+        readiness=readiness,
+        recurrence=RecurrenceSpec(hourly=True),
     )
 
 
@@ -464,6 +498,15 @@ MANIFEST: tuple[TimerSpec, ...] = (
         "03:00",
         "read-only Honour chain verification (Prompt 08 handler); never repairs or mutates scores",
         "deduplicated audit alerts (honour.verify_mismatch)",
+        readiness="implemented",
+    ),
+    _hourly(
+        "TTS_CACHE_SWEEP",
+        "19",
+        "expire, invalidate and physically delete private TTS audio (D-19-M); bounded batches; "
+        "resumable; retries transient storage failures; never touches AI accounting",
+        "structured error log for persistent deletion failures "
+        "(ai_tts_deletion_persistent_failure); rows stay pending",
         readiness="implemented",
     ),
     _recurring(

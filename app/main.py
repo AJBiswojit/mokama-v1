@@ -40,7 +40,11 @@ from app.modules.admin_console.router import router as admin_console_router
 from app.modules.ai.consent_router import router as ai_consent_router
 from app.modules.ai.feature_router import router as ai_feature_router
 from app.modules.ai.router import router as ai_router
-from app.modules.ai.sarvam.provider import build_llm_provider, build_stt_provider
+from app.modules.ai.sarvam.provider import (
+    build_llm_provider,
+    build_stt_provider,
+    build_tts_provider,
+)
 from app.modules.auth.router import router as auth_router
 from app.modules.discovery.router import router as discovery_router
 from app.modules.disputes.router import router as disputes_router
@@ -148,6 +152,9 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
         if not hasattr(application.state, "stt_provider"):
             application.state.stt_provider = build_stt_provider(settings)
         stt_provider = application.state.stt_provider
+        if not hasattr(application.state, "tts_provider"):
+            application.state.tts_provider = build_tts_provider(settings)
+        tts_provider = application.state.tts_provider
         # Built eagerly so a request never pays construction cost, and so the
         # scripts are registered once per process.
         application.state.rate_limiter = RateLimiter(SlidingWindowLimiter(redis_client), settings)
@@ -187,6 +194,8 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
                     await llm_provider.aclose()
                 if stt_provider is not None and hasattr(stt_provider, "aclose"):
                     await stt_provider.aclose()
+                if tts_provider is not None and hasattr(tts_provider, "aclose"):
+                    await tts_provider.aclose()
             finally:
                 emit_async_diagnostic("lifespan", "before_engine_dispose")
                 await engine.dispose()

@@ -83,6 +83,8 @@ markers = [
   "integration_guard: meta-test; fails instead of skipping when services are absent",
   # Contract tests for guarantees that a later prompt must satisfy. Registered
   # now so the skip is explicit and visible; see tests/integration/test_durable_key_contract.py.
+  # Marks a test that must run without the price catalogue provisioned (fallback before spend).
+  "no_price: run the test with no TTS price version provisioned",
   "future_contract: registered contract test that activates when a later prompt lands its table",
 ]
 filterwarnings = ["error::DeprecationWarning:app.*", "error::DeprecationWarning:tests.*"]

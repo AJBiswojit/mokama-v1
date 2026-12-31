@@ -60,6 +60,7 @@ from app.core.errors import AppError, Forbidden, ValidationFailed
 from app.core.uow import TransactionSession, UnitOfWork
 from app.db.models.enums import ConsentType
 from app.db.models.identity import Consent, User
+from app.modules.ai import tts_cache
 from app.modules.ai.budget import AIUnavailableError
 from app.modules.discovery import eligibility as discovery_eligibility
 
@@ -393,6 +394,12 @@ async def withdraw(
                 )
             )
             await uow.session.flush()
+            if purpose in (PURPOSE_AI_PROCESSING, PURPOSE_VOICE_PROCESSING):
+                # Text-to-speech needs both purposes, so withdrawing either invalidates the
+                # account's cached audio in this same transaction (owner decision D-19-M).
+                await tts_cache.invalidate_account(
+                    uow.session, account=account, reason="consent_withdrawn", now=now
+                )
             result = {"purpose": purpose, "granted": False, "changed": True}
     return result
 

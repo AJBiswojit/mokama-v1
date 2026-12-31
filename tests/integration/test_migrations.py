@@ -36,7 +36,7 @@ logger = get_logger(__name__)
 
 #: Prompt 01 remains the ancestor; Prompt 02 owns the current linear head.
 PROMPT_01_REVISION = "0001_idempotency_keys"
-HEAD_REVISION = "0013_ai_module"
+HEAD_REVISION = "0014_ai_tts_audio"
 #: Prompt 01 alone owns this infrastructure table. Prompt 02 extends, never recreates it.
 PROMPT_01_TABLES = {"idempotency_keys", "alembic_version"}
 
@@ -430,7 +430,7 @@ def test_scratch_table_detection_separates_leaks_from_schema() -> None:
 def test_prompt_02_extends_prompt_01_without_recreating_its_table(alembic_target: str) -> None:
     """Prompt 01's revision/table ownership stays stable as Prompt 02 advances."""
     assert PROMPT_01_REVISION == "0001_idempotency_keys"
-    assert HEAD_REVISION == "0013_ai_module"
+    assert HEAD_REVISION == "0014_ai_tts_audio"
     assert "0006_auth_sessions" in _output(_alembic("history", database_url=alembic_target))
     assert {"idempotency_keys", "alembic_version"} == PROMPT_01_TABLES
 
@@ -1790,6 +1790,22 @@ _AI_UPDATE_COLUMNS: dict[str, set[str]] = {
         "authoritative_micro_inr",
     },
     "ai_attempts": {"state", "finished_at"},
+    # Prompt 19 (0014): TTS audio index. Identity and expiry are immutable by trigger; only the
+    # lifecycle columns below are runtime-updatable. Rows are never deleted at runtime.
+    "ai_tts_audio": {
+        "status",
+        "byte_size",
+        "invalidated_at",
+        "invalidation_reason",
+        "deletion_state",
+        "deleted_at",
+        "deletion_attempts",
+        "next_attempt_at",
+        "lease_token",
+        "lease_expires_at",
+        "last_error",
+        "updated_at",
+    },
 }
 
 
@@ -1930,7 +1946,7 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
         ("ai_price_closures", "SELECT"),
     } | {
         (table, p)
-        for table in ("ai_budget_counters", "ai_reservations", "ai_attempts")
+        for table in ("ai_budget_counters", "ai_reservations", "ai_attempts", "ai_tts_audio")
         for p in ("SELECT", "INSERT")
     } | {
         # Optional redacted evaluation records: UPDATE is only the one-way deletion
@@ -1975,6 +1991,7 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
             "ai_reservations",
             "ai_attempts",
             "ai_evaluation_records",
+            "ai_tts_audio",
         }
     ), "existing table reads must be unchanged by 0005/0006"
 

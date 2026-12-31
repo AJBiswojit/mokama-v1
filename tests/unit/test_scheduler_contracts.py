@@ -159,6 +159,7 @@ def test_every_recurring_type_has_a_recurring_spec() -> None:
         "RETENTION_JOBS",
         "RECONCILE",
         "DISPUTE_OVERDUE_DIGEST",
+        "TTS_CACHE_SWEEP",
     }
 
 

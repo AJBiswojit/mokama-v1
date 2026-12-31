@@ -27,6 +27,7 @@ class Storage(Protocol):
     ) -> str: ...
     async def read(self, key: str, limit: int, version: str | None = None) -> bytes: ...
     async def put_final(self, key: str, content: bytes) -> str | None: ...
+    async def delete_final(self, key: str) -> None: ...
     async def download_url(
         self, file_id: uuid.UUID, key: str, expires: int, version: str | None = None
     ) -> str: ...
@@ -172,6 +173,28 @@ class LocalStorage:
         await asyncio.to_thread(write)
         return None
 
+    async def delete_final(self, key: str) -> None:
+        """Remove one final object. Idempotent: a missing object is success.
+
+        Only keys under ``final/`` with a validated random basename are reachable. The unlink is
+        relative to the opened category directory, so a symlink at the name is removed as a link
+        and never followed, and nothing outside the category can be named.
+        """
+        assert_no_active_transaction("storage deletion")
+        if not key.startswith("final/"):
+            raise ValidationFailed(details={"reason": "invalid_storage_identity"})
+        path = self._path(key)
+
+        def remove() -> None:
+            directory = self._directory_fd("final")
+            try:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(path.name, dir_fd=directory)
+            finally:
+                os.close(directory)
+
+        await asyncio.to_thread(remove)
+
 
 class S3Storage:
     """S3-compatible private storage; boto3 is always run off the event loop."""
@@ -258,6 +281,17 @@ class S3Storage:
             if exc.response.get("Error", {}).get("Code") in {"PreconditionFailed", "412"}:
                 raise FileExistsError("immutable object already present") from exc
             raise
+
+    async def delete_final(self, key: str) -> None:
+        """Delete one final object. Idempotent: S3 reports success for an absent key."""
+        assert_no_active_transaction("s3 deletion")
+        if not key.startswith("final/"):
+            raise ValidationFailed(details={"reason": "invalid_storage_identity"})
+
+        def remove() -> None:
+            self.client.delete_object(Bucket=self.bucket, Key=key)
+
+        await asyncio.to_thread(remove)
 
 
 def make_storage(settings: Settings) -> Storage:

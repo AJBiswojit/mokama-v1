@@ -126,11 +126,12 @@ Labels follow the same vocabulary. Rows marked NOT_STARTED are not implemented a
 | Batch 19A closure D: independent scratch downgrade refusals per fact type | NOT_STARTED | — | Only populated-money refusal in the drill |
 | Batch 19A closure E: route matrix for discrepancy and legacy reconcile; AI-disabled approved reconciliation | NOT_STARTED in this session | — | Prior coverage: `test_admin_security.py` `ai-accounting` section and `test_ai_reconciliation_http.py` AI-disabled case |
 | Accounting: restricted lifecycle, price activation race, recovery versus submission, reconciliation versus admission, replay after idempotency expiry, `reconcile_unknown` architecture guard | NOT_STARTED | — | Earlier sequential tests only |
-| Batch 19C voice routes, private TTS cache, dispute-assistance route | NOT_STARTED | — | — |
+| Batch 19C-2 private TTS cache and `POST /ai/tts` (notifications only) | IMPLEMENTED_VERIFIED (targeted; full-suite verdict in the 19C-2 record) | `app/modules/ai/{tts,tts_cache,tts_sources,feature_router}.py`, `app/modules/scheduler` (`TTS_CACHE_SWEEP`) | `test_ai_tts_service.py` (18), `test_ai_tts_http.py` (9), `test_scheduler_tts_sweep.py` (3), `test_ai_tts_policy.py` (27) |
+| Batch 19C-3 voice draft flow, dispute-assistance route | NOT_STARTED | — | — |
 
 ### Not started (privacy, providers, features)
 
-NOT_STARTED: audio validation at the route boundary and deletion; authenticated voice routes (STT, TTS); dispute assistance; duplicate detection; feedback and evaluation routes; admin usage and cost reporting (Prompt 18 `GET /admin/ai/usage` exists, but Prompt 19 cost reporting does not); the 40-case acceptance inventory; final documentation. Consent, redaction and optional evaluation retention are implemented (Batch 19A, see above). Adapter code for STT, TTS and the LLM exists offline but is not yet wired to any route.
+NOT_STARTED: the voice draft flow (19C-3); authenticated voice routes are STT (19C-1) and TTS (19C-2, notifications only, job-summary TTS a tracked follow-up); dispute assistance; duplicate detection; feedback and evaluation routes; admin usage and cost reporting (Prompt 18 `GET /admin/ai/usage` exists, but Prompt 19 cost reporting does not); the 40-case acceptance inventory; final documentation. Consent, redaction and optional evaluation retention are implemented (Batch 19A, see above). Adapter code for STT, TTS and the LLM exists offline but is not yet wired to any route.
 
 ## Existing implementation vs evidence
 
@@ -242,7 +243,7 @@ voice-assisted draft flow, the WebM and M4A dependency proposal, and the Batch 1
 The Prompt 19 scope is not complete. Remaining work in priority order, none yet done in this session:
 
 1. Restricted-role AI accounting lifecycle as `mokama_app` (5C), with protected history mutation denials. **Not started in this checkpoint.**
-0. **Batch 19B async job-parse integration: done (see the section above). Authenticated STT, TTS and the voice draft flow: not started.**
+0. **Batch 19B async job-parse integration: done (see the section above). Authenticated STT: accepted (19C-1). Authenticated TTS (19C-2): implemented, see the 19C-2 record. Voice draft flow (19C-3): not started.**
 2. Concurrent price-version activation, recovery racing provider submission with independent transactions, concurrent reconciliation versus new admission.
 3. Consent, retention and privacy (section 5), then provider adapters with mocked transports (section 6).
 4. Voice (section 8), remaining features and the 40-case inventory (sections 7 and 9).
@@ -361,3 +362,61 @@ Decisions this preflight surfaces (owner input needed before implementation):
 5. Consent purposes. The contract should say whether TTS requires the same two purposes as STT (`AI_PROCESSING` and `VOICE_PROCESSING`).
 
 The 19C-2 contract text is not in the repository. Implementation waits for the owner's confirmation of these points.
+
+## Batch 19C-2 implementation record (TTS, notifications only, 2026-12-29)
+
+Scope, as approved in D-19-M: `POST /api/v1/ai/tts` speaks only the caller's own authorized notifications in `en`, `hi` and `or`, using the Bulbul v3 `shubh` speaker. Text is resolved on the server; the request body accepts a notification identity only (`extra=forbid`). No arbitrary text, no proxy, no automatic translation. Job-summary TTS is a tracked follow-up (D-19-M item 2), not activated.
+
+### What was built
+
+| Area | Where | Evidence |
+|---|---|---|
+| Route, `no-store` `audio/wav`, `AI_UNAVAILABLE` fallback | `app/modules/ai/feature_router.py` | `tests/integration/test_ai_tts_http.py` (9 passed, real ASGI) |
+| Engine: consent pre-check, quota, cache, reservation, lease, breaker, provider, settlement, storage, activation | `app/modules/ai/tts.py` | `tests/integration/test_ai_tts_service.py` (18 passed, real PostgreSQL, Redis and local storage) |
+| Keyed cache digest, lifecycle, bounded resumable sweep | `app/modules/ai/tts_cache.py` | service tests above; `tests/unit/test_ai_tts_policy.py` (27 passed) |
+| Source registry (notification only; others refused) | `app/modules/ai/tts_sources.py` | unit and service tests; contact-detail and control-character refusal |
+| Private index table `ai_tts_audio` (migration `0014`) | `app/db/migrations/versions/0014_ai_tts_audio.py`, `AITtsAudio` | migration drill and `alembic check` clean; allowlists in `tests/integration/test_migrations.py` |
+| Storage `delete_final` (idempotent; traversal and symlink safe) | `app/modules/users/storage.py` | `test_local_delete_*` in `tests/unit/test_ai_tts_policy.py` |
+| Hourly sweep on the existing scheduler (`TTS_CACHE_SWEEP`, Mode B) | `app/modules/scheduler/{manifest,recurrence,handlers}.py` | `tests/integration/test_scheduler_tts_sweep.py` (3 passed); scheduler suites pass |
+| TTS price `sarvam-bulbul-v3-tts-payg` (₹3.00 / 1,000 characters = 3,000 micro-INR per character) | `app/modules/ai/pricing.py`, `price_provisioning.py` | `test_tts_cost_is_exact_per_character...`, `test_tts_price_record...` |
+| Consent withdrawal invalidates the account's TTS audio in the same transaction | `app/modules/ai/consent.py` | service test `test_withdrawing_voice_consent_denies_hits_and_invalidates_the_audio` |
+
+### Defects found and fixed during this batch
+
+1. Migration `0014` guard trigger built its identity check as a row constructor, so every UPDATE failed with a boolean type error. Fixed to an `OR`-joined predicate. The database function was rebuilt by downgrade to `0013` and upgrade to `0014`.
+2. Cache-hit path left an expired `active` row holding the one-live-row-per-digest slot, so generation at the expiry instant returned `generation_in_progress`. Fixed: `tts_cache.expire_stale_for` invalidates the expired row on the serve path (reason `expired`).
+3. Scheduler handler was wrapped by the `lru_cache` decorator meant for `production_registry`, so the registry could not hash its context. Decorator restored.
+4. Scheduler handler returned `ctx.done(...)`, which does not exist on `SelfManagedContext`. Now returns `HandlerResult(result=counts)`.
+5. Hourly entity id was per day, colliding with `uq_scheduled_actions_active_entity` (one pending or running action per action type and entity). Now per hour.
+
+### Verified behaviour (named by test)
+
+- Privacy: the wire request carries only the approved contract fields, `enable_cached_responses` is `false`, and the stored key is a random `final/<64 hex>` that contains no notification identity. The provider receives text resolved server-side, never a client-supplied string.
+- Budget and kill switch: a disabled feature and a missing price both refuse before any submission. A proven-unsent failure releases its reservation. An unknown outcome keeps its exposure (`unknown_outcome`).
+- Quota: `TTS_HOURLY` (60 per rolling hour) is charged before the cache lookup, so cache hits count. Verified over HTTP by filling the real counter to the limit: the next request, including a cache hit, returns `AI_RATE_LIMITED` with `Retry-After` and submits nothing.
+- Consent: a missing `voice_processing` grant returns 403 `AI_CONSENT_REQUIRED` before any reservation or submission. Withdrawal invalidates the audio in the same transaction and denies the next hit.
+- Fallback: provider failures return `AI_UNAVAILABLE` JSON, never partial audio. Storage write failure invalidates the entry.
+- Cache: one generation, then hits serve the same bytes without a second submission. A hit never extends `expires_at`.
+- Retention: `expires_at` is exactly `created_at + 30 days`. One microsecond before expiry the audio serves; at the instant it is refused and regenerated.
+- Sweep: expired audio is invalidated and physically deleted; a second pass is a no-op. A failed deletion keeps `deletion_state = pending` with backoff and retries until confirmed. Orphaned pending entries are invalidated. Source-deleted audio is invalidated.
+- Database: the trigger refuses DELETE and identity or expiry changes, including for the owning role.
+- Accounting: the sweep and deletion never write to `ai_budget_counters`, `ai_reservations` or `ai_attempts` (the counters are unchanged across a sweep).
+- Storage deletion: a missing object is success; keys outside `final/` and malformed identities are refused; a planted symlink is unlinked as a link and its target is never touched.
+
+### Known residuals (recorded, not hidden)
+
+- **Consent race on hit (narrow).** A withdrawal committed between the consent pre-check and the cache-hit re-check is refused at the hit, but the quota unit charged at the pre-check is not refunded. This fails closed and no audio is delivered. Recorded for owner review.
+- **Platform default rate limit.** The platform's default per-account limit (60 per minute, `app/core/ratelimit.py`) sits in front of every authenticated route. It fires before the hourly AI quota in a burst. The HTTP quota test therefore fills the AI counter directly, as the STT suite does; the AI quota's own behaviour is verified against the real counter.
+- **Implementation choices awaiting owner confirmation** (labelled in D-19-M, not owner decisions): per-recipient cache scoping, admission-based expiry, and the hourly-sweep scheduler mechanism.
+- **Not activated:** job-summary TTS (D-19-M item 2); production provisioning of the TTS price (dev and test only); no live provider call, no spend.
+
+### Validation
+
+- `make check VENV=/tmp/lockvenv`: exit 0 (ruff lint, ruff format, mypy: 401 files, no issues).
+- Targeted runs: 148 passed across the TTS, consent, quota, retention and STT HTTP suites; scheduler and migration suites pass after the fixes above.
+- Full suite with coverage (`--cov-fail-under=85`), final tree: **2,342 passed, 0 failed, exit 0, coverage 86.65%** (`/tmp/full_suite_19c2_rerun.log`, 48 min 20 s).
+- Gate defects found by the full run and fixed: `test_requests_grants.py` asserted 77 tables. The database held 79 at `0013` (migration `0013_ai_module` creates six AI tables, not four) and 80 at `0014`. The assertion now states the verified count and the reason. No other test pins a table count.
+
+### Verdict
+
+**19C-2 TTS: IMPLEMENTED AND VERIFIED for notifications only, with the residuals listed above. Not production-enabled.** Activation remains gated by owner review of the job-summary follow-up, production price provisioning, and the implementation choices in D-19-M, which are labelled pending owner confirmation. No live provider call and no spend occurred.

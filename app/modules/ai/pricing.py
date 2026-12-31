@@ -319,6 +319,35 @@ def sarvam_saaras_v4_stt_versions(*, verified_on: dt.date) -> list[PriceVersion]
     ]
 
 
+TTS_RATE_MICRO_INR_PER_1000_CHARS = 3_000_000  # ₹3.00 per 1,000 characters, pay-as-you-go
+TTS_EFFECTIVE_FROM = dt.datetime(2026, 12, 29, 0, 0, 0, tzinfo=IST)
+
+
+def sarvam_bulbul_v3_tts_versions(*, verified_on: dt.date) -> list[PriceVersion]:
+    """The verified pay-as-you-go text-to-speech version for ``bulbul:v3``.
+
+    Source: the Sarvam pricing page (Text to speech, pay-as-you-go, per 1,000 characters, rounded to
+    the nearest character). No introductory pricing and no provider expiry are published, so
+    ``expires_at`` is ``None``. The D-19-J verification policy applies through ``verified_on``.
+    Exact accounting: 1 character costs 3,000 micro-INR.
+    """
+    return [
+        PriceVersion(
+            version_id="sarvam-bulbul-v3-tts-payg-2026-12",
+            provider="sarvam",
+            model="bulbul:v3",
+            feature=Feature.TTS,
+            billing_unit=BillingUnit.PER_THOUSAND_CHARS,
+            currency="INR",
+            effective_from=TTS_EFFECTIVE_FROM,
+            expires_at=None,
+            verified_on=verified_on,
+            source_url="https://docs.sarvam.ai/api/getting-started/pricing",
+            rate_micro_inr=TTS_RATE_MICRO_INR_PER_1000_CHARS,
+        )
+    ]
+
+
 # Simulated pilot budget, in micro-INR. Actual authorized provider expenditure is ₹0.
 MONTHLY_BUDGET_MICRO_INR = 2_000 * MICRO_INR_PER_INR
 FEATURE_BUDGET_MICRO_INR: dict[Feature, int] = {

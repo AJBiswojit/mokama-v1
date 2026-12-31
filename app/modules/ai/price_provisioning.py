@@ -44,11 +44,13 @@ from app.modules.ai.pricing import (
     PriceConflictError,
     PriceVersion,
     PriceVersionInvalidError,
+    sarvam_bulbul_v3_tts_versions,
     sarvam_saaras_v4_stt_versions,
 )
 
 CATALOGUES: Final[dict[str, Callable[..., list[PriceVersion]]]] = {
     "sarvam-saaras-v4-stt-payg": sarvam_saaras_v4_stt_versions,
+    "sarvam-bulbul-v3-tts-payg": sarvam_bulbul_v3_tts_versions,
 }
 
 _COMPARED = (

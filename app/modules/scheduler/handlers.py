@@ -625,6 +625,23 @@ async def external_declaration_expire(ctx: HandlerContext) -> HandlerResult:
 # --------------------------------------------------------------------------
 # Production registry
 # --------------------------------------------------------------------------
+async def tts_cache_sweep(ctx: SelfManagedContext) -> HandlerResult:
+    """Hourly private TTS audio sweep (Prompt 19, D-19-M).
+
+    Invalidates expired, orphaned and source-revoked audio, then physically deletes it in bounded,
+    lease-protected batches. Storage is built from settings exactly as the request path does. The
+    sweep never touches AI accounting, provider attempts or reservations.
+    """
+    if not await ctx.renew():
+        raise StaleClaimError("TTS_CACHE_SWEEP claim is no longer current")
+    from app.modules.ai import tts_cache
+    from app.modules.users.storage import make_storage
+
+    storage = make_storage(ctx.settings)
+    counts = await tts_cache.sweep_once(ctx.sessions, storage, now=ctx.clock.now())
+    return HandlerResult(result=counts)
+
+
 @lru_cache(maxsize=1)
 def production_registry() -> HandlerRegistry:
     registry = HandlerRegistry("production")
@@ -739,6 +756,16 @@ def production_registry() -> HandlerRegistry:
                 "Prompt 12: expire an unanswered job request at "
                 "min(sent_at + REQUEST_TTL_SECONDS, first shift start), reopening the "
                 "listing only while reopening remains valid"
+            ),
+        )
+    )
+    registry.register(
+        Handler(
+            action_type="TTS_CACHE_SWEEP",
+            mode=HandlerMode.SELF_MANAGED,
+            run=tts_cache_sweep,
+            description=(
+                "Hourly private TTS audio expiry, invalidation and physical deletion (D-19-M)"
             ),
         )
     )

@@ -13,6 +13,7 @@ Contract:
 
 from __future__ import annotations
 
+import uuid
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Header, Request, Response
@@ -27,7 +28,9 @@ from app.modules.ai.gate import AIGate
 from app.modules.ai.job_parse import parse_job_text
 from app.modules.ai.speech import transcribe_speech
 from app.modules.ai.speech_upload import read_speech_upload
+from app.modules.ai.tts import synthesize_notification
 from app.modules.auth.router import Current
+from app.modules.users.storage import make_storage
 
 router = APIRouter(tags=["ai"])
 
@@ -135,6 +138,57 @@ async def speech_to_text(
             },
             status_code=200,
         )
+        _no_store(response)
+        return response
+    raise AIUnavailableError(details={"reason": outcome.reason or "unavailable"})
+
+
+class TtsBody(BaseModel):
+    """The only input: a notification identity. The text is resolved on the server."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    notification_id: uuid.UUID
+
+
+@router.post("/ai/tts", status_code=200)
+async def text_to_speech(
+    body: TtsBody,
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> Response:
+    """Speak one of the caller's own notifications as WAV audio (Prompt 19, Batch 19C-2).
+
+    Any authenticated, non-suspended account may request audio for its own notification. The
+    response is private (``Cache-Control: no-store``). Every non-audio outcome is the standard
+    ``AI_UNAVAILABLE`` fallback. Consent refusals keep their own 403 and 409 codes.
+    """
+    user, _session_row, _roles = current
+    key = validate_key(idempotency_key)
+    settings = request.app.state.settings
+    gate = AIGate.from_settings(
+        ai_enabled=settings.ai_enabled, ai_disabled_features=settings.ai_disabled_features
+    )
+    storage = getattr(request.app.state, "private_storage", None)
+    if storage is None:
+        storage = make_storage(settings)
+        request.app.state.private_storage = storage
+    outcome = await synthesize_notification(
+        request.app.state.sessionmaker,
+        gate=gate,
+        provider=getattr(request.app.state, "tts_provider", None),
+        storage=storage,
+        account=user.id,
+        notification_id=body.notification_id,
+        key=key,
+        now=request.app.state.clock.now(),
+        cache_secret=settings.app_secret.get_secret_value().encode("utf-8"),
+        production=settings.is_production,
+        quota_client=getattr(request.app.state, "redis", None),
+    )
+    if outcome.status == "audio" and outcome.audio is not None:
+        response = Response(content=outcome.audio, media_type="audio/wav")
         _no_store(response)
         return response
     raise AIUnavailableError(details={"reason": outcome.reason or "unavailable"})

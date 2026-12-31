@@ -4,15 +4,25 @@
 > tracker), then this file, then `git status` and `git log` on `arena/0cd79aa4-mokama-v1`. The repository
 > is the source of truth. Update the tracker at every substantive checkpoint.
 
-## Current task — Prompt 19 Batch 19C-1 closure (authenticated STT)
+## Current task — Prompt 19 Batch 19C-2 (authenticated TTS, notifications only)
+
+- Tracker: `docs/PROMPT_19_IMPLEMENTATION_STATUS.md`, section "Batch 19C-2 implementation record". Owner decisions: `docs/DECISIONS.md` D-19-M.
+- Built: `POST /api/v1/ai/tts` (notification identity only, server-resolved text, `en`, `hi`, `or`, `shubh`), private keyed-digest cache in private storage, `ai_tts_audio` index (migration `0014`), storage `delete_final`, hourly `TTS_CACHE_SWEEP` on the existing scheduler, TTS price `sarvam-bulbul-v3-tts-payg` (dev and test provisioning only; not production).
+- Verified by named tests: privacy of the wire request, budget and kill switch, quota (60 per rolling hour, cache hits counted), consent (refusal before any spend), fallback to `AI_UNAVAILABLE`, cache hit and miss, 30-day retention and expiry boundary, sweep and retried deletion, database immutability of the index, and symlink-safe deletion.
+- Defects fixed during the batch are listed in the tracker (migration trigger, expired-row slot, scheduler decorator and return type, hourly entity identity). A stale 77-table inventory was corrected to 80 with the count verified against the migrations.
+- Known residuals: a narrow consent-withdrawal race on the cache-hit path (fails closed; quota not refunded); the platform default per-minute limiter sits in front of the AI quota. Implementation choices awaiting owner confirmation are labelled in D-19-M.
+- Not done: job-summary TTS (tracked follow-up, not activated), production price provisioning, live provider calls, and the voice draft flow (19C-3).
+- Verdict: implemented and verified for notifications only (full suite 2,342 passed, 0 failed, coverage 86.65%). Not production-enabled; see the tracker's 19C-2 record.
+
+## Previous task — Prompt 19 Batch 19C-1 closure (authenticated STT)
 
 - Tracker: `docs/PROMPT_19_IMPLEMENTATION_STATUS.md`, section "Batch 19C-1 closure record". Verdict and evidence are recorded there with exact node IDs.
 - Branch `arena/0cd79aa4-mokama-v1`. Scope closed: D-19-J price review and staleness (approved), price lifecycle A to H, operator refusals for `scripts/provision_ai_price.py`, the `mokama_app` restricted-runtime evidence, and the authenticated ASGI stale-lease scenario.
 - Defect fixed during closure: consent rows are now stamped with `clock_timestamp()` under the account lock, so the latest consent row is the last committed one (`app/modules/ai/consent.py`). Stale-lease defect fixed: a superseded STT owner cannot start a retry or release a newer lease (`app/modules/ai/speech.py`, `app/modules/ai/quota.py`).
 - Gates, re-run in this session on `4d53822` after the sandbox reset: regression selection 673 passed, exit 0 (12 min 35 s); `make check VENV=/tmp/lockvenv` exit 0; `make docs-check` 9 of 9; migration upgrade, downgrade to 0011, re-upgrade and `alembic check` exit 0 on `mokama_migrations_test`. Earlier `/tmp` logs were lost in the reset and are not cited.
 - Not done, and not a blocker for 19C-2: the deferred list in the tracker (19A and 19B residuals, `budget.reconcile_unknown` database-level guard, repository-wide `make ci-tests`, exact-head CI on py3.11 and py3.12, the final PR, live Sarvam certification).
-- Verdict: 19C-1 STT ACCEPTED (see tracker). 19C-2 (TTS) has not started. The repository holds no written 19C-2 contract; its scope and decisions must come from the owner before implementation.
-- Not started: TTS (19C-2) and the voice draft flow (19C-3). WebM and M4A need a dependency proposal and approval before any work on them.
+- (At the 19C-1 closure) Verdict: 19C-1 STT ACCEPTED. Superseded: 19C-2 is now implemented, see the block above.
+- (At the 19C-1 closure) Not started then: TTS (19C-2), now implemented; the voice draft flow (19C-3) is not started. WebM and M4A need a dependency proposal and approval before any work on them.
 - Local tooling notes: load `eval "$(bash scripts/sandbox_services.sh env)"` before DB-backed tests. Run `make check` with `VENV=/tmp/lockvenv` for the locked environment. `mokama_migrations_test` must exist before `/tmp/m19_drill.py` runs.
 
 ## Current task — Prompt 19 (AI module and attendance closure, in progress)

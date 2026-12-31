@@ -40,3 +40,6 @@ node_modules/
 .idea/
 .vscode/
 .DS_Store
+
+# Local private-storage scratch (non-production LocalStorage default; never committed)
+.local/

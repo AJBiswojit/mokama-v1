@@ -514,9 +514,12 @@ async def test_no_second_offer_table_was_introduced(
     # them is an offer table.
     # +dispute_allocations (Prompt 17); +hourly_attendance_findings (Prompt 19,
     # owner-approved 0012: append-only attendance evidence, not an offer table).
-    # +4 AI accounting tables (Prompt 19, owner-approved 0013): price versions, budget
-    # counters, reservations and attempts. None of them is an offer table.
-    assert total == 77
+    # +6 AI tables (Prompt 19, owner-approved 0013): price versions, price closures, budget
+    # counters, reservations, attempts and evaluation records. None of them is an offer table.
+    # (The earlier inventory counted four; 0013 creates six, so the count was 79 at 0013.)
+    # +1 TTS audio index (Prompt 19, D-19-M, 0014): ai_tts_audio. Private index only; the
+    # bytes live in private object storage, and it is not an offer table.
+    assert total == 80
 
 
 async def test_accepted_assignment_terms_are_immutable_for_the_runtime_role(
