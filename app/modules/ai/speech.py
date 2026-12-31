@@ -126,6 +126,12 @@ async def _authorise(
         )
 
 
+async def _require_lease(quota_client: Any, lease: quota.SttLease) -> None:
+    """Refuse before any new attempt unless this request still owns the account lease."""
+    if not await quota.stt_lease_held(quota_client, lease):
+        raise AIUnavailableError(details={"reason": "stt_lease_superseded"})
+
+
 async def _release_refused(
     sessionmaker: Any, ledger: _Ledger, breaker: CircuitBreaker, now: dt.datetime
 ) -> None:
@@ -254,6 +260,7 @@ async def transcribe_speech(
             sessionmaker,
             gate=gate,
             provider=provider,
+            lease=lease,
             account=account,
             audio=audio,
             media_type=media_type,
@@ -278,6 +285,7 @@ async def _admitted_flow(
     *,
     gate: AIGate,
     provider: SpeechProvider,
+    lease: quota.SttLease,
     account: uuid.UUID,
     audio: bytes,
     media_type: str,
@@ -331,6 +339,7 @@ async def _admitted_flow(
 
     # 6. Breaker admission and the first durable attempt.
     try:
+        await _require_lease(quota_client, lease)
         ledger.probe = await breaker.allow(current())
         attempt = await _authorise(
             sessionmaker,
@@ -365,6 +374,9 @@ async def _admitted_flow(
         if ledger.probe is not None:
             await breaker.record(ledger.probe, success=False, now=current())
             ledger.probe = None
+        # A superseded owner never starts a retry. The reservation is released as unsent, and no
+        # further wire request is made. The earlier attempt was already recorded as not sent.
+        await _require_lease(quota_client, lease)
         ledger.probe = await breaker.allow(current())
         attempt_row = await _authorise(
             sessionmaker,

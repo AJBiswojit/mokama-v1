@@ -27,6 +27,7 @@ from sqlalchemy import text
 from tests.integration.ai_consent_support import grant_ai, quota_redis  # noqa: F401
 from tests.integration.jobs_support import add_auth_session, app_settings, client_for, headers
 from tests.integration.requests_support import make_employer, reference_data
+from tests.integration.test_ai_stt_quota import _wait_until_gone
 from tests.integration.test_ai_stt_service import (
     GLOBAL_LEASE_KEY,
     NOW,
@@ -683,6 +684,173 @@ async def test_http_redis_unavailable_fails_closed_with_zero_wire_calls(stt_env:
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "AI_UNAVAILABLE"
     assert script.requests == []
+
+
+# ---- Stale lease ownership over HTTP (Prompt 19 Batch 19C-1 closure §5) ---------------------
+#
+# Request A holds the account lease and is held inside its first provider attempt. Redis's own TTL
+# then expires A's lease (PEXPIRE, observed with bounded polling). Request B acquires a valid
+# replacement lease and is held inside its provider call. Each step is synchronised on an event, so
+# nothing depends on a sleep duration. The provider double is bounded by ``asyncio.wait_for`` so a
+# regression fails with an assertion rather than hanging.
+
+_BOUND = 10.0
+_B_MARK = b"\x5a\xa5\x5a\xa5\x5a\xa5\x5a\xa5"
+
+
+def _marked_wav() -> bytes:
+    """One synthetic second whose first samples carry a marker, so B's request is identifiable."""
+    audio = bytearray(wav_bytes(16_000))
+    audio[44:52] = _B_MARK  # the RIFF header and fmt/data chunk headers occupy the first 44 bytes
+    return bytes(audio)
+
+
+async def _expire_account_lease(redis: Any, account: uuid.UUID) -> bytes:
+    key = f"ai:stt-lease:account:{quota._stt_digest(account)}"
+    owner: bytes | None = await redis.get(key)
+    assert owner is not None, "the lease must be held before it is expired"
+    await redis.pexpire(key, 1)
+    await _wait_until_gone(redis, key)
+    return owner
+
+
+async def _account_owner(redis: Any, account: uuid.UUID) -> bytes | None:
+    value: bytes | None = await redis.get(f"ai:stt-lease:account:{quota._stt_digest(account)}")
+    return value
+
+
+async def test_http_superseded_owner_cannot_start_a_retry_or_release_the_newer_lease(
+    stt_env: Any,
+) -> None:
+    redis = stt_env["redis"]
+    account = stt_env["account"][0]
+    a_sent, hold_a = asyncio.Event(), asyncio.Event()
+    b_sent, hold_b = asyncio.Event(), asyncio.Event()
+    calls = 0
+    stale_retries: list[httpx.Request] = []
+
+    async def provider(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if _B_MARK in request.content:
+            # B: identified by its audio content, not by arrival order.
+            b_sent.set()
+            await asyncio.wait_for(hold_b.wait(), _BOUND)
+            return _ok()
+        if calls == 1:
+            # A: the first wire attempt is refused before any bytes are sent (proven NOT_SENT),
+            # so the transport would retry. The retry must not start under superseded ownership.
+            a_sent.set()
+            await asyncio.wait_for(hold_a.wait(), _BOUND)
+            raise httpx.ConnectError("synthetic refused before send", request=request)
+        stale_retries.append(request)  # A's retry: recorded, and must never exist
+        return _ok()
+
+    script = Script(provider)
+    app = _app(stt_env, script)
+    async with app.router.lifespan_context(app), client_for(app) as client:
+        a_task = asyncio.create_task(
+            _post(client, _auth(stt_env, stt_env["account"], "lease-a"), wav_bytes(16_000))
+        )
+        await asyncio.wait_for(a_sent.wait(), _BOUND)
+        await _expire_account_lease(redis, account)
+
+        b_task = asyncio.create_task(
+            _post(client, _auth(stt_env, stt_env["account"], "lease-b"), _marked_wav())
+        )
+        await asyncio.wait_for(b_sent.wait(), _BOUND)
+        b_owner = await _account_owner(redis, account)
+        assert b_owner is not None
+
+        # The valid owner's lease is respected: a third request is refused before any charge.
+        refused = await _post(
+            client, _auth(stt_env, stt_env["account"], "lease-c"), wav_bytes(16_000)
+        )
+        assert refused.status_code == 429
+        assert refused.json()["error"]["code"] == "AI_RATE_LIMITED"
+
+        hold_a.set()
+        a_response = await asyncio.wait_for(a_task, _BOUND)
+        # A's lease cleanup did not release B's lease: the owner token is unchanged.
+        assert await _account_owner(redis, account) == b_owner
+
+        hold_b.set()
+        b_response = await asyncio.wait_for(b_task, _BOUND)
+
+    # A never started a second wire attempt under superseded ownership.
+    assert stale_retries == []
+    assert calls == 2
+    assert a_response.status_code == 503
+    assert a_response.json()["error"]["code"] == "AI_UNAVAILABLE"
+    assert b_response.status_code == 200 and b_response.json()["status"] == "transcript"
+    state = await _state(stt_env["sessionmaker"])
+    assert sorted(state["reservations"]) == ["committed", "released"]
+    assert state["committed"] == ONE_SECOND_COST
+    assert state["unknown"] == 0
+    # Quota: A's authorised first submission and B are each charged once; the refused request
+    # never reached the charge.
+    assert await _quota_used(redis, account) == (2, 2)
+    assert not await _lease_held(redis, account)
+    assert not await redis.exists(GLOBAL_LEASE_KEY)
+
+
+async def test_http_submitted_attempt_of_superseded_owner_keeps_unknown_exposure(
+    stt_env: Any,
+) -> None:
+    redis = stt_env["redis"]
+    account = stt_env["account"][0]
+    a_sent, hold_a = asyncio.Event(), asyncio.Event()
+    b_sent, hold_b = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def provider(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # A's attempt has reached the wire. An ambiguous read timeout keeps its exposure.
+            a_sent.set()
+            await asyncio.wait_for(hold_a.wait(), _BOUND)
+            raise httpx.ReadTimeout("synthetic read timeout", request=request)
+        b_sent.set()
+        await asyncio.wait_for(hold_b.wait(), _BOUND)
+        return _ok()
+
+    script = Script(provider)
+    app = _app(stt_env, script)
+    async with app.router.lifespan_context(app), client_for(app) as client:
+        a_task = asyncio.create_task(
+            _post(client, _auth(stt_env, stt_env["account"], "submitted-a"), wav_bytes(16_000))
+        )
+        await asyncio.wait_for(a_sent.wait(), _BOUND)
+        await _expire_account_lease(redis, account)
+
+        b_task = asyncio.create_task(
+            _post(client, _auth(stt_env, stt_env["account"], "submitted-b"), wav_bytes(16_000))
+        )
+        await asyncio.wait_for(b_sent.wait(), _BOUND)
+        b_owner = await _account_owner(redis, account)
+        assert b_owner is not None
+
+        hold_a.set()
+        a_response = await asyncio.wait_for(a_task, _BOUND)
+        # The stale owner's cleanup left the newer owner's lease in place.
+        assert await _account_owner(redis, account) == b_owner
+        assert await _lease_held(redis, account)
+
+        hold_b.set()
+        b_response = await asyncio.wait_for(b_task, _BOUND)
+
+    assert calls == 2  # one submission for A, one for B; no duplicate for either
+    assert a_response.status_code == 503
+    assert b_response.status_code == 200
+    state = await _state(stt_env["sessionmaker"])
+    # A's exposure is kept as UNKNOWN for recovery, never released; B settled once.
+    assert sorted(state["reservations"]) == ["committed", "unknown"]
+    assert state["unknown"] == RESERVED_BOUND
+    assert state["committed"] == ONE_SECOND_COST
+    assert await _quota_used(redis, account) == (2, 2)
+    assert not await _lease_held(redis, account)
+    assert not await redis.exists(GLOBAL_LEASE_KEY)
 
 
 # ---- helpers ---------------------------------------------------------------------------------

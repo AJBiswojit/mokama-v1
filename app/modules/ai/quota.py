@@ -342,6 +342,13 @@ redis.call('PEXPIRE', global, ttl_ms + 60000)
 return 1
 """
 
+# Ownership check before a new attempt: the account slot must still hold this token. A superseded
+# owner (its TTL expired and a newer owner acquired) is refused, so it cannot start a submission.
+_LEASE_HELD_SCRIPT: Final = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then return 1 end
+return 0
+"""
+
 # Release only what this token owns. An expired owner whose account slot was re-acquired leaves
 # the newer owner's key untouched.
 _LEASE_RELEASE_SCRIPT: Final = """
@@ -451,6 +458,18 @@ async def acquire_stt_lease(client: Any, *, account: uuid.UUID, now: dt.datetime
         # Concurrency refusal. Nothing was reserved, so there is nothing to release.
         raise AIRateLimitedError(retry_after=5)
     return lease
+
+
+async def stt_lease_held(client: Any, lease: SttLease) -> bool:
+    """True only while this exact token still owns the account slot. Fails closed."""
+    try:
+        raw = await client.register_script(_LEASE_HELD_SCRIPT)(
+            keys=[lease.account_key], args=[lease.token]
+        )
+    except (RedisError, OSError, TimeoutError) as exc:
+        logger.warning("ai_stt_lease_check_unavailable", error_type=type(exc).__name__)
+        raise AIUnavailableError(details={"reason": "lease_store_unavailable"}) from exc
+    return int(raw) == 1
 
 
 async def release_stt_lease(client: Any, lease: SttLease) -> None:
