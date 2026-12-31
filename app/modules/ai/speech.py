@@ -78,6 +78,13 @@ class SpeechOutcome(StrictModel):
     transcript: str | None = None
     locale: str | None = None
     reason: str | None = None
+    # Language metadata is reported, never translated or scored by MoKama. A transcript whose
+    # detected language differs from the requested one, or is undetermined, is returned for
+    # review only. Downstream parsing must not run on it without explicit user confirmation.
+    requested_language: str | None = None
+    detected_language: str | None = None
+    review_required: bool = False
+    review_reason: str | None = None
 
 
 def audio_fingerprint(secret: bytes, audio: bytes) -> str:
@@ -143,6 +150,24 @@ async def _mark_unknown(sessionmaker: Any, ledger: _Ledger, now: dt.datetime) ->
         ledger.attempt_id = None
 
 
+async def _run_to_completion(awaitable: Awaitable[None]) -> None:
+    """Finish cleanup even if this task is cancelled again while it waits.
+
+    The cleanup runs as its own task and is never abandoned. A cancellation seen while waiting is
+    re-raised once the cleanup has finished, so the caller still observes it.
+    """
+    task = asyncio.ensure_future(awaitable)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    task.result()  # surfaces a non-cancellation error from the cleanup
+    if cancelled:
+        raise asyncio.CancelledError()
+
+
 async def _settle_cancelled(
     sessionmaker: Any,
     breaker: CircuitBreaker,
@@ -153,15 +178,7 @@ async def _settle_cancelled(
         await _mark_unknown(sessionmaker, ledger, current())
         await _record_failure(breaker, ledger, current())
 
-    task = asyncio.ensure_future(settle())
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            if task.done():
-                break
-    if not task.cancelled() and task.exception() is not None:
-        logger.error("ai_stt_cancel_settlement_failed")
+    await _run_to_completion(settle())
 
 
 async def _record_failure(breaker: CircuitBreaker, ledger: _Ledger, now: dt.datetime) -> None:
@@ -253,7 +270,7 @@ async def transcribe_speech(
             after_authorisation=after_authorisation,
         )
     finally:
-        await quota.release_stt_lease(quota_client, lease)
+        await _run_to_completion(quota.release_stt_lease(quota_client, lease))
 
 
 async def _admitted_flow(
@@ -424,17 +441,37 @@ async def _admitted_flow(
             settled = await budget.record_success(
                 uow.session, attempt_id=settled_attempt, actual_micro_inr=actual, now=current()
             )
+    except asyncio.CancelledError:
+        # Cancelled after a provider answer, before settlement committed. The attempt stays
+        # exposed: it is marked UNKNOWN (shielded) unless the settlement already committed, in
+        # which case the UNKNOWN mark is refused as a no-op. Either way the caller sees the cancel.
+        await _settle_cancelled(sessionmaker, breaker, ledger, current)
+        raise
     except Exception as exc:
         logger.error("ai_stt_settlement_failed", error_type=type(exc).__name__)
         await _mark_unknown(sessionmaker, ledger, current())
         return SpeechOutcome(status="manual_fallback", reason="accounting_failed")
     if settled["state"] != "committed":
         return SpeechOutcome(status="manual_fallback", reason="usage_over_reservation")
-    if result.language_code is not None and result.language_code != PROVIDER_LANGUAGE[locale]:
-        # The provider disagrees with the employer's stated language. The call was made and is
-        # billed, so the spend stays settled. The contradictory transcript is never shown.
-        return SpeechOutcome(status="manual_fallback", reason="language_mismatch")
-    return SpeechOutcome(status="transcript", transcript=result.transcript, locale=locale.value)
+    # Settled above, before any language decision: the provider call was made and is billed
+    # whether or not the employer accepts the transcript.
+    requested = PROVIDER_LANGUAGE[locale]
+    detected = result.language_code
+    if detected is None:
+        review_reason: str | None = "language_undetermined"
+    elif detected != requested:
+        review_reason = "language_mismatch"
+    else:
+        review_reason = None
+    return SpeechOutcome(
+        status="transcript",
+        transcript=result.transcript,
+        locale=locale.value,
+        requested_language=requested,
+        detected_language=detected,
+        review_required=review_reason is not None,
+        review_reason=review_reason,
+    )
 
 
 __all__ = ["PROVIDER_TIMEOUT_SECONDS", "SpeechOutcome", "SpeechProvider", "transcribe_speech"]

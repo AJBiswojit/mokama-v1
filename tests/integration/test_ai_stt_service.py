@@ -993,7 +993,7 @@ async def test_expired_speech_price_fails_closed(
     assert script.requests == []
 
 
-async def test_provider_language_contradiction_settles_spend_but_shows_no_transcript(
+async def test_language_mismatch_returns_transcript_for_review_and_settles_spend(
     sessionmaker: Any, truncate_tables: None, quota_redis: Any
 ) -> None:
     await _seed_prices(sessionmaker)
@@ -1007,11 +1007,71 @@ async def test_provider_language_contradiction_settles_spend_but_shows_no_transc
         key="lang-mis",
         locale=AppLocale.OR,
     )
-    assert outcome.status == "manual_fallback"
-    assert outcome.reason == "language_mismatch"
-    assert outcome.transcript is None
+    assert outcome.status == "transcript"
+    assert outcome.transcript == OK_TRANSCRIPT  # valid text is preserved, never discarded
+    assert outcome.requested_language == "od-IN"
+    assert outcome.detected_language == "en-IN"
+    assert outcome.review_required is True
+    assert outcome.review_reason == "language_mismatch"
+    assert len(script.requests) == 1  # never resubmitted because of the mismatch
     state = await _state(sessionmaker)
     assert state["reservations"] == ["committed"]  # the call was made, so it is billed
+
+
+async def test_undetermined_language_is_valid_but_requires_review(
+    sessionmaker: Any, truncate_tables: None, quota_redis: Any
+) -> None:
+    await _seed_prices(sessionmaker)
+    account = await _account(sessionmaker)
+    # An explicit JSON null is the documented undetermined case, not a malformed response.
+    script = Script(
+        lambda _r: httpx.Response(
+            200, json={"transcript": OK_TRANSCRIPT, "language_code": None, "request_id": "n-1"}
+        )
+    )
+    outcome = await _run(
+        sessionmaker, quota_redis, _provider(script), account=account, key="lang-null"
+    )
+    assert outcome.status == "transcript"
+    assert outcome.detected_language is None
+    assert outcome.review_required is True
+    assert outcome.review_reason == "language_undetermined"
+    assert "language_probability" not in outcome.model_dump()  # never fabricated
+
+
+async def test_matching_language_needs_no_review(
+    sessionmaker: Any, truncate_tables: None, quota_redis: Any
+) -> None:
+    await _seed_prices(sessionmaker)
+    account = await _account(sessionmaker)
+    script = Script(lambda _r: _ok(language="hi-IN"))
+    outcome = await _run(
+        sessionmaker, quota_redis, _provider(script), account=account, key="lang-hi"
+    )
+    assert outcome.status == "transcript"
+    assert outcome.review_required is False
+    assert outcome.review_reason is None
+
+
+async def test_mixed_language_transcript_is_preserved_as_provided(
+    sessionmaker: Any, truncate_tables: None, quota_redis: Any
+) -> None:
+    # Synthetic mixed Hindi-English text. No native-speaker quality is claimed.
+    mixed = "मुझे two masons बेंगलुरु में चाहिए"
+    await _seed_prices(sessionmaker)
+    account = await _account(sessionmaker)
+    script = Script(
+        lambda _r: httpx.Response(
+            200,
+            json={"transcript": mixed, "language_code": "hi-IN", "request_id": "r-mixed"},
+        )
+    )
+    outcome = await _run(
+        sessionmaker, quota_redis, _provider(script), account=account, key="lang-mixed"
+    )
+    assert outcome.status == "transcript"
+    assert outcome.transcript == mixed
+    assert outcome.review_required is False
 
 
 # ---- Transport boundary and privacy ----------------------------------------------------------

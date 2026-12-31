@@ -128,6 +128,10 @@ async def speech_to_text(
                 "status": "transcript",
                 "locale": outcome.locale,
                 "transcript": outcome.transcript,
+                "requested_language": outcome.requested_language,
+                "detected_language": outcome.detected_language,
+                "review_required": outcome.review_required,
+                "review_reason": outcome.review_reason,
             },
             status_code=200,
         )

@@ -149,3 +149,49 @@ async def test_bytes_arrive_intact_in_small_chunks() -> None:
     body, ctype = multipart(audio, language="hi")
     upload = await read_speech_upload(_chunks(body, size=7), ctype)
     assert upload.audio == audio
+
+
+async def test_oversized_filename_is_refused_by_the_header_bound() -> None:
+    """A filename far beyond the part-header bound is refused. The filename is never trusted."""
+    body, ctype = multipart(wav_bytes(1_000), filename="a" * 12_000 + ".wav")
+    with pytest.raises(ValidationFailed):
+        await _read(body, ctype)
+
+
+async def test_oversized_part_header_is_refused() -> None:
+    boundary = "mokamaSTTboundary"
+    header = b"X-Padding: " + b"p" * 9_000 + b"\r\n"
+    body = (
+        f"--{boundary}\r\n".encode()
+        + b'Content-Disposition: form-data; name="file"; filename="a.wav"\r\n'
+        + header
+        + b"Content-Type: audio/wav\r\n\r\n"
+        + wav_bytes(1_000)
+        + f"\r\n--{boundary}\r\n".encode()
+        + b'Content-Disposition: form-data; name="language"\r\n\r\nen\r\n'
+        + f"--{boundary}--\r\n".encode()
+    )
+    with pytest.raises(ValidationFailed):
+        await _read(body, f"multipart/form-data; boundary={boundary}")
+
+
+async def test_truncated_final_boundary_is_refused_not_completed() -> None:
+    body, ctype = multipart(wav_bytes(1_000))
+    closing = b"--mokamaSTTboundary--\r\n"
+    assert body.endswith(closing)
+    with pytest.raises(ValidationFailed):
+        await _read(body[: -len(closing)], ctype)
+
+
+async def test_duplicate_audio_part_is_refused() -> None:
+    body, ctype = multipart(wav_bytes(1_000), extra=(("file", "second"),))
+    with pytest.raises(ValidationFailed):
+        await _read(body, ctype)
+
+
+def test_reader_takes_no_content_length_input() -> None:
+    """Declared sizes are never an input. Only the byte stream and the content type are read."""
+    import inspect
+
+    parameters = list(inspect.signature(read_speech_upload).parameters)
+    assert parameters == ["stream", "content_type"]
