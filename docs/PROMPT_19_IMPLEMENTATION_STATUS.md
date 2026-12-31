@@ -324,15 +324,15 @@ Unchanged from the earlier record. `tests/integration/test_ai_stt_service.py` co
 - New table `ai_price_closures`: one append-only closure per price version, foreign key `RESTRICT`, closure must end after the version starts, immutable, `mokama_app` SELECT only. The overlap trigger uses the closure-aware window end (the earliest of explicit expiry, staleness instant and closure).
 - Runtime grants on `ai_price_versions` and `ai_price_closures` are SELECT only. Accounting UPDATE is column-scoped (D-19-L).
 - `tests/integration/test_migrations.py`: the expectation allow-lists now include `ai_price_closures` SELECT (both the grant-inventory assertion and the existing-reads assertion). `test_ai_accounting_update_is_column_scoped` passes.
-- Migration drill on `mokama_migrations_test` (`/tmp/m19_drill.py`, `DRILL_DB=mokama_migrations_test`): ALL DRILL STEPS PASSED, 80 tables after re-upgrade. The database had to be created first (it did not exist in this sandbox).
+- Migration drill on `mokama_migrations_test` (`/tmp/m19_drill.py`, `DRILL_DB=mokama_migrations_test`): ALL DRILL STEPS PASSED, 80 tables after re-upgrade. Re-run in the rebuilt sandbox on `4d53822`: `alembic upgrade head`, `downgrade 0011`, `upgrade head`, `alembic check` exit 0, no new operations (log `/tmp/migration_drill_rerun.log`). The drill script `/tmp/m19_drill.py` was lost in the reset; the steps above are the recorded procedure. The database had to be created first (it did not exist in this sandbox).
 
 ### Validation (final tree)
 
 - Unit: `tests/unit/test_ai_price_review.py` 13 passed; `tests/unit/test_stt_pricing.py` and `tests/unit/test_ai_pricing.py` passing.
 - Operator refusals: 8 passed. Lifecycle: 7 passed. Restricted runtime: 1 passed. Provisioning: 15 passed. Consent races: 9 passed (test 7 repeated 10 of 10).
-- **Complete regression on the final tree** (one run, no combined selections): command selection `tests/unit/test_ai_*.py`, `tests/unit/test_sarvam_*.py`, `tests/unit/test_stt_pricing.py`, `tests/unit/test_speech_upload.py`, `tests/integration/test_ai_*.py`, `tests/integration/test_migrations.py`, `tests/integration/test_admin_security.py`, `tests/integration/test_prompt18_runtime_grants.py`, `tests/integration/test_auth_runtime_role_refresh_replay.py`. Current collection for this selection is 673 nodes. The earlier counts (354 for the focused set; 401 as cited in the closure directive) do not match this selection, so the current collection is authoritative. Result: **673 passed, 0 failed, exit 0** (13 min 07 s; log `/tmp/ai_regression_run3.log`). The run that preceded the typing-only corrections also passed 673, and it was the first run after the consent and price fixes.
+- **Complete regression on the final tree** (one run, no combined selections): command selection `tests/unit/test_ai_*.py`, `tests/unit/test_sarvam_*.py`, `tests/unit/test_stt_pricing.py`, `tests/unit/test_speech_upload.py`, `tests/integration/test_ai_*.py`, `tests/integration/test_migrations.py`, `tests/integration/test_admin_security.py`, `tests/integration/test_prompt18_runtime_grants.py`, `tests/integration/test_auth_runtime_role_refresh_replay.py`. Collection: 673 nodes. **Result: 673 passed, 0 failed, exit 0** (12 min 35 s). This is a fresh run on commit `4d53822` in the rebuilt sandbox (log `/tmp/regression_19c1_rerun.log`, not persisted). The earlier log `/tmp/ai_regression_run3.log` was lost in the sandbox reset and is not cited as evidence.
 - `make check VENV=/tmp/lockvenv` (locked environment): exit 0; ruff lint and format clean; mypy strict clean across 394 files. Ten strict-typing errors in two new test files were fixed by correcting annotations and removing `type: ignore` comments that became unnecessary; none were added or suppressed.
-- `make docs-check VENV=/tmp/lockvenv`: all 9 documentation checks pass. `docs/FULL_GUIDE_for_humans.md` was regenerated with `scripts/rebuild_guide.py` because the canonical `/ai/stt` row changed.
+- `make docs-check VENV=/tmp/lockvenv`: all 9 documentation checks pass. Both gates were re-run in the rebuilt sandbox on `4d53822` in this session: `make check VENV=/tmp/lockvenv` exit 0 (394 files, mypy clean; log `/tmp/make_check_rerun.log`) and `make docs-check VENV=/tmp/lockvenv` exit 0 (9 of 9; log `/tmp/docs_check_rerun.log`). `docs/FULL_GUIDE_for_humans.md` was regenerated with `scripts/rebuild_guide.py` because the canonical `/ai/stt` row changed.
 - `git diff --check`: clean on the committed tree (see the commit record).
 
 ### Deferred items (visible; not blockers for 19C-2)
@@ -345,3 +345,19 @@ Unchanged from the earlier record. `tests/integration/test_ai_stt_service.py` co
 ### Prohibited actions in this batch (observed)
 
 No live Sarvam request, no provider expenditure, no new dependency, no TTS, no voice flow, no `main` change, no force-push, no PR, no merge, no Prompt 20. Production consent copy remains deferred.
+
+## Batch 19C-2 preflight (TTS, recorded 2026-12-29; no TTS code written)
+
+Verified primary sources (fetched in this session):
+- REST reference `https://docs.sarvam.ai/api-reference/text-to-speech/convert`: `POST https://api.sarvam.ai/text-to-speech`; `text` 1 to 2,500 characters; `bulbul:v3` speakers include `shubh`; `enable_cached_responses` defaults to false; `output_audio_codec` defaults to wav; `speech_sample_rate` default 22050; response `audios` is a list of base64 strings. This matches `app/modules/ai/sarvam/contract.py`.
+- Overview `https://docs.sarvam.ai/api/api-guides-tutorials/text-to-speech/overview`: language codes include `en-IN`, `hi-IN` and `od-IN`, as the contract maps them. Set `model` explicitly.
+- Pricing `https://docs.sarvam.ai/api/getting-started/pricing.md`: Text to speech, pay-as-you-go, per 1,000 characters, rounded to the nearest character: Bulbul v3 ₹3.00; Bulbul v4 Flash ₹2.00. No TTS introductory-pricing note or expiry appears on this page.
+
+Decisions this preflight surfaces (owner input needed before implementation):
+1. No TTS price row exists. The verified rate above would be provisioned through `scripts/provision_ai_price.py` with owner approval, not added silently.
+2. Bulbul v4 Flash is not approved by the contract. Odia availability on v4 Flash is reported by a secondary source only and is not verified here. The contract stays on `bulbul:v3`.
+3. Scope of text sources. Part I names notifications (`POST /ai/tts`, cached by text hash). Prompt 19 also names job summaries in Odia and Hindi. Odia copy must be native-verified (Part I; standing prohibition on machine-translated Odia). No approved Odia template exists.
+4. Cache retention. Part M requires retention for derived AI data. The storage protocol has no delete method, and no cache index table exists yet.
+5. Consent purposes. The contract should say whether TTS requires the same two purposes as STT (`AI_PROCESSING` and `VOICE_PROCESSING`).
+
+The 19C-2 contract text is not in the repository. Implementation waits for the owner's confirmation of these points.
