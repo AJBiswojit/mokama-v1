@@ -32,7 +32,7 @@ requires a new decision record and a new price version.
 ## Authentication
 
 - STT and TTS: header `api-subscription-key: <key>`.
-- Chat completions `POST /v1/chat/completions`: `api-subscription-key` header, or
+- Chat completions `POST /v2/chat/completions` (approved, see the V2 section; V1 is not used at runtime): `api-subscription-key` header, or
   `Authorization: Bearer <token>`. The adapter uses the `api-subscription-key` header only.
 - Keys are read from configuration, never printed, logged or stored in repository files.
 
@@ -95,7 +95,7 @@ and there is no automatic fallback between endpoints.
 | Structured output | `response_format: {"type":"json_schema","json_schema":{...}}` (guaranteed schema) or `json_object` (valid JSON, no schema). The adapter uses `json_schema` only |
 | Reasoning | **on by default** upstream. The adapter always sends `reasoning_effort: null` (JSON null, never the string `"null"`, never omitted). The sarvam-105b model page documents `reasoning_effort=None` as the way to turn reasoning off (owner decisions D-19-F and D-19-H). Reasoning tokens would otherwise bill as completion tokens |
 | `max_tokens` | Sent explicitly: 512 (job parse), 768 (dispute summary). On V2, omitting it lets generation run to the context limit, so it is never omitted. Plan ceiling: Starter 4096, Pro 16384, Business 128000 |
-| Response | `choices[].message.content`; `finish_reason` values are `stop`, `length`, `tool_calls`, `content_filter`, `function_call`. Only `stop` is accepted. Usage: `prompt_tokens`, `completion_tokens`, `total_tokens` (no cached-token or reasoning-token sub-field is documented on V2; cached input is charged at the full rate) |
+| Response | `choices[].message.content`; `finish_reason` values are `stop`, `length`, `tool_calls`, `content_filter`, `function_call`. Only `stop` is accepted. Usage: `prompt_tokens`, `completion_tokens`, `total_tokens` (optional `prompt_tokens_details.cached_tokens`, a subset of `prompt_tokens`; see the V2 section) |
 | Errors | 400, 403, 422, 429, 500 |
 
 Pre-release detail to re-verify before go-live: the v1 reference page is only seen through a
@@ -191,14 +191,18 @@ shown on the fetched pages are listed under Open items.
 6. No live calls have been made. Every provider behaviour above is documentation-based.
 7. **[RESOLVED by D-19-H: V2 approved]** Chat v1 `reasoning_effort` enum values. The page says `medium` is the default and that `null`
    turns reasoning off. The adapter sends `null` (owner decision D-19-F). The V1 page also gives `low`
-   as the default in one place, and the chat page recommends V2 over V1. This conflict is open. The
-   adapter stays on V1 and fails closed on any response it cannot validate.
+   as the default in one place, and the chat page recommends V2 over V1. The adapter now uses V2 (the
+   owner-approved endpoint). The V1 conflict is recorded for history; V2 documents `null` as reasoning off.
 8. **Chat v1 `usage` fields.** The page lists `usage` as an optional object without its inner fields. The
    adapter requires `prompt_tokens`, `completion_tokens` and `total_tokens`, all non-negative integers, with
    `total_tokens == prompt_tokens + completion_tokens`. Missing, null, negative, non-integer or contradictory
    usage is UNKNOWN and is never treated as a free call. Authoritative reported expenditure is never
    reduced silently.
-   Whether cached input tokens are reported is not verified, so all prompt tokens are charged at the full rate.
+   Cached input: the official V2 example documents `prompt_tokens_details.cached_tokens`. The adapter reads it
+   when present. It must be a non-negative integer no greater than `prompt_tokens`; absent or null means no
+   cached input is claimed. Anything malformed or impossible is an UNKNOWN outcome. The cached part is charged
+   once, at the cached rate, and the rest at the input rate. Discount applicability and billing for
+   `sarvam-105b` are still unverified, so the cached rate is applied only under the introductory price row.
 9. **Chat v1 `response_format.json_schema` inner keys** (`name`, `schema`, `strict`). The page documents the
    outer `json_schema` type only. The adapter sends the three inner keys as the conventional shape. Confirm
    against the live reference before any production use.
@@ -208,6 +212,7 @@ shown on the fetched pages are listed under Open items.
 Read-only checks of the official pages, with no live request:
 
 - `POST https://api.sarvam.ai/v2/chat/completions`. The model list includes `sarvam-105b`. Unknown model IDs return 404.
+- Correction: an earlier note said V2 documents no cached-token field. That was wrong; the V2 example includes it.
 - `sarvam-105b` model page: reasoning is on by default and is turned off with `reasoning_effort=None`.
   With reasoning off the default temperature is 0.6. The adapter sends no temperature and therefore
   takes that documented default.
@@ -217,10 +222,12 @@ Read-only checks of the official pages, with no live request:
   adapter uses JSON `null` for `sarvam-105b`, as the model page describes.
 - `response_format` `json_schema` takes `name` (alphanumeric, `_`, `-`), `schema`, `strict` and an optional
   `description`. The adapter sends `name`, `schema` and `strict: true`.
-- Usage: `prompt_tokens`, `completion_tokens`, `total_tokens`. No cached-token or reasoning-token detail
-  is documented. Admission therefore never assumes a cache discount, and nothing is double-counted.
+- Usage: `prompt_tokens`, `completion_tokens`, `total_tokens`, and `prompt_tokens_details.cached_tokens` (the
+  official V2 example documents it). Reasoning-token detail is not documented, and reasoning is off. Cached tokens
+  are a subset of prompt tokens and are never counted twice. Applicability of the cached rate still needs
+  billing confirmation before production.
 - `finish_reason`: `length` truncates, `content_filter` withholds. The adapter accepts `stop` only.
 - `max_tokens`: unset on V2 means generation runs to the context limit. The adapter always sets it.
 
-Still not verified: the cached-token usage detail (not documented), and the live behaviour of every
+Still not verified: whether the cached-token discount applies to `sarvam-105b` billing, and the live behaviour of every
 field. Live certification remains deferred.
