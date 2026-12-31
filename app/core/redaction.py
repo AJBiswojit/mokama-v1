@@ -263,6 +263,12 @@ _QUERY_SECRET = re.compile(
 #: timestamps or amounts.
 _INLINE_PHONE = re.compile(r"\+\d{10,15}\b")
 
+#: Indian mobile numbers written without a leading ``+``: ``9876543210``,
+#: ``09876543210``, ``91 98765 43210``, ``+91-98765-43210``. Anchored so that a
+#: longer digit run (an Aadhaar-length id, a timestamp, an amount with more
+#: digits) never matches, and restricted to a leading 6-9 as allocated by TRAI.
+_INDIAN_MOBILE = re.compile(r"(?<!\d)(?:\+?91[\s-]?|0)?[6-9]\d{4}[\s-]?\d{5}(?!\d)")
+
 
 def _mask_phone_value(value: str) -> str:
     """Mask an E.164-ish phone number, leaving non-numbers untouched."""
@@ -297,7 +303,15 @@ def mask_phone_in_text(text: str) -> str:
     (``"OTP sent to +919876543210"``), so masking only whole-value phone fields
     would leave the most common leak in place.
     """
-    return _INLINE_PHONE.sub(lambda match: _mask_phone_value(match.group(0)), text)
+    masked = _INLINE_PHONE.sub(lambda match: _mask_phone_value(match.group(0)), text)
+    return _INDIAN_MOBILE.sub(lambda match: _mask_indian_mobile(match.group(0)), masked)
+
+
+def _mask_indian_mobile(match: str) -> str:
+    """Keep only the country-code marker and the last two digits of a mobile number."""
+    digits = re.sub(r"\D", "", match)
+    country = len(digits) == 12 and digits.startswith("91")
+    return f"{'+91' if country else ''}{'*' * 8}{digits[-2:]}"
 
 
 def redact_value(value: object, *, _depth: int = 0) -> object:
