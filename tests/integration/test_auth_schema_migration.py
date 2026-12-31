@@ -17,7 +17,7 @@ async def test_auth_migration_adds_session_proof_and_recovery_cooldown(
             # Current linear head (Prompt 19 TTS audio cache, D-19-M, 0014).
             # Supersedes the AI accounting head 0013; auth history remains on the shared
             # migration chain without a fork.
-            assert revision == "0014_ai_tts_audio"
+            assert revision == "0015_ai_tts_generation_anchor"
             session_columns = set(
                 (
                     await connection.execute(

@@ -4,7 +4,8 @@
   raw insert) makes the guarded downgrade refuse, and the refusal leaves the schema, rows and
   immutability triggers intact.
 * An empty 0011 to 0012 upgrade installs the immutability and provenance triggers.
-* The migration sequence reaches the single head ``0014_ai_tts_audio`` (0013 is its prior head).
+* The migration sequence reaches the single head ``0015_ai_tts_generation_anchor``
+  (0014 is its prior head).
 
 Migration tests share the owned ``mokama_migrations_test`` database. They must run serially
 (pytest default); this module never runs concurrently with another migration process.

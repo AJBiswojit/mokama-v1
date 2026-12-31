@@ -283,15 +283,22 @@ async def synthesize_notification(
         sample_rate_hz=TTS_SAMPLE_RATE_HZ,
     )
 
-    hit = await _serve_hit(
-        sessionmaker,
-        storage,
-        account=account,
-        digest=digest,
-        source_id=source.cache.source_id,
-        production=production,
-        now=current(),
-    )
+    try:
+        hit = await _serve_hit(
+            sessionmaker,
+            storage,
+            account=account,
+            digest=digest,
+            source_id=source.cache.source_id,
+            production=production,
+            now=current(),
+        )
+    except BaseException:
+        # Refused before any delivery and before any provider submission: no audio is returned,
+        # no provider request was made and no reservation exists, so the charge this request
+        # made is released. The release only removes this request's own charge (token-owned).
+        await quota.refund(quota_client, charged)
+        raise
     if hit is not None:
         return TtsOutcome(status="audio", audio=hit, cache="hit", locale=source.locale.value)
 

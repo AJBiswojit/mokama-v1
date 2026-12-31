@@ -206,13 +206,21 @@ class AITtsAudio(Base):
 
     Holds the storage key, a keyed digest (never the text), the authorised account, the source
     identity and the voice parameters. The audio bytes live only in private object storage.
-    ``expires_at`` is immutable; the database refuses changes to identity and expiry and refuses
-    every delete.
+    ``generated_at`` and ``expires_at`` are set once, at activation (``expires_at`` is exactly 30
+    days after ``generated_at``, D-19-M). The database refuses changes to identity and to the
+    retention instant, and refuses every delete.
     """
 
     __tablename__ = "ai_tts_audio"
     __table_args__ = (
         CheckConstraint("status IN ('pending', 'active', 'invalidated')", name="ai_tts_status"),
+        CheckConstraint(
+            "(generated_at IS NULL) = (expires_at IS NULL)"
+            " AND (expires_at IS NULL OR expires_at = generated_at + interval '30 days')"
+            " AND (status <> 'pending' OR generated_at IS NULL)"
+            " AND (status <> 'active' OR generated_at IS NOT NULL)",
+            name="ai_tts_retention_anchor",
+        ),
         UniqueConstraint("storage_key", name="ai_tts_audio_storage_key_key"),
         Index(
             "ai_tts_one_live_digest",
@@ -249,7 +257,13 @@ class AITtsAudio(Base):
     characters: Mapped[int] = mapped_column(Integer, nullable=False)
     byte_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[dt.datetime] = mapped_column(nullable=False)
-    expires_at: Mapped[dt.datetime] = mapped_column(nullable=False)
+    generated_at: Mapped[dt.datetime | None] = mapped_column(
+        nullable=True,
+        comment=(
+            "Durable instant of successful generation; the 30-day retention starts here (D-19-M)."
+        ),
+    )
+    expires_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     invalidated_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
     invalidation_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     deletion_state: Mapped[str] = mapped_column(Text, nullable=False, server_default="pending")

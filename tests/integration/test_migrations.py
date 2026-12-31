@@ -36,7 +36,7 @@ logger = get_logger(__name__)
 
 #: Prompt 01 remains the ancestor; Prompt 02 owns the current linear head.
 PROMPT_01_REVISION = "0001_idempotency_keys"
-HEAD_REVISION = "0014_ai_tts_audio"
+HEAD_REVISION = "0015_ai_tts_generation_anchor"
 #: Prompt 01 alone owns this infrastructure table. Prompt 02 extends, never recreates it.
 PROMPT_01_TABLES = {"idempotency_keys", "alembic_version"}
 
@@ -430,7 +430,7 @@ def test_scratch_table_detection_separates_leaks_from_schema() -> None:
 def test_prompt_02_extends_prompt_01_without_recreating_its_table(alembic_target: str) -> None:
     """Prompt 01's revision/table ownership stays stable as Prompt 02 advances."""
     assert PROMPT_01_REVISION == "0001_idempotency_keys"
-    assert HEAD_REVISION == "0014_ai_tts_audio"
+    assert HEAD_REVISION == "0015_ai_tts_generation_anchor"
     assert "0006_auth_sessions" in _output(_alembic("history", database_url=alembic_target))
     assert {"idempotency_keys", "alembic_version"} == PROMPT_01_TABLES
 
@@ -1790,10 +1790,13 @@ _AI_UPDATE_COLUMNS: dict[str, set[str]] = {
         "authoritative_micro_inr",
     },
     "ai_attempts": {"state", "finished_at"},
-    # Prompt 19 (0014): TTS audio index. Identity and expiry are immutable by trigger; only the
-    # lifecycle columns below are runtime-updatable. Rows are never deleted at runtime.
+    # Prompt 19 (0014, 0015): TTS audio index. Identity is immutable by trigger; the retention
+    # instants are set once at activation (0015); only the lifecycle columns below are
+    # runtime-updatable. Rows are never deleted at runtime.
     "ai_tts_audio": {
         "status",
+        "generated_at",
+        "expires_at",
         "byte_size",
         "invalidated_at",
         "invalidation_reason",

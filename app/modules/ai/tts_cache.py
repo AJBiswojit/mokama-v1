@@ -3,7 +3,8 @@
 The bytes live in private object storage under a random key. This module owns the index row that
 says who may receive which object, until when, and in what lifecycle state. The rules:
 
-* Retention is at most 30 days from admission, fixed at insert. A cache hit never extends it.
+* Retention is at most 30 days from successful generation (D-19-M), fixed once at activation.
+  A cache hit never extends it; admission does not start the clock.
 * Access is refused immediately at or after ``expires_at`` (checked on every read, independently
   of the sweep).
 * Invalidation (withdrawal, source loss, expiry, failed generation) sets ``status`` and the reason.
@@ -186,7 +187,8 @@ async def insert_pending(
             characters=characters,
             byte_size=None,
             created_at=now,
-            expires_at=now + RETENTION,
+            expires_at=None,
+            generated_at=None,
             deletion_state="pending",
             deletion_attempts=0,
             updated_at=now,
@@ -202,7 +204,13 @@ async def activate(
     result = await session.raw.execute(
         update(AITtsAudio)
         .where(AITtsAudio.id == row_id, AITtsAudio.status == "pending")
-        .values(status="active", byte_size=byte_size, updated_at=now)
+        .values(
+            status="active",
+            byte_size=byte_size,
+            generated_at=now,
+            expires_at=now + RETENTION,
+            updated_at=now,
+        )
         .execution_options(synchronize_session=False)
     )
     return int(getattr(result, "rowcount", 0) or 0) == 1
