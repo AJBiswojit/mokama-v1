@@ -2995,7 +2995,7 @@ workstream; none is claimed complete.
   Indian mobile forms are masked in free text. Known trade-off: a bare 10-digit paise value that starts
   with 6–9 (₹6–10 crore) is treated as a phone number.
 
-## D-19-B — UNKNOWN AI reservation reconciliation route (implementation proposal, pending owner confirmation)
+## D-19-B — UNKNOWN AI reservation reconciliation route (owner-approved with safeguards, 2026-12-29)
 
 - Route: `POST /api/v1/admin/ai-accounting/reservations/{reservation_id}/reconcile`. It is a distinct
   path section (`ai-accounting`), granted only to `super_admin` by the new permission `ai.reconcile`.
@@ -3011,8 +3011,14 @@ workstream; none is claimed complete.
   (`ai.reconcile_unknown`), not in a new column, so no migration is needed.
 - Reconciliation is accounting, not a provider call, so it works while `AI_ENABLED=false` or a feature is
   disabled. Disabling AI must never strand UNKNOWN capacity.
-- **Open for owner confirmation:** the evidence-kind taxonomy (`PROVIDER_BILLING_RECORD`,
-  `PROVEN_NOT_BILLED`) is an implementation proposal, not an owner-approved policy.
+- Evidence-kind taxonomy (`PROVIDER_BILLING_RECORD` commits authoritative verified expenditure;
+  `PROVEN_NOT_BILLED` releases only on reliable proof of no charge) is **owner-approved with safeguards**
+  (see D-19-D for the full policy). Not sufficient for release: timeout, lost response, missing callback,
+  outage, age, rollover, price expiry, admin assumption or unverified free text.
+- Safeguards in `app/modules/ai/reconciliation.py` (commit `f8f723a`): evidence reference must be an opaque
+  identifier (no scheme, path or whitespace); an authoritative charge above the reservation is preserved as a
+  durable discrepancy and never clamped; identical replay is inert, conflicting replay is refused; the decision
+  audit records before-and-after state, counters, price version and financial effect.
 - Verified by `tests/integration/test_ai_reconciliation_http.py` (11 tests) and the route matrix in
   `tests/integration/test_admin_security.py`.
 
@@ -3023,3 +3029,37 @@ workstream; none is claimed complete.
   reproduced exactly without a schema change. A mismatch is `Conflict(reservation_key_reused)`.
 - Defect found by `test_same_key_conflicting_bound_is_refused_not_silently_replayed`, which failed before
   the fix (commit `7b130c6`).
+
+## D-19-D — Owner-approved AI copy, reconciliation evidence policy, and the 0013 identity column
+
+**Status:** owner-approved on 2026-12-29 (Prompt 19 owner decisions). Recorded here so the approvals and
+their limits are traceable.
+
+1. **`ai.unavailable` copy.** The approved text is used verbatim for `en`, `hi` and `or`, and recorded as
+   owner-approved interface copy. It is **not** native-language evaluation or verified translation evidence.
+   No Odia or Hindi example has been AI-generated or machine-translated. Native-authored examples remain
+   labelled as such only when the owner supplies them.
+2. **Reconciliation evidence kinds (D-19-B).** `PROVIDER_BILLING_RECORD` commits authoritative verified
+   expenditure. `PROVEN_NOT_BILLED` releases only on reliable proof of no charge. Both require durable
+   attributable references, binding to reservation, provider, model, attempt and price version, recorded
+   admin, reason, decision, timestamp and financial effect, before-and-after provenance, immutable audit
+   (`audit_log` is `SELECT, INSERT` for `mokama_app`), in-transaction reauthorization, no raw credentials or
+   billing documents in logs, survival beyond idempotency expiry, inert identical replay, refused conflicting
+   replay, and availability while AI is disabled.
+3. **Unexpectedly high authoritative charge.** Never clamped. The discrepancy is preserved as an audit row,
+   the reservation stays UNKNOWN, and new admissions are refused (`open_discrepancy`) until an authorized
+   process resolves it. No automatic resolution exists; the resolution path is a policy gap recorded in the
+   tracker.
+4. **Migration 0013 edit (rationale).** `intent_fingerprint text NOT NULL` with a 64-hex CHECK was added to
+   `ai_reservations` by editing `0013_ai_module.py` in place. This is permitted because `0013` is unmerged on
+   this branch only (origin commit `ee67d11`, not on `main`). The edit is not a change to a merged migration.
+   No financial schema change was mixed into `0013`. Migration and ORM parity are verified by `alembic check`
+   (see the tracker).
+5. **Request identity (Prompt 19 §3).** The reservation key is scoped to account, feature and client key
+   (SHA-256), and the raw key is never stored. The intent fingerprint covers feature, provider, model,
+   resource, sanitized text and generation parameters, so different content is never bound to a key even
+   when cost, attempts and bound are equal.
+
+Not approved and not implemented: any automatic release, any clamping of authoritative charges, any
+recovery of settled money, any new financial authority.
+
