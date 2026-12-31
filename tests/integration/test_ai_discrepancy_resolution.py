@@ -392,3 +392,86 @@ async def test_audit_persistence_failure_rolls_back_the_whole_resolution(
     # The same pending approval now executes exactly once.
     await _decide(sessionmaker, checker, approval)
     assert (await _reservation(sessionmaker, rid)).state == "committed"
+
+
+async def test_verified_not_billed_releases_exposure_once_and_replay_is_inert(
+    sessionmaker: Any, truncate_tables: None
+) -> None:
+    """Verified non-billing evidence releases only its own reservation, exactly once."""
+    maker, checker = await _admin(sessionmaker), await _admin(sessionmaker)
+    rid = await _admit_unknown(sessionmaker, key=f"nb-{uuid.uuid4()}")
+    await _seed_global_committed(sessionmaker, 1900 * INR)
+    approval = await _propose(
+        sessionmaker,
+        maker,
+        rid,
+        outcome="VERIFIED_NOT_BILLED",
+        evidence_kind="PROVEN_NOT_BILLED",
+        evidence_ref="no-charge-0002",
+        verified_micro_inr=None,
+    )
+    await _decide(sessionmaker, checker, approval)
+    g = await _global(sessionmaker)
+    assert (await _reservation(sessionmaker, rid)).state == "released"
+    assert g["committed"] == 1900 * INR and g["reserved"] == 0 and g["unknown"] == 0
+    assert g["overrun"] == 0
+    replay = await _decide(sessionmaker, checker, approval)
+    assert replay["replayed"] is True
+    assert await _global(sessionmaker) == g
+
+
+async def _seed_feature_committed(sessionmaker: Any, feature: str, micro: int) -> None:
+    """Fixture state: prior committed spend on one feature counter (no reservation behind it)."""
+    async with UnitOfWork(sessionmaker) as uow:
+        await uow.session.raw.execute(
+            text(
+                "UPDATE ai_budget_counters SET committed_micro_inr = :c "
+                "WHERE period_key = '2026-12' AND scope = :s"
+            ),
+            {"c": micro, "s": feature},
+        )
+
+
+async def _counter_for(sessionmaker: Any, scope: str) -> dict[str, int]:
+    return await _counter(sessionmaker, scope)
+
+
+async def test_reservation_underestimate_within_all_scopes_is_not_an_overrun(
+    sessionmaker: Any, truncate_tables: None
+) -> None:
+    """Item D: prior 1,900, reservation 10, verified 15. Economic expenditure is 1,915, the 5 INR
+    is recorded as an underestimate of the reservation, capacity left is 85, and overrun is zero."""
+    rid, maker, checker = await _setup_mandatory(sessionmaker, committed_inr=1900)
+    approval = await _propose(sessionmaker, maker, rid)
+    await _decide(sessionmaker, checker, approval)
+    g = await _global(sessionmaker)
+    assert g["committed"] == 1915 * INR
+    assert g["overrun"] == 0
+    assert g["committed"] + g["overrun"] == 1915 * INR
+    assert g["limit"] - g["committed"] - g["reserved"] - g["overrun"] == 85 * INR
+    row = await _reservation(sessionmaker, rid)
+    assert (
+        row.reserved_micro_inr == 10 * INR
+    )  # the original reservation is preserved, not rewritten
+    assert row.authoritative_micro_inr == 15 * INR
+
+
+async def test_feature_budget_overrun_is_separate_from_the_global_budget(
+    sessionmaker: Any, truncate_tables: None
+) -> None:
+    """The job_parse feature budget (300) fills before the global budget (2,000). The 5 INR excess
+    is a feature overrun; the global budget still has room, so its overrun stays zero."""
+    rid = await _admit_unknown(sessionmaker, key=f"feat-{uuid.uuid4()}")
+    await _seed_global_committed(sessionmaker, 1900 * INR)
+    await _seed_feature_committed(sessionmaker, "job_parse", 290 * INR)
+    await _report(sessionmaker, rid, 15 * INR, await _admin(sessionmaker))
+    maker, checker = await _admin(sessionmaker), await _admin(sessionmaker)
+    approval = await _propose(sessionmaker, maker, rid)
+    await _decide(sessionmaker, checker, approval)
+    feature = await _counter_for(sessionmaker, "job_parse")
+    assert feature["committed"] == 300 * INR
+    assert feature["overrun"] == 5 * INR
+    assert feature["committed"] + feature["reserved"] <= feature["limit"]
+    g = await _global(sessionmaker)
+    assert g["committed"] == 1915 * INR
+    assert g["overrun"] == 0

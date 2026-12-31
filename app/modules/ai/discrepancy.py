@@ -12,7 +12,9 @@ Outcomes (every decision is evidence-bound and attributable):
 * ``VERIFIED_CORRECTED_CHARGE``: an authoritative amount that differs from the reported amount. It
   becomes the recorded authoritative cost. The reported amount stays in the immutable discrepancy
   row.
-* ``VERIFIED_NOT_BILLED``: refused. A billed amount is already recorded, so this is contradictory.
+* ``VERIFIED_NOT_BILLED``: verified non-billing evidence (``PROVEN_NOT_BILLED``) releases the
+  reservation's own exposure. It is refused when a billed amount is already recorded, because that
+  is contradictory. No amount is recorded and nothing is refunded.
 * ``UNRESOLVED``: acknowledgement only. It establishes no economic resolution.
 
 Proposals change no balances. A rejected, expired or stale proposal changes no balances. A material
@@ -78,13 +80,16 @@ def _invalid(field: str, reason: str) -> ValidationFailed:
     return ValidationFailed(details={"errors": [{"field": field, "reason": reason}]})
 
 
-async def _reported_amount(session: TransactionSession, reservation_id: uuid.UUID) -> int:
-    """The authoritative amount first reported, from the immutable discrepancy row."""
+async def _recorded_billed_amount(
+    session: TransactionSession, reservation_id: uuid.UUID
+) -> int | None:
+    """The authoritative amount first reported, from the immutable discrepancy row, if any."""
     row = (
         (
-            await session.execute(
+            await session.raw.execute(
                 select(AuditLog)
                 .where(
+                    AuditLog.entity_type == "ai_reservation",
                     AuditLog.entity_id == reservation_id,
                     AuditLog.action == reconciliation.DISCREPANCY_ACTION,
                 )
@@ -95,8 +100,15 @@ async def _reported_amount(session: TransactionSession, reservation_id: uuid.UUI
         .first()
     )
     if row is None:
-        raise Conflict(details={"reason": "no_open_discrepancy"})
+        return None
     return int((row.after or {})["actual_micro_inr"])
+
+
+async def _reported_amount(session: TransactionSession, reservation_id: uuid.UUID) -> int:
+    amount = await _recorded_billed_amount(session, reservation_id)
+    if amount is None:
+        raise Conflict(details={"reason": "no_open_discrepancy"})
+    return amount
 
 
 async def _counters(session: TransactionSession, reservation: AIReservation) -> dict[str, Any]:
@@ -135,7 +147,7 @@ async def _build_payload(
         "price_version_id": str(reservation.price_version_id),
         "attempt_no": unknown[0].attempt_no if unknown else None,
         "reserved_micro_inr": int(reservation.reserved_micro_inr),
-        "reported_micro_inr": await _reported_amount(session, reservation.id),
+        "reported_micro_inr": await _recorded_billed_amount(session, reservation.id),
         "verified_micro_inr": verified_micro_inr,
         "accounting_digest": sha256_hex(canonical_body(material)),
     }
@@ -147,7 +159,7 @@ def _validate(
     evidence_ref: str | None,
     verified: int | None,
     reason: str,
-    reported: int,
+    reported: int | None,
 ) -> None:
     if outcome not in OUTCOMES:
         raise _invalid("outcome", "invalid")
@@ -158,7 +170,15 @@ def _validate(
             raise _invalid("outcome", "acknowledgement_takes_no_evidence")
         return
     if outcome == "VERIFIED_NOT_BILLED":
-        raise Conflict(details={"reason": "contradictory_evidence_billed_amount_recorded"})
+        if evidence_kind != "PROVEN_NOT_BILLED":
+            raise _invalid("evidence_kind", "does_not_match_outcome")
+        if evidence_ref is None or not reconciliation.is_opaque_reference(evidence_ref):
+            raise _invalid("evidence_ref", "must_be_opaque_identifier")
+        if verified is not None:
+            raise _invalid("verified_micro_inr", "forbidden")
+        return
+    if reported is None:
+        raise Conflict(details={"reason": "no_open_discrepancy"})
     if evidence_kind != "PROVIDER_BILLING_RECORD":
         raise _invalid("evidence_kind", "does_not_match_outcome")
     if evidence_ref is None or not reconciliation.is_opaque_reference(evidence_ref):
@@ -188,8 +208,11 @@ async def propose(
     reservation = await repository.reservation_for_update(session, reservation_id)
     if reservation.state != "unknown":
         raise Conflict(details={"reason": "not_unknown", "state": reservation.state})
-    reported = await _reported_amount(session, reservation_id)
-    _validate(outcome, evidence_kind, evidence_ref, verified_micro_inr, reason, reported)
+    billed = await _recorded_billed_amount(session, reservation_id)
+    if outcome == "VERIFIED_NOT_BILLED" and billed is not None:
+        # A billed amount is already on record: "not billed" would contradict it.
+        raise Conflict(details={"reason": "contradictory_evidence_billed_amount_recorded"})
+    _validate(outcome, evidence_kind, evidence_ref, verified_micro_inr, reason, billed)
     payload = await _build_payload(
         session,
         reservation,
@@ -291,7 +314,17 @@ async def decide(
     # Flush the approved state before execution, so the database sees two legal transitions
     # (pending to approved, then approved to executed) rather than one illegal jump.
     await session.flush()
-    if outcome != "UNRESOLVED":
+    if outcome == "VERIFIED_NOT_BILLED":
+        # Verified non-billing: release only this reservation's own UNKNOWN and reserved amounts.
+        await budget.reconcile_unknown(
+            session,
+            reservation_id=reservation.id,
+            decision="released",
+            actual_micro_inr=None,
+            now=now,
+        )
+        effect = {"committed_micro_inr": 0, "overrun_micro_inr": 0}
+    elif outcome != "UNRESOLVED":
         authoritative = _payload_int(payload, "verified_micro_inr")
         effect = await _settle(session, reservation, authoritative, now)
     await approvals.consume(session, row, checker, AI_RECONCILE, now)
