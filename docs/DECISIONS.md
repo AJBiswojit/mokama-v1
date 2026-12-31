@@ -3094,3 +3094,53 @@ recovery of settled money, any new financial authority.
    accounting. Evidence: `tests/integration/test_ai_discrepancy_resolution.py` (13 passed) and
    `tests/integration/test_ai_discrepancy_http.py` (6 passed), including the mandatory 2,000 INR example.
    Migration drill on `mokama_migrations_test` covers guarded downgrade refusal with populated money.
+
+## D-19-E — Rolling 60-minute quotas for TTS and AI feedback (owner decision, 2026-12-29)
+
+- Daily quotas keep Asia/Kolkata calendar-day boundaries. TTS (60 per account) and AI feedback (60 per
+  account) use a **rolling 60-minute window**, not a fixed clock hour, so there is no effective double
+  allowance at an hour boundary and midnight does not reset them.
+- Implementation: one Redis sorted set per account and policy, scored in milliseconds. Expired entries are
+  removed atomically before the limit check. `Retry-After` is the exact ceiling wait until the oldest
+  charge leaves the window. Replay of the same operation is a no-op. A refund removes only its own
+  member.
+- `window_bounds` refuses any window other than `ist_day`. The earlier fixed-hour assertion
+  (`test_hour_window_is_the_ist_hour`) is superseded by a refusal test. No other quota or monetary budget
+  changed.
+- Evidence: `tests/integration/test_ai_rolling_quota.py` (13 passed, real Redis), covering exactly 60
+  permitted, the 61st refused, no midnight reset, capacity returning at the exact 60-minute mark, a burst
+  freeing together, `Retry-After`, 80 concurrent requests admitting 60, replay, scoped refunds and stale
+  refunds, account isolation, and fail-closed behaviour when Redis is unavailable.
+
+## D-19-F — Sarvam HTTP adapter contract, failure policy and proposed product bounds (2026-12-29)
+
+- Approved models only: `saaras:v4`, `bulbul:v3`, `sarvam-105b`. No automatic substitution. `bulbul:v4-flash`
+  is not used. Endpoints, fields and response shapes were re-checked on the official reference pages on
+  2026-12-29 (`docs/ai/SARVAM_PROVIDER_CONTRACT.md`).
+- **Billing classification.** Only failures proven before the first byte is written are `NOT_SENT`: DNS or
+  connect failure, connect timeout, pool timeout, local input refusal, and a deadline that has already
+  passed. Every other outcome is `UNKNOWN`: write or read timeouts, lost responses, all received HTTP
+  errors (including 401, 402, 403, 429, 5xx), malformed or oversized bodies, missing usage, and cancellation
+  after submission. An `UNKNOWN` reservation stays protected and is never blindly retried.
+- **Retries.** Only `NOT_SENT` failures are retried, at most `max_attempts` (default 2, maximum 3). Each wire
+  attempt is preceded by a durable attempt hook. A retry that would pass the deadline is not made.
+- **Product bounds (PROPOSED, owner to confirm).** TTS decoded audio <= 8 MiB and response <= 12 MiB; STT
+  transcript <= 20,000 characters and response <= 256 KiB; LLM content <= 16,000 characters and response
+  <= 256 KiB; LLM output ceilings 512 tokens (job parse) and 768 tokens (dispute summary); reasoning
+  `medium`, the documented default. Provider limits used as stated: STT 30 s, 6 MiB, 48 kHz, 2 channels;
+  TTS 2,500 characters.
+- **Voices and locales.** Only `shubh` is approved for TTS, the documented default. Widening the voice list
+  needs owner approval. Locales are `en-IN`, `hi-IN` and `od-IN` (Odia is `od-IN`, never `or-IN`).
+- **Usage.** STT is billed on the validated WAV length, rounded up. TTS is billed on the characters sent.
+  LLM cached input is not reported on the documented contract, so every prompt token is charged at the
+  full input rate. A missing usage object is `UNKNOWN`.
+- **Circuit breaker (proposed thresholds, not HTTP-editable).** Opens after 5 consecutive failures; 60 s
+  cooldown; one probe with a 30 s lease; stale results ignored; fail closed when Redis is unavailable.
+- **Admission.** Kill switches are checked first, then price admissibility at the exclusive internal cutoff
+  `2027-01-01T00:00:00+05:30`. No expenditure is admitted after it. Non-AI functionality is unaffected.
+- **Open items (not verified; not implemented as fact):** the `reasoning_effort` enum values; the `usage`
+  field names on the chat page; the inner `json_schema` keys (`name`, `schema`, `strict`); whether the
+  `usage` object reports cached tokens.
+- Evidence (collected node counts): `tests/unit/test_sarvam_transport.py` 30, `test_sarvam_adapters.py` 37,
+  `test_sarvam_llm.py` 35, `test_sarvam_admission.py` 7, `tests/integration/test_ai_circuit_breaker.py` 12.
+  See `docs/PROMPT_19_IMPLEMENTATION_STATUS.md` for the executed results.

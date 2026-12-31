@@ -6,11 +6,14 @@
 
 ## Current task — Prompt 19 (AI module and attendance closure, in progress)
 
-- Tracker: `docs/PROMPT_19_IMPLEMENTATION_STATUS.md`. Last full gate: `a47f6bf` (1,737 tests, 86.12%, head `0013_ai_module`). Latest targeted checkpoint: `0ab664e`.
-- Latest checkpoint (`0ab664e`, targeted only): AI discrepancy resolution with two-person approval, mandatory audit and the 2,000 INR overrun example (DECISIONS item 8); attendance rows 16 and 18 and provenance binding (`09d51a3`, `2fbd53f`). Targeted: 180 passed. Migration drill on `mokama_migrations_test` passed. Not full-gated. Last full gate remains `a47f6bf`.
-- Earlier: the reconciliation route (`9045cf0`), the replay-intent defect fix (`7b130c6`), concurrency tests (`6eb35d0`), attendance dispute binding and read-projection tests (`3a69bdc`, `513b236`), a redaction regression (`366caec`), and the tracker and decisions (`D-19-A`, `D-19-B`, `D-19-C`).
-- Blocked: Odia copy for `ai.unavailable` (owner-supplied only). Owner confirmation needed for the reconciliation evidence-kind taxonomy.
-- Next: attendance mapping rows 16 and 18; then the remaining AI accounting and privacy workstreams.
+- Tracker: `docs/PROMPT_19_IMPLEMENTATION_STATUS.md`. Last full gate: `a47f6bf` (1,737 tests, 86.12%, head `0013_ai_module`). No full gate has been run since; do not claim one.
+- Latest checkpoint: Batch 19B offline provider layer `d088475`, with rolling TTS and AI feedback quotas `a9e060c` and the request-identity repair `74a61a0`. Full AI regression (unit and integration `test_ai_*` and `test_sarvam_*`): 327 passed, exit 0. Strict mypy clean (373 files, `/tmp/lockvenv`); ruff clean.
+- Earlier: Batch 19A consent, quotas, privacy and optional evaluation retention (`f972926`); attendance and discrepancy work (`0ab664e` and before).
+- Built this session: offline Saaras v4, Bulbul v3 and Sarvam-105B adapters with an injected transport, a bounded retry and failure policy, a Redis circuit breaker with a leased single probe, and admission (kill switches plus the exclusive cutoff `2027-01-01T00:00:00+05:30`). Not wired into any route or into `job_parse`.
+- Not done (see the tracker table): Batch 19A closure items A to E (HTTP account isolation, restricted-runtime lifecycle, deletion through projections, independent downgrade drills, route matrix confirmation); the accounting items; Batch 19C voice routes; private TTS cache; the dispute-assistance route.
+- Owner decisions recorded this session: rolling 60-minute window for TTS and AI feedback (D-19-E). Production consent notice copy is deferred to a separate content review; production AI consent stays unavailable until approved text exists.
+- Open items: Sarvam `reasoning_effort` enum values, `usage` fields on the chat page, and the inner `json_schema` keys (`docs/ai/SARVAM_PROVIDER_CONTRACT.md`). Proposed product bounds are awaiting owner confirmation (D-19-F).
+- Next: close Batch 19A items A to E with real evidence, then wire the async provider path into `job_parse` under the existing ordering tests.
 
 ## Current task — Prompt 18: Admin console APIs (final closure, PR #23)
 

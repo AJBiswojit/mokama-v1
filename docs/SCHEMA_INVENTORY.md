@@ -476,3 +476,10 @@ Runtime grants for `mokama_app`: `ai_price_versions` SELECT and INSERT; `ai_budg
 Downgrade: guarded. Refuses with "refusing to discard AI accounting history" when any
 reservation or nonzero counter exists. Verified on the migration database: guard refusal with a live
 reservation, clean downgrade after a reset, and re-upgrade.
+
+
+## Batch 19B note (no schema change)
+
+Batch 19B added no table, column, index, constraint, grant or migration. The Redis keys it introduces
+(`ai:circuit:{provider}:{feature}`, and rolling-quota sorted sets `ai:rquota:*`) are not database objects.
+The application table count is unchanged from the consent batch. Head remains `0013_ai_module`.

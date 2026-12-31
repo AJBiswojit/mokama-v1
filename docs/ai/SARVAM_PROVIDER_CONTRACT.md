@@ -161,6 +161,17 @@ authorization) are stricter and are enforced in the application, not by the prov
 | `hi` | `hi-IN` | verified |
 | `or` | `od-IN` | verified in both STT and TTS lists; Odia production gated on native evaluation |
 
+## Re-verification on 2026-12-29 (Batch 19B)
+
+The STT REST reference and the chat completion v1 reference were fetched directly from the official
+pages and the TTS convert reference was fetched too. Confirmed: STT `model`, `mode`, `language_code`, the
+multipart `file` field, nullable `language_code` in the response, and the 30 s limit. TTS `text`,
+`language_code`, `speaker`, `model`, `speech_sample_rate`, `output_audio_codec` (default `wav`),
+`enable_cached_responses` (default false), the ranges, and the base64 `audios` response. Chat v1:
+`model`, `messages`, `reasoning_effort` (default `medium`), `max_tokens` (default 2048), `response_format`
+(`json_schema` or `json_object`), and the error set. The adapters implement these exactly. Items not
+shown on the fetched pages are listed under Open items.
+
 ## Open items (not verified; must not be implemented as fact)
 
 1. **Sarvam-105B pricing after the introductory period.** Expiry reading (2026-12-31) must be
@@ -175,3 +186,12 @@ authorization) are stricter and are enforced in the application, not by the prov
 5. **Bulbul v3 output format support for `opus` on v3 specifically** is inherited from the
    shared TTS page; not separately verified for v3.
 6. No live calls have been made. Every provider behaviour above is documentation-based.
+7. **Chat v1 `reasoning_effort` enum values.** The page says `medium` is the default and that `null`
+   turns reasoning off, but the list of allowed values was not visible in the fetched text. The adapter
+   sends only `medium`.
+8. **Chat v1 `usage` fields.** The page lists `usage` as an optional object without its inner fields. The
+   adapter reads `prompt_tokens` and `completion_tokens`, and treats any missing or invalid usage as UNKNOWN.
+   Whether cached input tokens are reported is not verified, so all prompt tokens are charged at the full rate.
+9. **Chat v1 `response_format.json_schema` inner keys** (`name`, `schema`, `strict`). The page documents the
+   outer `json_schema` type only. The adapter sends the three inner keys as the conventional shape. Confirm
+   against the live reference before any production use.
