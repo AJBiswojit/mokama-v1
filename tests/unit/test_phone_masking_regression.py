@@ -62,3 +62,25 @@ def test_longer_digit_runs_are_never_partially_masked() -> None:
 def test_masking_is_idempotent() -> None:
     once = mask_phone_in_text("call 9876543210 or +91 98765 43210")
     assert mask_phone_in_text(once) == once
+
+
+def test_integer_money_fields_are_never_masked_by_the_log_redactor() -> None:
+    """Section 4 (Prompt 19): stricter free-text masking must not alter structured amounts.
+
+    Money is stored and passed as integers (paise, micro-INR). The redactor only rewrites
+    strings, so a phone-shaped integer amount reaches the log unchanged while free text in the
+    same event is still masked.
+    """
+    from app.core.redaction import redact_event_dict
+
+    event = {
+        "event": "ledger_snapshot",
+        "wage_paise": 9800000000,
+        "reserved_micro_inr": 9876543210,
+        "note": "worker called from 9876543210",
+    }
+    redacted = redact_event_dict(dict(event))
+    assert redacted["wage_paise"] == 9800000000
+    assert redacted["reserved_micro_inr"] == 9876543210
+    assert isinstance(redacted["wage_paise"], int)
+    assert "9876543210" not in str(redacted["note"])
