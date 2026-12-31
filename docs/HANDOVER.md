@@ -1,5 +1,16 @@
 # Session handover
 
+> **Resume procedure (every session):** read `docs/PROMPT_19_IMPLEMENTATION_STATUS.md` (the persistent
+> tracker), then this file, then `git status` and `git log` on `arena/0cd79aa4-mokama-v1`. The repository
+> is the source of truth. Update the tracker at every substantive checkpoint.
+
+## Current task — Prompt 19 (AI module and attendance closure, in progress)
+
+- Tracker: `docs/PROMPT_19_IMPLEMENTATION_STATUS.md`. Last full gate: `a47f6bf` (1,737 tests, 86.12%, head `0013_ai_module`).
+- This checkpoint added: the reconciliation route (`9045cf0`), the replay-intent defect fix (`7b130c6`), concurrency tests (`6eb35d0`), attendance dispute binding and read-projection tests (`3a69bdc`, `513b236`), a redaction regression (`366caec`), and the tracker and decisions (`D-19-A`, `D-19-B`, `D-19-C`).
+- Blocked: Odia copy for `ai.unavailable` (owner-supplied only). Owner confirmation needed for the reconciliation evidence-kind taxonomy.
+- Next: attendance mapping rows 16 and 18; then the remaining AI accounting and privacy workstreams.
+
 ## Current task — Prompt 18: Admin console APIs (final closure, PR #23)
 
 Prompt 18 is delivered on branch `arena/ddc9146c-mokama-v1` (PR #23), based on

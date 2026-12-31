@@ -1,7 +1,7 @@
 # Index
 
 ## Always
-- `docs/guide/PART_M_v3_contracts.md`, `docs/PROGRESS.md`, `docs/HANDOVER.md`
+- `docs/guide/PART_M_v3_contracts.md`, `docs/PROGRESS.md`, `docs/HANDOVER.md`, `docs/PROMPT_19_IMPLEMENTATION_STATUS.md`
 - `docs/AUDIT_REPORT_PROMPT_01.md` : Prompt 01 final pre-merge audit (verdict, evidence, defects)
 - Before Prompt 00: `docs/PREFLIGHT.md`, `docs/V3_CHANGE_SUMMARY.md`
 - `docs/MASTER_CONTEXT.md`, `docs/SANDBOX.md`, `docs/SESSION_TEMPLATE.md`
@@ -14,6 +14,7 @@
 - `docs/MATCHING.md` : Prompt 11 discovery, ranking, match blasts, feed and interest
 - `docs/PERFORMANCE.md` : Prompt 11 query-plan evidence and performance posture
 - `docs/WORK_EXECUTION.md` : Prompt 15 per-day work execution, timers, wage proposals and completion cascade
+- `docs/PROMPT_19_IMPLEMENTATION_STATUS.md` : Prompt 19 persistent implementation tracker (resume here)
 
 ## Guide parts
 - `docs/guide/APPENDICES.md`
