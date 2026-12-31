@@ -13,7 +13,9 @@ from collections.abc import Callable
 from app.core.config import Settings
 from app.core.errors import AppError
 from app.modules.ai.providers import BeforeAttempt, LLMRequest, LLMResult, NotSentError
+from app.modules.ai.sarvam.contract import AppLocale
 from app.modules.ai.sarvam.llm import LLMFeature, SarvamLLM, build_request
+from app.modules.ai.sarvam.stt import SarvamSpeechToText, SttResult
 from app.modules.ai.sarvam.transport import SarvamTransport
 
 
@@ -59,6 +61,54 @@ class SarvamJobParseProvider:
         return LLMResult(text=output.text, usage=output.usage)
 
 
+class SarvamSpeechProvider:
+    """Production speech-to-text provider: Saaras v4 through the shared async transport.
+
+    Implements the ``SpeechProvider`` contract in ``app.modules.ai.speech``. Only the approved model
+    and locale mapping are reachable. Raises ``ProviderFailureError`` with its classification.
+    """
+
+    def __init__(
+        self,
+        transport: SarvamTransport,
+        *,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._transport = transport
+        self._stt = SarvamSpeechToText(transport)
+        self._monotonic = monotonic
+        self.max_attempts = transport.max_attempts
+
+    async def aclose(self) -> None:
+        await self._transport.aclose()
+
+    async def transcribe(
+        self,
+        *,
+        audio: bytes,
+        media_type: str,
+        locale: AppLocale,
+        timeout_seconds: float,
+        before_attempt: BeforeAttempt | None = None,
+    ) -> SttResult:
+        deadline = self._monotonic() + timeout_seconds
+        return await self._stt.transcribe(
+            audio=audio,
+            media_type=media_type,
+            locale=locale,
+            deadline=deadline,
+            before_attempt=before_attempt,
+        )
+
+
+def build_stt_provider(settings: Settings) -> SarvamSpeechProvider | None:
+    """Return the production speech provider, or ``None`` (fail closed) when not configured."""
+    if settings.stt_provider.strip().lower() != "sarvam" or settings.stt_api_key is None:
+        return None
+    transport = SarvamTransport(api_key=settings.stt_api_key.get_secret_value())
+    return SarvamSpeechProvider(transport)
+
+
 def build_llm_provider(settings: Settings) -> SarvamJobParseProvider | None:
     """Return the production provider, or ``None`` (fail closed) when it is not configured.
 
@@ -70,4 +120,9 @@ def build_llm_provider(settings: Settings) -> SarvamJobParseProvider | None:
     return SarvamJobParseProvider(transport)
 
 
-__all__ = ["SarvamJobParseProvider", "build_llm_provider"]
+__all__ = [
+    "SarvamJobParseProvider",
+    "SarvamSpeechProvider",
+    "build_llm_provider",
+    "build_stt_provider",
+]

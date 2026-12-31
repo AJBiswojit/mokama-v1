@@ -249,6 +249,39 @@ def sarvam_105b_intro_versions(*, verified_on: dt.date) -> list[PriceVersion]:
     ]
 
 
+# Sarvam Saaras v4 speech-to-text, pay-as-you-go REST rate, verified 2026-12-29 at
+# https://docs.sarvam.ai/api/getting-started/pricing: "Speech to Text (REST, realtime streaming,
+# batch)" ₹0.49 per minute, "Priced per minute, billed per second." The pay-as-you-go rate is the
+# highest published tier, so it is the conservative choice. Pilot plan tiers are not assumed.
+# No expiry is published for this rate, so none is invented. It is independent of the LLM
+# introductory window, which never applies to speech.
+STT_RATE_MICRO_INR_PER_MINUTE = 490_000
+STT_EFFECTIVE_FROM = dt.datetime(2026, 12, 29, 0, 0, 0, tzinfo=IST)
+
+
+def sarvam_saaras_v4_stt_versions(*, verified_on: dt.date) -> list[PriceVersion]:
+    """The verified pay-as-you-go speech-to-text version for ``saaras:v4``.
+
+    Rounding is a MoKama policy, not a provider rule: the per-second charge is a ceiling over
+    ``seconds * rate / 60``. Example: 1 s = 8,167 micro-INR; 10 s = 81,667; 30 s = 245,000.
+    """
+    return [
+        PriceVersion(
+            version_id="sarvam-saaras-v4-stt-payg-2026-12",
+            provider="sarvam",
+            model="saaras:v4",
+            feature=Feature.STT,
+            billing_unit=BillingUnit.PER_MINUTE,
+            currency="INR",
+            effective_from=STT_EFFECTIVE_FROM,
+            expires_at=None,
+            verified_on=verified_on,
+            source_url="https://docs.sarvam.ai/api/getting-started/pricing",
+            rate_micro_inr=STT_RATE_MICRO_INR_PER_MINUTE,
+        )
+    ]
+
+
 # Simulated pilot budget, in micro-INR. Actual authorized provider expenditure is ₹0.
 MONTHLY_BUDGET_MICRO_INR = 2_000 * MICRO_INR_PER_INR
 FEATURE_BUDGET_MICRO_INR: dict[Feature, int] = {
