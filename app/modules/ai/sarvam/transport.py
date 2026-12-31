@@ -22,6 +22,7 @@ from typing import Any
 
 import httpx
 
+from app.core.uow import assert_no_active_transaction
 from app.modules.ai.sarvam.contract import AUTH_HEADER, SARVAM_BASE_URL
 from app.modules.ai.sarvam.failures import FailureKind, ProviderFailureError, classify_status
 
@@ -130,6 +131,9 @@ class SarvamTransport:
         max_response_bytes: int,
         remaining: float,
     ) -> bytes:
+        # Runtime guard, checked for every wire attempt including retries. A request built inside an
+        # open transaction is refused before any byte is written, so it is provably not sent.
+        assert_no_active_transaction("sarvam provider request")
         timeouts = httpx.Timeout(
             connect=min(self._timeouts.connect, remaining),
             write=min(self._timeouts.write, remaining),

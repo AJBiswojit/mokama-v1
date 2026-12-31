@@ -20,13 +20,14 @@ import httpx
 import pytest
 from app.core.clock import FrozenClock
 from app.core.errors import AppError
-from app.core.uow import UnitOfWork
+from app.core.uow import ExternalCallInTransaction, UnitOfWork, in_transaction
 from app.modules.ai import consent, repository
 from app.modules.ai.budget import AIUnavailableError
 from app.modules.ai.circuit import _epoch_ms
 from app.modules.ai.gate import AIGate
 from app.modules.ai.job_parse import parse_job_text
 from app.modules.ai.pricing import IST, sarvam_105b_intro_versions
+from app.modules.ai.providers import LLMRequest
 from app.modules.ai.sarvam.provider import SarvamJobParseProvider
 from app.modules.ai.sarvam.transport import RetryPolicy, SarvamTransport
 from sqlalchemy import text
@@ -65,9 +66,12 @@ class Script:
     def __init__(self, *steps: Callable[[httpx.Request], Any]) -> None:
         self._steps = list(steps)
         self.requests: list[httpx.Request] = []
+        # Evidence for provider isolation: whether a database transaction was open at each send.
+        self.transaction_open_at_send: list[bool] = []
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        self.transaction_open_at_send.append(in_transaction())
         index = min(len(self.requests), len(self._steps)) - 1
         result = self._steps[index](request)
         if inspect.isawaitable(result):
@@ -177,6 +181,7 @@ async def test_a_success_returns_draft_through_v2_and_commits_exact_usage(
     assert outcome.status == "draft" and outcome.draft is not None
     assert outcome.draft.trade == "mason"
     assert len(script.requests) == 1
+    assert script.transaction_open_at_send == [False]  # no open transaction at the wire
     assert script.requests[0].url.path == "/v2/chat/completions"
     body = json.loads(script.requests[0].content)
     assert body["reasoning_effort"] is None
@@ -198,6 +203,7 @@ async def test_b_proven_unsent_failure_is_retried_once_and_billed_once(
     )
     assert outcome.status == "draft"
     assert len(script.requests) == 2
+    assert script.transaction_open_at_send == [False, False]  # initial and retry, both isolated
     rows = await _rows(sessionmaker)
     assert rows["attempt_states"] == ["failed_before_send", "succeeded"]
     assert rows["reservation_states"] == ["committed"]
@@ -427,3 +433,22 @@ async def test_identical_replay_submits_once_and_conflicting_intent_is_refused(
             quota_client=quota_redis,
         )
     assert len(script.requests) == 1
+
+
+async def test_provider_request_refused_inside_an_open_transaction_is_never_sent(
+    sessionmaker: Any, truncate_tables: None
+) -> None:
+    """Runtime guard: a provider call issued inside an open transaction never reaches the wire."""
+    script = Script(lambda _r: _ok())
+    provider = _provider(script)
+    async with UnitOfWork(sessionmaker):
+        with pytest.raises(ExternalCallInTransaction):
+            await provider.complete(
+                LLMRequest(
+                    feature="job_parse",
+                    user_text=TEXT,
+                    max_output_tokens=512,
+                    timeout_seconds=30.0,
+                )
+            )
+    assert script.requests == []
