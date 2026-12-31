@@ -79,15 +79,18 @@ Mapping: `docs/ATTENDANCE_EVIDENCE_MAPPING.md`. Row 17 is now PASS. Rows 16 and 
 | UNKNOWN as subset of reserved; never auto-released | IMPLEMENTED_VERIFIED | `_mark_unknown`, CHECK `unknown ≤ reserved` | `test_unknown_outcome_retains_reservation_and_is_never_auto_released` |
 | Usage above reservation becomes UNKNOWN, never clamped | IMPLEMENTED_VERIFIED | `record_success` | `test_usage_above_reservation_is_unknown_not_silently_absorbed` |
 | Month rollover (IST) | IMPLEMENTED_VERIFIED | `ist_month_key` | `test_ist_period_boundary_selects_the_correct_counter` |
+| Owner-approved reconciliation safeguards (evidence ref opaque, discrepancy never clamped, inert replay, open-discrepancy admission block) | IMPLEMENTED_VERIFIED (targeted) | `app/modules/ai/reconciliation.py` (`f8f723a`), `repository.open_discrepancy_count`, `budget.reserve` | `tests/integration/test_ai_reconciliation_safeguards.py` (6 passed) |
+| Request identity: scoped key, intent fingerprint, replay and conflict (§3) | IMPLEMENTED_VERIFIED (targeted) | `app/modules/ai/identity.py`, `job_parse.py`, migration `0013` `intent_fingerprint` (`f8f723a`) | `tests/integration/test_ai_request_identity.py` (5 passed), `tests/unit/test_ai_identity.py` (4 passed), `test_ai_budget.py`, `test_ai_job_parse.py` |
 | Reconciliation route | IMPLEMENTED_VERIFIED (targeted) | `app/modules/ai/reconciliation.py`, `app/modules/ai/router.py` (`9045cf0`); permission `ai.reconcile` in `app/modules/admin_auth/permissions.py` (super_admin only) | `tests/integration/test_ai_reconciliation_http.py` (11 ASGI tests: super_admin commit and release, replay, key conflict, evidence-kind mismatch, missing amount, role refusal, stale and missing TOTP, revocation race, AI-disabled). Route matrix updated in `test_admin_security.py` (`ai-accounting` section). |
 | Restricted-role grants for accounting operations (5C) | IMPLEMENTED_UNVERIFIED | grants in `0013` | No restricted `mokama_app` test for the AI tables yet |
 | `AI_UNAVAILABLE` error code and HTTP 503 | IMPLEMENTED_VERIFIED | `AIUnavailableError` in `budget.py` | Used by fail-closed tests |
-| `AI_UNAVAILABLE` localized text (en, hi, or) | BLOCKED (Odia) | `app/core/messages/*.json` | `ai.unavailable` is absent from all three catalogues. The key-parity test forbids adding it to only some. Odia text must be owner-supplied; it will not be machine-translated. |
+| `AI_UNAVAILABLE` localized text (en, hi, or) | IMPLEMENTED_VERIFIED (owner-approved copy) | `app/core/messages/{en,hi,or}.json`, `AIUnavailableError` default message, empty envelope details (`3541c61`) | `test_disabled_ai_returns_localized_unavailable_for_every_locale` (`test_ai_job_parse_http.py`); `tests/unit/test_i18n.py` 27 passed. Copy is owner-approved interface copy, not native evaluation or verified translation (D-19-D). |
 | Global and feature kill switches | IMPLEMENTED_VERIFIED | `app/modules/ai/gate.py`, `app/core/config.py` (`AI_ENABLED=false`) | `test_ai_gate_privacy.py` (unit), `test_ai_job_parse.py::test_disabled_feature_never_reaches_the_provider` |
 | Reconciliation not blocked by kill switches | IMPLEMENTED_VERIFIED | route calls no provider | `test_unknown_reservation_reconciles_with_ai_disabled` |
 | Pre-model sanitiser | IMPLEMENTED_VERIFIED | `app/modules/ai/privacy.py` | `test_ai_gate_privacy.py`, `test_phone_number_is_masked_before_the_model_sees_it` |
 | Strict typed output parser (no repair) | IMPLEMENTED_VERIFIED | `app/modules/ai/outputs.py` | `test_invalid_model_output_is_rejected_not_repaired_and_still_charged` |
-| Fake-provider job-parse draft (no job created) | IMPLEMENTED_VERIFIED | `app/modules/ai/job_parse.py`, `providers.py` | `test_ai_job_parse.py` (9) |
+| Fake-provider job-parse draft (no job created) | IMPLEMENTED_VERIFIED | `app/modules/ai/job_parse.py`, `providers.py` | `test_ai_job_parse.py` (10) |
+| Authenticated job-parse route `POST /api/v1/ai/job-parse` (employer only, no job created, `Cache-Control: no-store`) | IMPLEMENTED_VERIFIED (targeted) | `app/modules/ai/feature_router.py` (`050fd81`) | `tests/integration/test_ai_job_parse_http.py` (8 passed, authenticated ASGI) |
 
 ### Not started (privacy, providers, features)
 
@@ -102,6 +105,9 @@ NOT_STARTED: consent and withdrawal; redaction and retention enforcement; audio 
 - **Live-provider certification** — none. No live inference, no live ESCROW, provider spend ₹0.
 
 ## Targeted evidence since `a47f6bf` (this session)
+
+- Commits: `3541c61` (AI_UNAVAILABLE localized copy and empty details), `f8f723a` (request identity and reconciliation safeguards), `050fd81` (job-parse HTTP route), `0543ef4` (DECISIONS D-19-B and D-19-D).
+- Broader targeted regression at the state of `f8f723a` plus the route: `tests/integration/test_ai_*.py`, attendance HTTP, dispute binding, read projections, admin security, migration pin, i18n, phone masking, AI gate/pricing/identity unit tests, redaction and log masking: **295 passed, exit 0**. This is targeted evidence, not a full gate.
 
 - `tests/integration/test_attendance_read_projections.py`: 4 passed.
 - `tests/integration/test_work_attendance_dispute_binding.py`: 2 passed.
@@ -124,15 +130,21 @@ NOT_STARTED: consent and withdrawal; redaction and retention enforcement; audio 
 
 ## Genuine unresolved owner decisions
 
-1. **Odia copy for `ai.unavailable`.** Provide native-authored Odia text. Hindi and English can be drafted, but the parity test requires all three together, so the key stays blocked until Odia is supplied.
-2. **Evidence-kind taxonomy for reconciliation.** The route accepts `PROVIDER_BILLING_RECORD` (commit) and `PROVEN_NOT_BILLED` (release). These kinds are an implementation proposal. Confirm them, or supply the authoritative evidence kinds.
+None open for the Prompt 19 items already worked. Resolved: `ai.unavailable` copy (approved verbatim for en, hi, or, D-19-D); reconciliation evidence kinds (approved with safeguards, D-19-B and D-19-D).
+
+No owner decision is yet recorded for: the resolution path for an open discrepancy (currently blocks admission until an authorized process resolves it; policy gap); and the waiver path for unresolved financial disputes (policy gap, recorded in earlier entries).
 
 ## Next implementation task
 
-1. Execute attendance rows 16 and 18: a restricted `mokama_app` propose-and-decide run, and a populated 0012 downgrade refusal in an isolated scratch database.
-2. Add the approval-provenance binding test.
-3. Add restricted-role AI accounting tests (5C).
-4. Continue with the privacy and provider workstreams in priority order, starting with consent and withdrawal.
+The Prompt 19 scope is not complete. Remaining work in priority order, none yet done in this session:
+
+1. Part A attendance HTTP: the authenticated proposal, approval, rejection and execution routes and the revoke race (the file `test_work_attendance_http.py` covers reads and revocation; confirm each item against the brief before claiming).
+2. Attendance rows 16 and 18: restricted `mokama_app` propose-and-decide run, and populated 0012 downgrade refusal in a scratch database.
+3. Approval provenance binding test.
+4. Post-cancellation entitlement, ESCROW scenarios A, B and C, RECORD_ONLY conservation. These need an adjudication path that is confirmed in the code first.
+5. Restricted-role AI accounting tests (5C), concurrent price-version activation, recovery racing provider submission with independent transactions.
+6. Privacy and consent (section 5), provider adapters with mocked transports (section 6), remaining AI features and the 40-case inventory (section 7).
+7. Full chained gate, migrations, and exact-head CI on the final committed tree.
 
 ## Prohibited actions (standing)
 
