@@ -3205,3 +3205,39 @@ text above differ, this addendum governs.
   With no configuration the route fails closed, and no fake is substituted silently.
 - **Scope of this decision.** Job parsing only. Speech-to-text, text-to-speech and the voice-assisted flow
   are not part of this change.
+
+## D-19-I — Owner-approved quota, budget and STT policy (recorded 2026-12-29)
+
+Owner-approved policy for Prompt 19 Batch 19C-1 and the later AI batches. Limits are enforced in code and in the database.
+
+- **STT (saaras:v4):** 20 requests and 300 audio seconds per account per IST day; 1 active request per account; 16 active globally. Charged from validated WAV frames, rounded up to whole seconds.
+- **Job parsing:** 30 per employer per IST day.
+- **TTS (Bulbul v3):** 60 per account per rolling hour.
+- **Dispute summaries:** 20 per authorised administrator per IST day; 1 in flight per dispute.
+- **AI feedback:** 60 per account per rolling hour.
+- **Monetary budgets** are database-authoritative: global ₹2,000; STT ₹700; TTS ₹800; job parsing ₹300; dispute summaries ₹200. There is no per-account rupee budget. Actual authorised provider expenditure is ₹0 during this batch.
+
+## D-19-J — STT price lifecycle, review and stale-price policy (2026-12-29)
+
+- The approved STT rate is ₹0.49 per minute, pay-as-you-go, billed per second, from the official Sarvam pricing page. Verified-on date and source URL are recorded on each version. No expiry is invented: the provider has not published one.
+- Conservative internal rounding: `ceil(billed_seconds × 490000 / 60)` micro-INR. This is a MoKama policy. It is not a provider billing rule.
+- The LLM introductory expiry (`2027-01-01T00:00:00+05:30`, exclusive) does not apply to speech.
+- **Provisioning:** the only write path is `app/modules/ai/price_provisioning.py`, run through `scripts/provision_ai_price.py`. It requires the owner database URL, an interactive terminal and a typed confirmation. It is dry-run by default. A `verified_on` later than the current IST date is refused. The same version is reported as unchanged. A different version for the same start is refused. Overlaps are refused by the database trigger. Each new row writes an append-only audit record.
+- **Runtime:** `mokama_app` has SELECT only on `ai_price_versions`. No request path creates a price.
+- **Review and stale policy (proposed, pending owner confirmation):** a price is reviewed when Sarvam publishes a pricing change, when a new model is enabled, and at a fixed interval the owner sets (the interval is not yet approved). An unreviewed or expired price makes admission fail closed with zero provider calls. A successor must be provisioned with a new verified date before the old version's expiry.
+
+## D-19-K — Speech language mismatch returns a reviewable transcript (owner decision, 2026-12-29)
+
+- For a structurally valid, nonempty transcript from the authenticated employer's own request, the requested language is preserved. The detected language is preserved when supplied.
+- A documented null detected language is not malformed. `language_probability` is not required. MoKama never fabricates language confidence or translations.
+- A detected language that differs from the requested one returns `review_required: true` with `review_reason: language_mismatch`. A null detected language returns `review_reason: language_undetermined`.
+- The transcript is never submitted automatically for job parsing. Downstream use requires explicit user confirmation or correction (19C-3). No job is created or published automatically, and STT is never resubmitted because of a mismatch.
+- Expenditure is settled before this decision and is independent of whether the user accepts the transcript.
+- Malformed metadata, malformed responses, and genuinely invalid transcripts still fail closed.
+- Synthetic Odia, Hindi, English and mixed-language fixtures test the logic only. No native-speaker quality is claimed.
+
+## D-19-L — Runtime privileges on AI accounting are column-scoped (unmerged 0013 correction, 2026-12-29)
+
+- Discovery: `mokama_app` had table-wide UPDATE on `ai_attempts`, `ai_reservations` and `ai_budget_counters`. Protection relied only on CHECK constraints.
+- Correction in unmerged migration 0013 (not on `main`): UPDATE is granted per column only. Reservations: state, updated_at, decided_at, release_reason, actual_micro_inr, authoritative_micro_inr. Attempts: state, finished_at. Counters: committed, reserved, unknown and overrun micro-INR, plus updated_at. Budget limits, price bindings, reserved amounts on reservations, request fingerprints and linkage are read-only to the runtime role.
+- Price versions: SELECT only. Accounting history remains protected by the existing triggers and CHECK constraints.

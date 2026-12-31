@@ -111,7 +111,7 @@ All paths are under `/api/v1`. "Auth" column: **P** public, **U** logged-in user
 | GET | /me/stream | U | Server-Sent Events |
 | PATCH | /me/notification-preferences | U | Channels |
 | GET | /me/honour | U | Score and history with reasons |
-| POST | /ai/stt | U | Speech to text (audio up to 30 s) |
+| POST | /api/v1/ai/stt | E | Speech to text: multipart `file` (WAV only, up to 30 s, 6 MiB) and `language` (`or`, `hi`, `en`); active employer; `Cache-Control: no-store`; returns `transcript`, `locale`, `requested_language`, `detected_language`, `review_required`, `review_reason`; never creates a job |
 | POST | /ai/jobs/parse | E | Text to job draft |
 | POST | /ai/tts | U | Text to speech (cached) |
 | POST | /ai/suggestions/{id}/feedback | U | Accepted or corrected |

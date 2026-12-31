@@ -52,9 +52,13 @@ requires a new decision record and a new price version.
 | Response | `request_id`, `transcript`, `language_code` (nullable), optional `language_probability`, optional `words`/`segments` |
 | Errors | 400, 402, 403, 429, 500, 503 |
 
-STT `language_code` values: `unknown`, `hi-IN`, `bn-IN`, `kn-IN`, `ml-IN`, `mr-IN`, `od-IN`,
-`pa-IN`, `ta-IN`, `te-IN`, `en-IN`, `gu-IN`, `as-IN`, `ur-IN`, `ne-IN`, `kok-IN`, `ks-IN`,
-`sd-IN`, `sa-IN`, `sat-IN`, `mni-IN`, `brx-IN`, `mai-IN`, `doi-IN`.
+STT response `language_code` values: the BCP-47 codes `hi-IN`, `bn-IN`, `kn-IN`, `ml-IN`, `mr-IN`,
+`od-IN`, `pa-IN`, `ta-IN`, `te-IN`, `en-IN`, `gu-IN`, `as-IN`, `ur-IN`, `ne-IN`, `kok-IN`, `ks-IN`,
+`sd-IN`, `sa-IN`, `sat-IN`, `mni-IN`, `brx-IN`, `mai-IN`, `doi-IN`, or JSON `null` when no language
+is detected (REST reference, fetched 2026-12-29). `unknown` is a request-side value only. It is not
+documented as a response value, so a response containing it is treated as malformed (fail closed).
+Open verification: confirm in live certification whether any response returns `unknown`.
+`language_probability` is returned only for auto-detected requests and is never required.
 
 ## Text to speech: `POST https://api.sarvam.ai/text-to-speech`
 
@@ -231,3 +235,19 @@ Read-only checks of the official pages, with no live request:
 
 Still not verified: whether the cached-token discount applies to `sarvam-105b` billing, and the live behaviour of every
 field. Live certification remains deferred.
+
+
+## STT language mismatch (owner decision D-19-K)
+
+A structurally valid, nonempty transcript from the authenticated employer's request is returned, not discarded.
+The response carries `requested_language`, `detected_language`, `review_required` and `review_reason`.
+`language_mismatch` and `language_undetermined` require user review before any downstream job parsing.
+Expenditure is settled before this decision. The request is never resubmitted because of a mismatch.
+
+## STT price lifecycle (decision D-19-J)
+
+The approved rate is the pay-as-you-go ₹0.49 per minute, billed per second, from the official pricing page.
+Versions are provisioned only by `scripts/provision_ai_price.py` (operator path, dry run by default).
+Admission refuses a missing, future, expired or unverified price with zero provider calls.
+The rounding `ceil(billed_seconds × 490000 / 60)` is a MoKama policy, not a provider rule.
+Provider-confirmed billing is not returned by this adapter, so STT cost is recorded as an estimate.

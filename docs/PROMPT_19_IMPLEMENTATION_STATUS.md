@@ -283,3 +283,44 @@ Evidence so far (service env loaded):
 - `make check` exits 0 (ruff, format, mypy over 385 files).
 
 Not yet done for 19C-1: the STT price version is still a Python function, not a DB row (missing or expired prices fail closed); ASGI tests for authorized success and the full error envelopes; the restricted `mokama_app` run; the account-isolation and IST-rollover HTTP tests; the Redis-unavailable HTTP path; the migration and downgrade checks; and the full `make ci-tests` and exact-head CI. 19C-2 (TTS) and 19C-3 (voice flow) have not started, and 19A and 19B closure items are open.
+
+## Batch 19C-1 closure record (2026-12-29)
+
+**Verdict: STT PARTIAL.** The batch is not accepted for 19C-2. The blockers are listed below with the smallest correction for each. This record does not report Prompt 19 as complete.
+
+### Evidence by layer (exact node IDs are in the files named)
+
+- **Adapter and pure logic:** `tests/unit/test_stt_pricing.py` (10 nodes: rate, per-second ceiling, no invented expiry, fail-closed before effective date, naive clock refusal); `tests/unit/test_sarvam_wav.py` and `tests/unit/test_sarvam_provider.py`.
+- **Upload boundary (unit):** `tests/unit/test_speech_upload.py` (23 nodes). Existing: valid locales, filename not trusted, unsupported language, non-multipart, missing boundary, extra field, duplicate and missing language parts, truncation, oversized body refused early, audio over limit, chunked intact delivery. Added this session: oversized filename, oversized part header, truncated final boundary (not completed), duplicate audio part, and a signature check that the reader takes no `Content-Length` input.
+- **Integrated service (real PostgreSQL and Redis):** `tests/integration/test_ai_stt_service.py` (54 nodes collected; the mismatch test was replaced by four language tests, and 6 language and mixed nodes pass); `tests/integration/test_ai_stt_quota.py` (18 nodes). Cancellation, crash and stale-sweep cases are cited here, not duplicated.
+- **Price lifecycle (section 2, A–G):** `tests/integration/test_ai_price_provisioning.py` (15 nodes), covering A (`test_a_missing_stt_price_refuses_with_zero_wire_calls`), B (`test_b_provisioned_price_permits_admission_and_is_bound_to_the_reservation`), C (`test_c_*`, three nodes), D (`test_d_concurrent_overlapping_versions_yield_exactly_one_row`, `test_d_concurrent_identical_provisioning_never_duplicates`), E (`test_e_history_keeps_the_original_price_after_a_successor_is_recorded`), F (`test_f_*`, four nodes), G (`test_g_persisted_price_survives_a_new_engine_and_admission_still_succeeds`).
+- **Authenticated HTTP (`POST /api/v1/ai/stt`):** `tests/integration/test_ai_stt_http.py` (31 nodes after parametrisation). Covers the 401 before body read, disabled feature localised with no body read, consent refusals with zero wire calls, worker-only 403 before quota, language cases `or`, `hi`, `en`, language mismatch returning reviewable transcript only, identical replay never resubmitted, same key with different audio refused, cross-account independence, IST rollover, daily and concurrency limits, global concurrency at 16, Redis unavailable fail-closed, and provider UNKNOWN cases with no retry. Transcript non-persistence is checked across AI and audit tables.
+- **Restricted runtime (`mokama_app`):** `tests/integration/test_ai_stt_restricted_runtime.py::test_stt_lifecycle_and_privilege_boundaries_under_mokama_app` (1 node). Column-scoped accounting UPDATE and the CHECK constraint on reservation amounts are proven. Grant inventory: `tests/integration/test_migrations.py::test_grants_change_only_on_reference_and_settings_and_downgrade_restores_them` and the new `test_ai_accounting_update_is_column_scoped`, both passing on a freshly migrated database.
+- **Cancellation and crash recovery (section 7):** `tests/integration/test_ai_stt_recovery.py` (4 nodes): repeated cancellation during cleanup still records UNKNOWN and releases the lease; cancellation after provider answer keeps exposure; failed UNKNOWN persistence leaves recoverable in-flight evidence; late completion after expiry cannot double-settle.
+
+### Language decision (section 4, D-19-K)
+
+The primary Sarvam REST reference (fetched 2026-12-29) documents `language_code` as `null` when no language is detected, and `language_probability` only for auto-detected requests. The implementation follows this. The provider contract previously listed `unknown` as a response value; the reference does not, so the contract is corrected to say that a response containing `unknown` fails closed. Live confirmation is deferred.
+
+### Validation run (service env, this session)
+
+- Targeted set: 156 passed (STT pricing, upload, quota, service, HTTP, recovery, restricted runtime, price provisioning).
+- Broad AI, Sarvam, migration, admin-security and runtime-grant set (`tests/unit/test_ai_*.py`, `tests/unit/test_sarvam_*.py`, `tests/integration/test_ai_*.py`, `test_migrations.py`, `test_admin_security.py`, runtime-grant tests): 641 passed, then 1 grant-inventory expectation was stale for column-scoped 0013 grants. The expectation was corrected to table-level truth, and the column matrix is now asserted separately. Both pass.
+- `tests/integration/test_migrations.py`: 55 passed after the correction.
+- Migration drill on `mokama_migrations_test` (`/tmp/m19_drill.py`): ALL DRILL STEPS PASSED, 79 tables after re-upgrade.
+- `make check` (locked `.venv`): exit 0; ruff clean; format clean across 391 files; mypy clean across 391 files. Two mypy errors in the new recovery and HTTP test files were fixed with annotations, not suppressions.
+- Recovery and HTTP files re-run after the annotation fixes: 35 passed.
+- `git diff --check`: clean.
+
+### Blockers (STT PARTIAL) and the smallest correction for each
+
+1. **Operator price script has no direct test.** `scripts/provision_ai_price.py` refusal rules (no TTY, missing `PROVISION`, dry-run default) are not yet executed. Smallest correction: add refusal tests that drive the CLI with no TTY and with a wrong confirmation, and assert zero rows written.
+2. **Section 6 lifecycle is one combined node.** The restricted-runtime test proves the lifecycle and denials in one node. Smallest correction: split it into separate success, UNKNOWN and recovery nodes under `mokama_app`, reusing the same helper.
+3. **Section 5 IST and lease recovery are proven at service and quota level and in one HTTP rollover node.** Account-isolation HTTP evidence for a second session on the same account is present; a stale lease over HTTP is not yet proven. Smallest correction: one HTTP node where a stale lease cannot release a newer lease.
+4. **Price review policy:** the stale-price policy in D-19-J is a proposal. The review interval is not approved by the owner. Smallest correction: owner confirms or sets the interval.
+5. **Reconciliation of 19B and 19A residual items** (concurrent activation under real load, reconciliation replay after idempotency expiry, `budget.reconcile_unknown` route exposure, scratch-DB downgrade refusal, consent route under AI disabled) is outside 19C-1 and remains open under Prompt 19 closure.
+6. **Final validation** (`make ci-tests` as a resumable background process, exact-head CI on py3.11 and py3.12, one PR to `main`) has not run. It is blocked until the blockers above close.
+
+### Deferred live certification
+
+No Sarvam call has been made. No real credential has been used. Language-mismatch behaviour, `unknown` response values, and any billing confirmation are unverified against live service and are deferred to live certification, which is not authorised in this batch.
