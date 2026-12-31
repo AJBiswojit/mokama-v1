@@ -42,7 +42,7 @@ from app.modules.ai.pricing import IST
 
 logger = get_logger(__name__)
 
-Window = Literal["ist_day", "hour"]
+Window = Literal["ist_day", "rolling_hour"]
 
 
 @dataclass(frozen=True)
@@ -56,6 +56,14 @@ class QuotaPolicy:
 
 #: Approved job-parsing quota: 30 requests per employer account per IST day.
 JOB_PARSE_DAILY: Final = QuotaPolicy(name="job_parse", window="ist_day", limit=30)
+
+#: Approved TTS quota: 60 requests per account per rolling 60 minutes. Cache hits are included.
+TTS_HOURLY: Final = QuotaPolicy(name="tts", window="rolling_hour", limit=60)
+
+#: Approved AI feedback quota: 60 requests per account per rolling 60 minutes.
+AI_FEEDBACK_HOURLY: Final = QuotaPolicy(name="ai_feedback", window="rolling_hour", limit=60)
+
+ROLLING_WINDOW_MS: Final = 3_600_000
 
 
 class AIRateLimitedError(AppError):
@@ -106,6 +114,43 @@ end
 return 0
 """
 
+# Rolling 60-minute window. Each charge is a member of a sorted set scored by its time in ms.
+# Entries older than the window are removed atomically before the limit check, so capacity returns
+# exactly as earlier charges leave the window, and a fixed clock-hour boundary never resets it.
+# The marker lives for twice the window, so a replay after the entries have aged out is still not a
+# new charge.
+_ROLLING_CHARGE_SCRIPT: Final = """
+local zkey = KEYS[1]
+local marker = KEYS[2]
+local limit = tonumber(ARGV[1])
+local now = tonumber(ARGV[2])
+local window = tonumber(ARGV[3])
+local token = ARGV[4]
+if redis.call('EXISTS', marker) == 1 then
+  return {2, redis.call('ZCARD', zkey)}
+end
+redis.call('ZREMRANGEBYSCORE', zkey, '-inf', now - window)
+local count = redis.call('ZCARD', zkey)
+if count + 1 > limit then
+  local oldest = redis.call('ZRANGE', zkey, 0, 0, 'WITHSCORES')
+  local free_at = tonumber(oldest[2]) + window
+  return {0, free_at - now}
+end
+redis.call('ZADD', zkey, now, token)
+redis.call('PEXPIRE', zkey, window)
+redis.call('SET', marker, token, 'PX', window * 2)
+return {1, count + 1}
+"""
+
+_ROLLING_REFUND_SCRIPT: Final = """
+if redis.call('GET', KEYS[2]) == ARGV[1] then
+  redis.call('DEL', KEYS[2])
+  redis.call('ZREM', KEYS[1], ARGV[1])
+  return 1
+end
+return 0
+"""
+
 
 @dataclass(frozen=True)
 class Charge:
@@ -116,18 +161,22 @@ class Charge:
     marker_key: str
     token: str
     outcome: Literal["charged", "replayed"]
+    kind: Literal["fixed", "rolling"] = "fixed"
 
 
 def window_bounds(window: Window, now: dt.datetime) -> tuple[str, int]:
-    """Stable window label and the seconds remaining until the window ends, in IST."""
+    """Calendar label and seconds remaining for the IST day window.
+
+    Only ``ist_day`` has a calendar boundary. Rolling windows have no label and never reset at a
+    clock boundary, so asking for one here is refused rather than guessed.
+    """
+    if window != "ist_day":
+        raise ValueError("only the IST day window has a calendar boundary")
+    if now.tzinfo is None:
+        raise ValueError("clock value must be timezone-aware")
     local = now.astimezone(IST)
-    if window == "ist_day":
-        label = local.date().isoformat()
-        end = dt.datetime.combine(local.date() + dt.timedelta(days=1), dt.time(0), tzinfo=IST)
-    else:
-        label = local.strftime("%Y-%m-%dT%H")
-        floor = local.replace(minute=0, second=0, microsecond=0)
-        end = floor + dt.timedelta(hours=1)
+    label = local.date().isoformat()
+    end = dt.datetime.combine(local.date() + dt.timedelta(days=1), dt.time(0), tzinfo=IST)
     remaining = int((end - local).total_seconds())
     return label, max(1, remaining)
 
@@ -144,8 +193,12 @@ def operation_digest(scoped_key: str) -> str:
 def keys_for(
     policy: QuotaPolicy, *, account: uuid.UUID, op: str, now: dt.datetime
 ) -> tuple[str, str]:
-    label, _ttl = window_bounds(policy.window, now)
-    counter = f"ai:quota:{policy.name}:{_account_digest(account)}:{label}"
+    if policy.window == "rolling_hour":
+        # Rolling windows have no calendar label: the key does not depend on the date at all.
+        counter = f"ai:rquota:{policy.name}:{_account_digest(account)}"
+    else:
+        label, _ttl = window_bounds(policy.window, now)
+        counter = f"ai:quota:{policy.name}:{_account_digest(account)}:{label}"
     marker = f"ai:quota-op:{policy.name}:{_account_digest(account)}:{op}"
     return counter, marker
 
@@ -159,33 +212,69 @@ async def charge(
     now: dt.datetime,
 ) -> Charge:
     """Charge one operation against ``policy``. Raises ``AIRateLimitedError`` or
-    ``AIUnavailableError``."""
-    _label, ttl = window_bounds(policy.window, now)
+    ``AIUnavailableError``. Daily windows use IST calendar boundaries; rolling windows use the
+    injected clock alone."""
     counter, marker = keys_for(policy, account=account, op=op, now=now)
     token = uuid.uuid4().hex
-    try:
-        raw = await client.register_script(_CHARGE_SCRIPT)(
-            keys=[counter, marker],
-            args=[policy.limit, 1, ttl, token],
+    rolling = policy.window == "rolling_hour"
+    if rolling:
+        script, args = (
+            _ROLLING_CHARGE_SCRIPT,
+            [
+                policy.limit,
+                _epoch_ms(now),
+                ROLLING_WINDOW_MS,
+                token,
+            ],
         )
+    else:
+        _label, ttl = window_bounds(policy.window, now)
+        script, args = _CHARGE_SCRIPT, [policy.limit, 1, ttl, token]
+    try:
+        raw = await client.register_script(script)(keys=[counter, marker], args=args)
     except (RedisError, OSError, TimeoutError) as exc:
         logger.warning("ai_quota_store_unavailable", error_type=type(exc).__name__)
         raise AIUnavailableError(details={"reason": "quota_store_unavailable"}) from exc
     status = int(raw[0])
     if status == 0:
+        if rolling:
+            # Ceiling in seconds: the wait until the oldest charge leaves the window.
+            wait = -(-int(raw[1]) // 1000)
+            raise AIRateLimitedError(retry_after=wait)
         raise AIRateLimitedError(retry_after=ttl)
     outcome: Literal["charged", "replayed"] = "replayed" if status == 2 else "charged"
-    return Charge(counter_key=counter, marker_key=marker, token=token, outcome=outcome)
+    return Charge(
+        counter_key=counter,
+        marker_key=marker,
+        token=token,
+        outcome=outcome,
+        kind="rolling" if rolling else "fixed",
+    )
+
+
+def _epoch_ms(now: dt.datetime) -> int:
+    if now.tzinfo is None:
+        raise ValueError("clock value must be timezone-aware")
+    return int(now.timestamp() * 1000)
 
 
 async def refund(client: Any, charge_record: Charge, *, cost: int = 1) -> None:
     """Undo a charge that was refused before submission. Only the creating operation can undo it."""
     if charge_record.outcome != "charged":
         return
+    script = _ROLLING_REFUND_SCRIPT if charge_record.kind == "rolling" else _REFUND_SCRIPT
+    args: list[Any] = (
+        [charge_record.token]
+        if charge_record.kind == "rolling"
+        else [
+            charge_record.token,
+            cost,
+        ]
+    )
     try:
-        await client.register_script(_REFUND_SCRIPT)(
+        await client.register_script(script)(
             keys=[charge_record.counter_key, charge_record.marker_key],
-            args=[charge_record.token, cost],
+            args=args,
         )
     except (RedisError, OSError, TimeoutError) as exc:
         # The original refusal is what the caller must see. An unrefunded charge only over-counts,
@@ -194,7 +283,9 @@ async def refund(client: Any, charge_record: Charge, *, cost: int = 1) -> None:
 
 
 __all__ = [
+    "AI_FEEDBACK_HOURLY",
     "JOB_PARSE_DAILY",
+    "TTS_HOURLY",
     "AIRateLimitedError",
     "Charge",
     "QuotaPolicy",

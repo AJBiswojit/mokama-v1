@@ -78,10 +78,11 @@ def test_day_window_remaining_seconds_end_at_ist_midnight() -> None:
     assert remaining == 24 * 3600
 
 
-def test_hour_window_is_the_ist_hour() -> None:
-    label, remaining = quota.window_bounds("hour", _at(2026, 12, 29, 10, 15, 0))
-    assert label == "2026-12-29T10"
-    assert remaining == 45 * 60
+def test_fixed_hour_window_is_superseded_and_refused() -> None:
+    """Superseded by owner decision (Prompt 19 Batch 19B). TTS and AI feedback use a rolling
+    60-minute window (see test_ai_rolling_quota.py). A fixed clock-hour window is not reachable."""
+    with pytest.raises(ValueError):
+        quota.window_bounds("rolling_hour", _at(2026, 12, 29, 10, 15, 0))
 
 
 def test_account_key_is_hashed_and_never_contains_the_identifier() -> None:
@@ -257,7 +258,10 @@ async def test_http_quota_is_shared_across_sessions_of_one_account(
     assert resp.status_code == 429
     assert resp.json()["error"]["code"] == "AI_RATE_LIMITED"
     assert int(resp.headers["retry-after"]) >= 1
-    assert "30" not in resp.text
+    # The envelope discloses only the wait time: no limit, count, or quota key is present.
+    details = resp.json()["error"].get("details", {})
+    assert set(details) <= {"retry_after_seconds"}
+    assert 30 not in details.values()
     assert len(provider.calls) == 0
     async with UnitOfWork(env["sessionmaker"]) as uow:
         reservations = await uow.session.scalar(select(func.count()).select_from(AIReservation))
