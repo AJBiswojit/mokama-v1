@@ -2978,3 +2978,19 @@ validation and deletion, dispute assistance, duplicate detection, feedback and e
 admin usage and cost reporting, consent and retention enforcement for AI purposes, the reconciliation
 route, the AI_UNAVAILABLE error catalogue entry, and the 40-case inventory. Each is a separate
 workstream; none is claimed complete.
+
+## D-19-A — Attendance read authorization: disputes.manage only (owner-approved 2026-12-29)
+
+- Attendance findings, the proposal list and every sensitive projection of them require
+  `disputes.manage` (moderator and super-admin). Support, which holds only `disputes.read`, is
+  refused with 403 on the attendance reads and decisions.
+- The dispute projections are checked so that attendance data cannot leak indirectly. Support
+  receives the masked dispute view, which has no timeline, no payment operations, no allocations
+  and no decision payload. The support queue uses the same masked view. Parties receive no
+  `work_events`. Moderator and super-admin timelines may show finding-authored events, because they
+  hold `disputes.manage`.
+- Existing party-facing information and the authorized dispute-response capabilities are unchanged.
+- Verified by `tests/integration/test_attendance_read_projections.py` (4 tests, ASGI and service).
+- Shared phone masking was corrected separately (`fix(redaction)`): unprefixed and space-separated
+  Indian mobile forms are masked in free text. Known trade-off: a bare 10-digit paise value that starts
+  with 6–9 (₹6–10 crore) is treated as a phone number.
