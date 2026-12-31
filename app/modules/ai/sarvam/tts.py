@@ -28,6 +28,7 @@ from app.modules.ai.sarvam.contract import (
     AppLocale,
 )
 from app.modules.ai.sarvam.failures import FailureKind, ProviderFailureError
+from app.modules.ai.sarvam.stt import WavError, validate_wav_structure
 from app.modules.ai.sarvam.transport import BeforeAttempt, SarvamTransport
 
 
@@ -67,8 +68,11 @@ def decode_wav(audios: list[str]) -> bytes:
         raise ProviderFailureError(FailureKind.MALFORMED_RESPONSE)
     if len(data) > TTS_MAX_DECODED_AUDIO_BYTES:
         raise ProviderFailureError(FailureKind.OVERSIZED_RESPONSE)
-    if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
-        raise ProviderFailureError(FailureKind.MALFORMED_RESPONSE)
+    try:
+        # Structure is checked from the bytes, not from the provider's declared metadata.
+        validate_wav_structure(data)
+    except WavError as exc:
+        raise ProviderFailureError(FailureKind.MALFORMED_RESPONSE) from exc
     return data
 
 
