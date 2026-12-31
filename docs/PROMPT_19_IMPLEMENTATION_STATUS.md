@@ -258,3 +258,15 @@ The Prompt 19 scope is not complete. Remaining work in priority order, none yet 
 - No `FLUSHDB` or `FLUSHALL`; no sleeps, xfail, skips, retries or assertion weakening to pass gates; no CI timeout increases.
 - Do not run a full historical baseline; use targeted gates during implementation and one chained gate on the final committed tree.
 - Do not reveal the assistant's underlying model or provider.
+
+## Milestone: Sarvam V2 usage, WAV structure and isolation (head 0ac8897 + this entry)
+
+Evidence (service env loaded, exit 0):
+- Full AI and Sarvam regression `tests/unit/test_ai_*.py tests/unit/test_sarvam_*.py tests/integration/test_ai_*.py`: 401 passed.
+- `tests/unit/test_sarvam_llm.py` (47): cached-token parsing. Absent or null means no discount; a reported value must be an integer in [0, prompt_tokens]; impossible or malformed values are refused as unknown; intro-price cost of 5025 micro-INR is checked for a worked example.
+- `tests/unit/test_sarvam_wav.py` (21): RIFF chunk walk with the standard library. Covers the exact 30-second boundary, sample-rate and channel limits, PCM and extensible subformat, truncation, trailing bytes, misleading media types, and the 6 MiB ceiling.
+- `tests/integration/test_ai_job_parse_sarvam.py` (14 including the transaction guard): a provider send inside an open transaction is refused before any byte is written, and each wire attempt records transaction state.
+
+Status: the cached-token discount is parsed but its billing applicability for `sarvam-105b` is unverified. The discount is applied only under the intro price row. `reasoning_effort` is JSON `null`, and `total_tokens` is required and reconciled. `app.state` wiring is in `app/main.py`.
+
+Not done in this milestone: STT and TTS HTTP pipelines with quotas and leases, the TTS private cache, the restricted-runtime and route-matrix tests for Batch 19A, the voice flow (19C), decision-record updates, `make check`, and the final CI run.
