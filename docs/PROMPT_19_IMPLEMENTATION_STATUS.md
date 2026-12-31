@@ -186,11 +186,62 @@ Owner decision (this checkpoint): **no new discretionary waiver mechanism** unde
 - AI expenditure accounting is independent of ESCROW, RECORD_ONLY and worker wage accounting.
 - Contract and reachability of the earlier "waiver" gap: the Prompt 17 RECORD_ONLY waiver path (`agreed - max(earned, guarantee)`) is structurally unreachable through services (see `docs/ATTENDANCE_EVIDENCE_MAPPING.md` Part 3). Under this decision it stays unreachable and is not a Prompt 19 blocker.
 
+## Batch 19B: asynchronous job-parse integration (2026-12-29)
+
+Owner decision D-19-H approves Sarvam V2 (`POST /v2/chat/completions`, `sarvam-105b`). The
+job-parse provider boundary is now asynchronous. The fake and the production Sarvam adapter implement
+the same `LLMProvider` protocol. The route uses the connected provider through `app.state.llm_provider`.
+
+Evidence layers, kept separate:
+
+| Layer | Tests | Result |
+| --- | --- | --- |
+| Standalone adapter, mocked `httpx.MockTransport` (`tests/unit/test_sarvam_provider.py`) | 18 | passed |
+| Service integration, real PostgreSQL and Redis, mocked Sarvam transport (`tests/integration/test_ai_job_parse_sarvam.py`) | 13 | passed |
+| Authenticated ASGI HTTP, real PostgreSQL and Redis, mocked Sarvam transport (`tests/integration/test_ai_job_parse_sarvam_http.py`) | 9 | passed |
+| Full AI and Sarvam regression (`tests/unit/test_ai_*.py`, `tests/unit/test_sarvam_*.py`, `tests/integration/test_ai_*.py`) | 371 | passed, exit 0, 290.7 s |
+| Live provider verification | none | **deferred**. No credentials, no network, ₹0 spend |
+
+Service cases (`test_ai_job_parse_sarvam.py`): A success through V2 with exact usage; B proven-unsent failure
+then success, billed once; C exhausted proven-unsent failures release the remaining reservation; D read
+timeout and E lost response stay UNKNOWN and are not repeated; F invalid output keeps the charge and refuses
+the draft; G missing usage is UNKNOWN, not free; H accounting write failure after submission is UNKNOWN; I
+cancellation during submission is UNKNOWN and propagates; J consent withdrawn between attempts stops the
+retry; K price expiry (exclusive cutoff) between attempts stops the retry; L breaker opened by another
+instance stops the retry; identical replay submits once; conflicting intent with the same key is refused.
+
+HTTP cases (`test_ai_job_parse_sarvam_http.py`): employer receives an editable draft through V2 with
+`no-store`; worker and anonymous callers never reach the provider; missing consent and withdrawn consent
+produce no submission; disabled AI produces no submission; identical replay produces one submission;
+hostile output is refused and creates no job; contact details are absent from the wire; a read timeout
+keeps the reservation UNKNOWN.
+
+Retry accounting (verified against existing code, not redesigned): `begin_attempt` keeps its `reserved`
+guard. A proven-unsent failure returns the reservation to `reserved` while attempts remain, and a final one
+releases the remainder. `release_unauthorised` was extended to release a reservation whose attempts are all
+`failed_before_send`. Any in-flight, succeeded or UNKNOWN attempt still blocks release.
+
+Circuit breaker: admission runs after the monetary reservation and before the durable attempt. A refusal
+releases the reservation and abandons any probe lease (`CircuitBreaker.abandon`). Each attempt records its
+outcome once. A success is recorded before settlement, so a local write failure is not counted as a
+provider failure.
+
+Provider call placement: the provider call happens outside every transaction. This is true by code order.
+It is not instrumented by a test in this batch.
+
+Not executed in this batch: the full `make check`, `make ci-tests`, exact-head CI, and the migration drill.
+Also not re-run as HTTP cases: quota exhaustion and budget exhaustion (both still covered at service level by
+the existing suites); concurrency races; cross-account draft access (drafts are not persisted).
+
+Not started in this batch: authenticated speech-to-text (Saaras v4), text-to-speech (Bulbul v3, `shubh`), the
+voice-assisted draft flow, the WebM and M4A dependency proposal, and the Batch 19A closure items A–F.
+
 ## Next implementation task
 
 The Prompt 19 scope is not complete. Remaining work in priority order, none yet done in this session:
 
 1. Restricted-role AI accounting lifecycle as `mokama_app` (5C), with protected history mutation denials. **Not started in this checkpoint.**
+0. **Batch 19B async job-parse integration: done (see the section above). Authenticated STT, TTS and the voice draft flow: not started.**
 2. Concurrent price-version activation, recovery racing provider submission with independent transactions, concurrent reconciliation versus new admission.
 3. Consent, retention and privacy (section 5), then provider adapters with mocked transports (section 6).
 4. Voice (section 8), remaining features and the 40-case inventory (sections 7 and 9).

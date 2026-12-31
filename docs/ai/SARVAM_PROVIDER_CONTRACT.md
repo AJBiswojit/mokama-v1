@@ -82,17 +82,20 @@ shubh, aditya, ritu, priya, neha, rahul, pooja, rohan, simran, kavya, amit, dev,
 shreya, ratan, varun, manan, sumit, roopa, kabir, aayan, ashutosh, advait, anand, tanya,
 tarun, sunny, mani, gokul, vijay, shruti, suhani, mohit, kavitha, rehan, soham, rupali.
 
-## Language model: `POST https://api.sarvam.ai/v1/chat/completions` (Sarvam-105B)
+## Language model: `POST https://api.sarvam.ai/v2/chat/completions` (Sarvam-105B, V2 approved)
+
+Owner decision D-19-H approves V2. It supersedes the earlier V1 selection. V1 is legacy and is not used,
+and there is no automatic fallback between endpoints.
 
 | Item | Verified value |
 | --- | --- |
 | Model | `sarvam-105b` (128K context). `sarvam-105b-conversations` (32K) is **not** approved |
-| Auth | `api-subscription-key` header |
+| Auth | `api-subscription-key` header (V2 also accepts `Authorization: Bearer`; the adapter sends the header only) |
 | Body | `model`, `messages` (roles per API), optional `temperature`, `top_p`, `reasoning_effort`, `max_tokens`, `stream`, `stop`, `response_format` |
 | Structured output | `response_format: {"type":"json_schema","json_schema":{...}}` (guaranteed schema) or `json_object` (valid JSON, no schema). The adapter uses `json_schema` only |
-| Reasoning | **on by default** upstream. The adapter always sends `reasoning_effort: null` (JSON null, never the string `"null"`, never omitted) for job parsing and dispute summaries, which disables reasoning (owner decision D-19-F). Reasoning tokens would otherwise bill as completion tokens |
-| `max_tokens` | default 2048; plan ceiling (Starter 4096, Pro 16384, Business 128000) |
-| Response | `choices[].message.content` (may be null when `finish_reason` is `length`), `usage.prompt_tokens`, `usage.completion_tokens`, `usage.total_tokens` |
+| Reasoning | **on by default** upstream. The adapter always sends `reasoning_effort: null` (JSON null, never the string `"null"`, never omitted). The sarvam-105b model page documents `reasoning_effort=None` as the way to turn reasoning off (owner decisions D-19-F and D-19-H). Reasoning tokens would otherwise bill as completion tokens |
+| `max_tokens` | Sent explicitly: 512 (job parse), 768 (dispute summary). On V2, omitting it lets generation run to the context limit, so it is never omitted. Plan ceiling: Starter 4096, Pro 16384, Business 128000 |
+| Response | `choices[].message.content`; `finish_reason` values are `stop`, `length`, `tool_calls`, `content_filter`, `function_call`. Only `stop` is accepted. Usage: `prompt_tokens`, `completion_tokens`, `total_tokens` (no cached-token or reasoning-token sub-field is documented on V2; cached input is charged at the full rate) |
 | Errors | 400, 403, 422, 429, 500 |
 
 Pre-release detail to re-verify before go-live: the v1 reference page is only seen through a
@@ -186,7 +189,7 @@ shown on the fetched pages are listed under Open items.
 5. **Bulbul v3 output format support for `opus` on v3 specifically** is inherited from the
    shared TTS page; not separately verified for v3.
 6. No live calls have been made. Every provider behaviour above is documentation-based.
-7. **Chat v1 `reasoning_effort` enum values.** The page says `medium` is the default and that `null`
+7. **[RESOLVED by D-19-H: V2 approved]** Chat v1 `reasoning_effort` enum values. The page says `medium` is the default and that `null`
    turns reasoning off. The adapter sends `null` (owner decision D-19-F). The V1 page also gives `low`
    as the default in one place, and the chat page recommends V2 over V1. This conflict is open. The
    adapter stays on V1 and fails closed on any response it cannot validate.
@@ -199,3 +202,25 @@ shown on the fetched pages are listed under Open items.
 9. **Chat v1 `response_format.json_schema` inner keys** (`name`, `schema`, `strict`). The page documents the
    outer `json_schema` type only. The adapter sends the three inner keys as the conventional shape. Confirm
    against the live reference before any production use.
+
+## V2 verification (2026-12-29, Batch 19B async integration)
+
+Read-only checks of the official pages, with no live request:
+
+- `POST https://api.sarvam.ai/v2/chat/completions`. The model list includes `sarvam-105b`. Unknown model IDs return 404.
+- `sarvam-105b` model page: reasoning is on by default and is turned off with `reasoning_effort=None`.
+  With reasoning off the default temperature is 0.6. The adapter sends no temperature and therefore
+  takes that documented default.
+- `sarvam-105b-conversations` has reasoning always off. It is not approved for this product.
+- V2 reasoning levels for `sarvam-105b` are `medium` as the documented value and `low`, `high`, `max`
+  on reasoning models in general. `none` is documented for other models, not for `sarvam-105b`. The
+  adapter uses JSON `null` for `sarvam-105b`, as the model page describes.
+- `response_format` `json_schema` takes `name` (alphanumeric, `_`, `-`), `schema`, `strict` and an optional
+  `description`. The adapter sends `name`, `schema` and `strict: true`.
+- Usage: `prompt_tokens`, `completion_tokens`, `total_tokens`. No cached-token or reasoning-token detail
+  is documented. Admission therefore never assumes a cache discount, and nothing is double-counted.
+- `finish_reason`: `length` truncates, `content_filter` withholds. The adapter accepts `stop` only.
+- `max_tokens`: unset on V2 means generation runs to the context limit. The adapter always sets it.
+
+Still not verified: the cached-token usage detail (not documented), and the live behaviour of every
+field. Live certification remains deferred.

@@ -3183,3 +3183,25 @@ text above differ, this addendum governs.
   after a parse failure. Manual fallback is kept.
 - **Pending.** WebM and M4A decoding needs a focused dependency proposal and owner approval. No hand-written
   container parsers. WAV is the only supported STT container until then.
+
+### D-19-H — Sarvam V2 approved; async job-parse integration (owner decision, 2026-12-29)
+
+- **Endpoint.** `POST /v2/chat/completions` with model `sarvam-105b` is approved. It supersedes the earlier
+  V1 selection in D-19-F. V1 is legacy and is never used. There is no automatic fallback between endpoints,
+  and no automatic model substitution.
+- **Unchanged.** Model, financial controls and feature scope. Explicit `reasoning_effort` JSON `null`.
+  Output ceilings 512 (job parse) and 768 (dispute summary). Strict `json_schema` plus independent
+  application validation. Validated token accounting, with no cache discount assumed.
+- **Accounting.** Usage must carry `prompt_tokens`, `completion_tokens` and `total_tokens`, with
+  `total = prompt + completion`. Cached and reasoning token details are not documented on V2. Expenditure is
+  therefore conservative, and nothing is double-counted.
+- **Retry state machine (verified, not changed).** `RESERVED` → `SUBMITTING` → proven pre-send failure →
+  `RESERVED` while an authorised attempt remains → `SUBMITTING` → success or UNKNOWN. A final proven-unsent
+  failure releases only the remaining reserved exposure. `begin_attempt` keeps its `reserved` guard.
+- **Release rule (extended).** `release_unauthorised` may release a `reserved` reservation whose attempts
+  are all `failed_before_send`. Any in-flight, succeeded or UNKNOWN attempt still blocks release.
+- **Production wiring.** The job-parse route uses an async provider from `app.state.llm_provider`. The
+  lifespan builds it from settings (`LLM_PROVIDER=sarvam` with `LLM_API_KEY`). An injected provider is kept.
+  With no configuration the route fails closed, and no fake is substituted silently.
+- **Scope of this decision.** Job parsing only. Speech-to-text, text-to-speech and the voice-assisted flow
+  are not part of this change.
