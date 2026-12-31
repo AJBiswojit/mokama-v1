@@ -22,10 +22,28 @@ _LONG_NUMBER = re.compile(r"(?<!\d)\d{9,18}(?!\d)")
 _PAN = re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")
 _IFSC = re.compile(r"\b[A-Z]{4}0[A-Z0-9]{6}\b")
 _EXIF_HINT = re.compile(r"\b(?:GPS|EXIF|Make|Model|DateTimeOriginal)\s*[:=]", re.IGNORECASE)
+# Batch 19A additions: payment handles, one-time codes, PINs, credentials and precise coordinates.
+# Each pattern is narrow on purpose so wage amounts, shift times and work requirements are
+# untouched.
+_UPI = re.compile(r"\b[\w.-]{2,}@[a-z]{2,}\b", re.IGNORECASE)
+_SECRET_FIELD = re.compile(
+    r"\b(?:otp|one[ -]time[ -]password|pin|mpin|password|passcode|pwd|cvv|api[ _-]?key|"
+    r"secret|token|bearer)\b\s*(?:is|was|=|:|-)?\s*\S+",
+    re.IGNORECASE,
+)
+_COORDINATES = re.compile(r"-?\d{1,3}\.\d{3,}\s*,\s*-?\d{1,3}\.\d{3,}")
+_LABELLED_ADDRESS = re.compile(
+    r"\b(?:house|flat|plot|door|hno|h\.?no)\.?\s*(?:no\.?|number|#)?\s*\d+[a-z]?\b",
+    re.IGNORECASE,
+)
 
 _MASKS: tuple[tuple[re.Pattern[str], str], ...] = (
     (_URL, "[url]"),
     (_EMAIL, "[email]"),
+    (_SECRET_FIELD, "[redacted]"),
+    (_COORDINATES, "[location]"),
+    (_LABELLED_ADDRESS, "[address]"),
+    (_UPI, "[payment-id]"),
     (_PHONE, "[phone]"),
     (_AADHAAR, "[id]"),
     (_LONG_NUMBER, "[number]"),
@@ -35,6 +53,9 @@ _MASKS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 _RESIDUAL: tuple[re.Pattern[str], ...] = (
     _URL,
+    _SECRET_FIELD,
+    _COORDINATES,
+    _UPI,
     _PHONE,
     _AADHAAR,
     _LONG_NUMBER,
