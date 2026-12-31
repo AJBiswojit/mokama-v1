@@ -52,7 +52,7 @@ DECLARE
     checker_is_super BOOLEAN;
 BEGIN
     SELECT state, operation_type, target_type, target_id, maker_admin_id,
-           checker_admin_id, related_assignment_id
+           checker_admin_id, related_assignment_id, approved_payload
       INTO a
       FROM public.admin_action_approvals
      WHERE id = NEW.approval_id;
@@ -73,6 +73,14 @@ BEGIN
        OR a.checker_admin_id IS DISTINCT FROM NEW.checker_admin_id
        OR NEW.maker_admin_id = NEW.checker_admin_id
        OR NOT checker_is_super
+       -- The finding must be exactly the approved material determination: an executed approval
+       -- for one determination (or other material facts) cannot authorize a different one.
+       OR NEW.determination IS DISTINCT FROM a.approved_payload->>'determination'
+       OR NEW.qualifying_arrival_at
+              IS DISTINCT FROM (a.approved_payload->>'qualifying_arrival_at')::timestamptz
+       OR NEW.dispute_id IS DISTINCT FROM (a.approved_payload->>'dispute_id')::uuid
+       OR NEW.evidence_digest IS DISTINCT FROM a.approved_payload->>'evidence_digest'
+       OR NEW.material_digest IS DISTINCT FROM a.approved_payload->>'material_digest'
     THEN
         RAISE EXCEPTION 'attendance finding provenance is not an executed independent approval'
             USING ERRCODE = '23514', CONSTRAINT = 'finding_provenance';
