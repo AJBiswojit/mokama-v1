@@ -81,6 +81,11 @@ class SarvamTransport:
     async def aclose(self) -> None:
         await self._client.aclose()
 
+    @property
+    def max_attempts(self) -> int:
+        """Wire attempts allowed per logical request. Callers reserve capacity for this many."""
+        return self._retry.max_attempts
+
     def __repr__(self) -> str:  # never expose the key
         return f"SarvamTransport(base_url={self._base_url!r})"
 

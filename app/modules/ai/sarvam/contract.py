@@ -15,7 +15,7 @@ AUTH_HEADER: Final = "api-subscription-key"
 
 STT_PATH: Final = "/speech-to-text"
 TTS_PATH: Final = "/text-to-speech"
-LLM_PATH: Final = "/v1/chat/completions"
+LLM_PATH: Final = "/v2/chat/completions"  # owner-approved V2 (V1 is legacy; no automatic fallback)
 
 # Approved provider models. Never substituted automatically.
 STT_MODEL: Final = "saaras:v4"

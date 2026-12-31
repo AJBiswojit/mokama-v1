@@ -401,19 +401,25 @@ async def release_stale_pre_submission(
 
 
 async def release_unauthorised(
-    session: TransactionSession, *, reservation_id: uuid.UUID, now: dt.datetime
+    session: TransactionSession,
+    *,
+    reservation_id: uuid.UUID,
+    now: dt.datetime,
+    reason: str = "consent_withdrawn_before_submission",
 ) -> dict[str, Any]:
-    """Release a reservation refused by submission authorisation (for example, withdrawn consent).
+    """Release a reservation whose remaining exposure can no longer be used.
 
-    Only a ``reserved`` reservation with no attempt is released: nothing can have been sent for
-    it. Counters are adjusted exactly once, in the same transaction as the state change. Any other
-    state is left alone and reported, so an in-flight or settled reservation is never released.
+    Releasable: a ``reserved`` reservation whose attempts (if any) all ended ``failed_before_send``.
+    Those attempts were proven unsent, so no request can be in flight for this reservation. A
+    reservation with an in-flight, succeeded or UNKNOWN attempt is never released. Counters are
+    adjusted exactly once, in the same transaction as the state change.
     """
     _check_now(now)
     reservation = await repo.reservation_for_update(session, reservation_id)
     if reservation.state != "reserved":
         return {"reservation_id": reservation.id, "state": reservation.state, "released": False}
-    if await repo.attempts_for(session, reservation_id):
+    attempts = await repo.attempts_for(session, reservation_id)
+    if any(attempt.state != "failed_before_send" for attempt in attempts):
         return {"reservation_id": reservation.id, "state": reservation.state, "released": False}
     await repo.adjust_counters(
         session,
@@ -423,7 +429,7 @@ async def release_unauthorised(
         now=now,
     )
     reservation.state = "released"
-    reservation.release_reason = "consent_withdrawn_before_submission"
+    reservation.release_reason = reason
     reservation.decided_at = now
     reservation.updated_at = now
     await session.flush()

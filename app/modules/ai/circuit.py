@@ -116,6 +116,18 @@ return 0
 """
 
 
+_ABANDON: Final = """
+local k = KEYS[1]
+local token = ARGV[1]
+if redis.call('HGET', k, 'state') == 'half_open'
+   and redis.call('HGET', k, 'probe_token') == token then
+  redis.call('HSET', k, 'probe_until', 0)
+  return 1
+end
+return 0
+"""
+
+
 class CircuitBreaker:
     def __init__(
         self,
@@ -151,6 +163,22 @@ class CircuitBreaker:
         if status == 1:
             return Probe(kind="closed", token="")
         return Probe(kind="probe", token=token)
+
+    async def abandon(self, probe: Probe, *, now: dt.datetime) -> bool:
+        """Free a recovery probe that never reached the provider, so no lease is left orphaned.
+
+        The circuit stays ``half_open`` and the next caller may probe at once. A closed-state
+        admission holds no lease, so this is a no-op for it. Store errors are logged, not raised:
+        the lease expires on its own.
+        """
+        if probe.kind != "probe":
+            return False
+        try:
+            raw = await self._client.register_script(_ABANDON)(keys=[self._key], args=[probe.token])
+        except (RedisError, OSError, TimeoutError) as exc:
+            logger.warning("ai_circuit_abandon_failed", error_type=type(exc).__name__)
+            return False
+        return int(raw) == 1
 
     async def record(self, probe: Probe, *, success: bool, now: dt.datetime) -> bool:
         """Apply one outcome. Returns False when ignored as stale. Never raises for store errors."""

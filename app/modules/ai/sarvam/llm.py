@@ -139,8 +139,9 @@ def parse_envelope(raw: bytes) -> LLMOutput:
         raise ProviderFailureError(FailureKind.MALFORMED_RESPONSE) from exc
     choice = envelope.choices[0]
     content = choice.message.content
-    if choice.finish_reason == "length" or not content or not content.strip():
-        # Truncated or empty output is never repaired. The provider may still have charged.
+    if choice.finish_reason != "stop" or not content or not content.strip():
+        # Only a completed ("stop") reply is usable. "length" truncates and "content_filter"
+        # withholds. Nothing is repaired: the provider may have charged.
         raise ProviderFailureError(FailureKind.MALFORMED_RESPONSE)
     if len(content) > LLM_MAX_CONTENT_CHARS:
         raise ProviderFailureError(FailureKind.OVERSIZED_RESPONSE)

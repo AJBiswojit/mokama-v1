@@ -1,0 +1,73 @@
+"""Production job-parse provider: Sarvam-105B behind the shared ``LLMProvider`` contract.
+
+Uses Sarvam V2 chat completions (``sarvam-105b``) with reasoning disabled and strict structured
+output. The request shape comes from ``llm.build_request``; this module adds no second serialiser.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Callable
+
+from app.core.config import Settings
+from app.core.errors import AppError
+from app.modules.ai.providers import BeforeAttempt, LLMRequest, LLMResult, NotSentError
+from app.modules.ai.sarvam.llm import LLMFeature, SarvamLLM, build_request
+from app.modules.ai.sarvam.transport import SarvamTransport
+
+
+class SarvamJobParseProvider:
+    """Implements ``app.modules.ai.providers.LLMProvider`` for job parsing."""
+
+    def __init__(
+        self,
+        transport: SarvamTransport,
+        *,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._transport = transport
+        self._llm = SarvamLLM(transport)
+        self._monotonic = monotonic
+        self.max_attempts = transport.max_attempts
+        # Conservative input bound: the full serialised body minus the user text. This includes the
+        # system instruction and the strict schema, so admission never assumes a shorter request.
+        body = build_request(LLMFeature.JOB_PARSE, "")
+        self.input_overhead_chars = len(json.dumps(body, ensure_ascii=False))
+
+    async def aclose(self) -> None:
+        await self._transport.aclose()
+
+    async def complete(
+        self, request: LLMRequest, *, before_attempt: BeforeAttempt | None = None
+    ) -> LLMResult:
+        if request.feature != LLMFeature.JOB_PARSE.value:
+            # A different feature cannot be sent through this adapter. Refused before any I/O.
+            raise NotSentError("feature_not_supported")
+        try:
+            # Local validation before any I/O. A refusal here is provably not sent.
+            build_request(LLMFeature.JOB_PARSE, request.user_text)
+        except AppError as exc:
+            raise NotSentError("input_refused") from exc
+        deadline = self._monotonic() + request.timeout_seconds
+        output = await self._llm.complete(
+            feature=LLMFeature.JOB_PARSE,
+            user_text=request.user_text,
+            deadline=deadline,
+            before_attempt=before_attempt,
+        )
+        return LLMResult(text=output.text, usage=output.usage)
+
+
+def build_llm_provider(settings: Settings) -> SarvamJobParseProvider | None:
+    """Return the production provider, or ``None`` (fail closed) when it is not configured.
+
+    A fake is never substituted here: a missing or failed real provider yields no spend at all.
+    """
+    if settings.llm_provider.strip().lower() != "sarvam" or settings.llm_api_key is None:
+        return None
+    transport = SarvamTransport(api_key=settings.llm_api_key.get_secret_value())
+    return SarvamJobParseProvider(transport)
+
+
+__all__ = ["SarvamJobParseProvider", "build_llm_provider"]

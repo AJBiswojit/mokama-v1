@@ -40,6 +40,7 @@ from app.modules.admin_console.router import router as admin_console_router
 from app.modules.ai.consent_router import router as ai_consent_router
 from app.modules.ai.feature_router import router as ai_feature_router
 from app.modules.ai.router import router as ai_router
+from app.modules.ai.sarvam.provider import build_llm_provider
 from app.modules.auth.router import router as auth_router
 from app.modules.discovery.router import router as discovery_router
 from app.modules.disputes.router import router as disputes_router
@@ -139,6 +140,11 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
         application.state.engine = engine
         application.state.redis = redis_client
         application.state.sessionmaker = create_sessionmaker(engine)
+        # Production AI provider. An injected provider (tests, or a deliberate override) is kept.
+        # When nothing is configured the route fails closed; no fake is substituted silently.
+        if not hasattr(application.state, "llm_provider"):
+            application.state.llm_provider = build_llm_provider(settings)
+        llm_provider = application.state.llm_provider
         # Built eagerly so a request never pays construction cost, and so the
         # scripts are registered once per process.
         application.state.rate_limiter = RateLimiter(SlidingWindowLimiter(redis_client), settings)
@@ -174,6 +180,8 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
                 emit_async_diagnostic("lifespan", "before_redis_close")
                 await redis_client.aclose()
                 emit_async_diagnostic("lifespan", "redis_closed")
+                if llm_provider is not None and hasattr(llm_provider, "aclose"):
+                    await llm_provider.aclose()
             finally:
                 emit_async_diagnostic("lifespan", "before_engine_dispose")
                 await engine.dispose()
