@@ -14,7 +14,7 @@ The repository is the source of truth; this file is updated at every substantive
 | Checkpoint | Meaning | Evidence |
 |---|---|---|
 | `a47f6bf` | Last **complete full gate** | Integration 1,065 + unit 672 = **1,737**; coverage **86.12%** (floor 85%); `GATE_EXIT=0`, `FINAL_EXIT=0`; migrations verified 0011→0012→0013 with downgrade and re-upgrade; **77** application tables; head `0013_ai_module`. Exact-head CI `52809664234` (py3.11 and py3.12 lint, types, tests, dependency audit, workflow syntax) success. |
-| `366caec` (current HEAD, pushed as part of this branch once synced) | Latest **targeted** evidence | Not full-gated. Targeted suites listed under "Executed evidence". |
+| `366caec` | Latest commit with **targeted** evidence | Not full-gated. Suites listed under "Targeted evidence since `a47f6bf`". The tracker and later docs commits follow it. |
 
 Earlier checkpoints: `c897222` (1,012 + 649 = 1,661; 85.97%; head `0012`; 73 tables); `7811319`/`1f8d39a` (998 + 626 = 1,624; 85.99%; head `0011`; 72 tables).
 
