@@ -82,7 +82,8 @@ async def probe_table(db_engine: Any) -> Any:
 async def test_commit_persists_the_write(probe_table: Any, sessionmaker: Any) -> None:
     async with UnitOfWork(sessionmaker) as uow:
         await uow.session.execute(text("INSERT INTO uow_probe VALUES (1, 'committed')"))
-        assert uow.state is TransactionState.ACTIVE
+        inside: TransactionState = uow.state
+        assert inside is TransactionState.ACTIVE
         # Not visible to another connection until commit: proof the write is
         # inside a real transaction and not auto-committed.
         assert await _count_rows(probe_table) == 0

@@ -72,7 +72,8 @@ async def _admit_unknown(sessionmaker: Any, *, key: str, seed: bool = True) -> u
         )
     async with UnitOfWork(sessionmaker) as uow:
         await budget.record_unknown(uow.session, attempt_id=attempt["attempt_id"], now=NOW)
-    return res["id"]
+    rid: uuid.UUID = res["id"]
+    return rid
 
 
 async def _report(sessionmaker: Any, rid: uuid.UUID, actual: int, admin: uuid.UUID) -> None:
@@ -273,7 +274,8 @@ async def test_corrected_charge_is_append_only_and_keeps_the_reported_amount(
             .scalars()
             .all()
         )
-    assert [r.after["actual_micro_inr"] for r in rows] == [15 * INR]
+    assert all(r.after is not None for r in rows)
+    assert [r.after["actual_micro_inr"] for r in rows if r.after is not None] == [15 * INR]
 
 
 async def test_acknowledgement_is_not_economic_resolution(
@@ -362,6 +364,7 @@ async def test_conservation_committed_plus_overrun_equals_prior_plus_authoritati
     await _decide(sessionmaker, checker, approval)
     g = await _global(sessionmaker)
     authoritative = (await _reservation(sessionmaker, rid)).authoritative_micro_inr
+    assert authoritative is not None
     assert g["committed"] + g["overrun"] == 1990 * INR + authoritative
     assert g["committed"] <= g["limit"]
 

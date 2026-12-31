@@ -35,7 +35,7 @@ import enum
 from collections.abc import AsyncIterator, Callable
 from contextvars import ContextVar, Token
 from types import TracebackType
-from typing import Any, Self, TypeVar
+from typing import Any, Literal, Self, TypeVar
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -271,7 +271,8 @@ class UnitOfWork:
         exc_type: type[BaseException] | None,
         exc: BaseException | None,
         tb: TracebackType | None,
-    ) -> bool:
+    ) -> Literal[False]:
+        # Never suppresses an exception: callers may rely on a block that returns.
         try:
             if exc_type is not None:
                 # Failure (including CancelledError) discards everything.

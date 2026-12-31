@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 from app.modules.ai.identity import intent_fingerprint, scoped_reservation_key
 
 ACCOUNT = uuid.UUID("00000000-0000-4000-8000-00000000c001")
-BASE = {
+BASE: dict[str, Any] = {
     "feature": "job_parse",
     "provider": "sarvam",
     "model": "sarvam-105b",

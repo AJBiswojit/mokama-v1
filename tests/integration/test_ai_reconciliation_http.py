@@ -46,7 +46,8 @@ async def _unknown_reservation(sessionmaker: Any) -> uuid.UUID:
         )
     async with UnitOfWork(sessionmaker) as uow:
         await budget.record_unknown(uow.session, attempt_id=attempt["attempt_id"], now=NOW)
-    return res["id"]
+    rid: uuid.UUID = res["id"]
+    return rid
 
 
 async def _state(sessionmaker: Any, reservation_id: uuid.UUID) -> dict[str, Any]:
