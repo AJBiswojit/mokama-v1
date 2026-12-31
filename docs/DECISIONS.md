@@ -2994,3 +2994,32 @@ workstream; none is claimed complete.
 - Shared phone masking was corrected separately (`fix(redaction)`): unprefixed and space-separated
   Indian mobile forms are masked in free text. Known trade-off: a bare 10-digit paise value that starts
   with 6–9 (₹6–10 crore) is treated as a phone number.
+
+## D-19-B — UNKNOWN AI reservation reconciliation route (implementation proposal, pending owner confirmation)
+
+- Route: `POST /api/v1/admin/ai-accounting/reservations/{reservation_id}/reconcile`. It is a distinct
+  path section (`ai-accounting`), granted only to `super_admin` by the new permission `ai.reconcile`.
+  The existing `ai` section (`/admin/ai/usage`) keeps its current moderator reach unchanged.
+- Recent TOTP at the dependency boundary and again inside the mutation transaction. A revoked session
+  or stale TOTP is refused before any accounting write.
+- Idempotency-Key required, bound to principal, route and request fingerprint. A replay returns the stored
+  response; the same key with a different body is refused (`IDEMPOTENCY_KEY_REUSED`).
+- Mandatory reason; mandatory `evidence_kind`, which must match the decision:
+  `committed` requires `PROVIDER_BILLING_RECORD` and an exact `actual_micro_inr` within the reservation;
+  `released` requires `PROVEN_NOT_BILLED` and no amount. Any mismatch is a 422 with no write.
+- Evidence reference (`evidence_ref`, opaque, max 200 characters) is recorded in the mandatory audit row
+  (`ai.reconcile_unknown`), not in a new column, so no migration is needed.
+- Reconciliation is accounting, not a provider call, so it works while `AI_ENABLED=false` or a feature is
+  disabled. Disabling AI must never strand UNKNOWN capacity.
+- **Open for owner confirmation:** the evidence-kind taxonomy (`PROVIDER_BILLING_RECORD`,
+  `PROVEN_NOT_BILLED`) is an implementation proposal, not an owner-approved policy.
+- Verified by `tests/integration/test_ai_reconciliation_http.py` (11 tests) and the route matrix in
+  `tests/integration/test_admin_security.py`.
+
+## D-19-C — Replayed AI reservation keys must match the original intent
+
+- A replayed `reserve` with an existing key now also checks provider, model and worst-case bound. The
+  bound is recomputed under the reservation's stored price version, so the original reservation is
+  reproduced exactly without a schema change. A mismatch is `Conflict(reservation_key_reused)`.
+- Defect found by `test_same_key_conflicting_bound_is_refused_not_silently_replayed`, which failed before
+  the fix (commit `7b130c6`).
