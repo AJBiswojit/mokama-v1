@@ -48,12 +48,18 @@ EVIDENCE_KIND_FOR: dict[Decision, str] = {
     "committed": "PROVIDER_BILLING_RECORD",
     "released": "PROVEN_NOT_BILLED",
 }
-# Opaque identifier only: no scheme, path, query or whitespace.
-_EVIDENCE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,199}$")
 
 
 def _invalid(field: str, reason: str) -> ValidationFailed:
     return ValidationFailed(details={"errors": [{"field": field, "reason": reason}]})
+
+
+_OPAQUE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,199}$")
+
+
+def is_opaque_reference(value: str) -> bool:
+    """An attributable identifier only: no scheme, path, query, whitespace or free text."""
+    return bool(_OPAQUE.match(value)) and "://" not in value
 
 
 async def _decisions(session: TransactionSession, reservation_id: uuid.UUID) -> list[AuditLog]:
@@ -111,7 +117,7 @@ async def reconcile(
 ) -> dict[str, Any]:
     if EVIDENCE_KIND_FOR.get(decision) != evidence_kind:
         raise _invalid("evidence_kind", "does_not_match_decision")
-    if not _EVIDENCE_REF.match(evidence_ref):
+    if not is_opaque_reference(evidence_ref):
         raise _invalid("evidence_ref", "must_be_opaque_identifier")
     if not reason.strip():
         raise _invalid("reason", "required")

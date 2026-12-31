@@ -81,6 +81,9 @@ class AIBudgetCounter(Base):
     unknown_micro_inr: Mapped[int] = mapped_column(
         BigInteger, nullable=False, server_default=text("0")
     )
+    overrun_micro_inr: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default=text("0")
+    )
     updated_at: Mapped[dt.datetime] = mapped_column(nullable=False, server_default=text("now()"))
 
 
@@ -109,6 +112,7 @@ class AIReservation(UUIDPrimaryKey, Base):
     reserved_micro_inr: Mapped[int] = mapped_column(BigInteger, nullable=False)
     intent_fingerprint: Mapped[str] = mapped_column(Text, nullable=False)
     actual_micro_inr: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    authoritative_micro_inr: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     state: Mapped[str] = mapped_column(Text, nullable=False)
     release_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[dt.datetime] = mapped_column(nullable=False, server_default=text("now()"))

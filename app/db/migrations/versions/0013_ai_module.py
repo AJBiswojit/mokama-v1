@@ -137,13 +137,15 @@ def upgrade() -> None:
             committed_micro_inr bigint NOT NULL DEFAULT 0,
             reserved_micro_inr bigint NOT NULL DEFAULT 0,
             unknown_micro_inr bigint NOT NULL DEFAULT 0,
+            overrun_micro_inr bigint NOT NULL DEFAULT 0,
             updated_at timestamptz NOT NULL DEFAULT now(),
             CONSTRAINT pk_ai_budget_counters PRIMARY KEY (period_key, scope),
             CONSTRAINT ai_budget_counters_period CHECK (period_key ~ '^[0-9]{{4}}-[0-9]{{2}}$'),
             CONSTRAINT ai_budget_counters_scope CHECK (scope IN {_SCOPES}),
             CONSTRAINT ai_budget_counters_limit CHECK (limit_micro_inr >= 0),
             CONSTRAINT ai_budget_counters_nonneg CHECK (
-                committed_micro_inr >= 0 AND reserved_micro_inr >= 0 AND unknown_micro_inr >= 0),
+                committed_micro_inr >= 0 AND reserved_micro_inr >= 0 AND unknown_micro_inr >= 0
+                AND overrun_micro_inr >= 0),
             CONSTRAINT ai_budget_counters_unknown_within_reserved CHECK (
                 unknown_micro_inr <= reserved_micro_inr),
             CONSTRAINT ai_budget_counters_never_overspend CHECK (
@@ -163,6 +165,7 @@ def upgrade() -> None:
             reserved_micro_inr bigint NOT NULL,
             intent_fingerprint text NOT NULL,
             actual_micro_inr bigint NULL,
+            authoritative_micro_inr bigint NULL,
             state text NOT NULL,
             release_reason text NULL,
             created_at timestamptz NOT NULL DEFAULT now(),
@@ -179,6 +182,8 @@ def upgrade() -> None:
             CONSTRAINT ai_reservations_intent CHECK (intent_fingerprint ~ '^[0-9a-f]{{64}}$'),
             CONSTRAINT ai_reservations_actual CHECK (
                 actual_micro_inr IS NULL OR actual_micro_inr >= 0),
+            CONSTRAINT ai_reservations_authoritative CHECK (
+                authoritative_micro_inr IS NULL OR authoritative_micro_inr >= 0),
             CONSTRAINT ai_reservations_state CHECK (state IN (
                 'reserved', 'submitting', 'committed', 'released', 'unknown')),
             CONSTRAINT ai_reservations_committed_has_actual CHECK (
@@ -250,7 +255,8 @@ def downgrade() -> None:
         BEGIN
             IF EXISTS (SELECT 1 FROM public.ai_reservations)
                OR EXISTS (SELECT 1 FROM public.ai_budget_counters
-                           WHERE committed_micro_inr > 0 OR reserved_micro_inr > 0) THEN
+                           WHERE committed_micro_inr > 0 OR reserved_micro_inr > 0
+                              OR unknown_micro_inr > 0 OR overrun_micro_inr > 0) THEN
                 RAISE EXCEPTION 'refusing to discard AI accounting history'
                     USING DETAIL = 'ai_reservations or ai_budget_counters holds money';
             END IF;

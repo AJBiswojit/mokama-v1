@@ -186,7 +186,9 @@ async def reserve(
 
     for scope in scopes:
         row = counters[scope]
-        if row.committed_micro_inr + row.reserved_micro_inr + amount > row.limit_micro_inr:
+        # Overrun is real economic exposure beyond capacity, so it also consumes capacity here.
+        used = row.committed_micro_inr + row.reserved_micro_inr + row.overrun_micro_inr
+        if used + amount > row.limit_micro_inr:
             raise _refuse("budget_exhausted", scope=scope)
 
     price_row_id = uuid.UUID(price.version_id)
@@ -297,6 +299,7 @@ async def record_success(
     attempt.finished_at = now
     reservation.state = "committed"
     reservation.actual_micro_inr = actual_micro_inr
+    reservation.authoritative_micro_inr = actual_micro_inr
     reservation.decided_at = now
     reservation.updated_at = now
     await session.flush()
@@ -448,6 +451,7 @@ async def reconcile_unknown(
         )
         reservation.state = "committed"
         reservation.actual_micro_inr = actual_micro_inr
+        reservation.authoritative_micro_inr = actual_micro_inr
     elif decision == "released":
         if actual_micro_inr is not None:
             raise ValidationFailed(details={"errors": [{"field": "actual", "reason": "forbidden"}]})

@@ -182,6 +182,7 @@ async def counters_snapshot(
         "committed": int(row.committed_micro_inr),
         "reserved": int(row.reserved_micro_inr),
         "unknown": int(row.unknown_micro_inr),
+        "overrun": int(row.overrun_micro_inr),
     }
 
 
