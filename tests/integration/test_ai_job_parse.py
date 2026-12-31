@@ -17,18 +17,29 @@ from app.modules.ai.pricing import IST, sarvam_105b_intro_versions
 from app.modules.ai.providers import FakeLLMProvider, LLMResult, LLMUsage, NotSentError
 from sqlalchemy import func, select, text
 
+from tests.integration.ai_consent_support import grant_ai
+from tests.integration.jobs_support import make_employer, reference_data
+
 NOW = dt.datetime(2026, 12, 29, 10, 0, tzinfo=IST)
 GOOD = '{"trade": "mason", "city": "Bengaluru", "headcount": 2, "hourly_rate_paise": 6000}'
 TEXT = "Need two masons in Bengaluru for tiling work this Friday"
 USAGE = LLMUsage(input_tokens=300, cached_input_tokens=0, output_tokens=120)
 ENABLED = AIGate.from_settings(ai_enabled=True, ai_disabled_features="")
-ACCOUNT = uuid.UUID("00000000-0000-4000-8000-00000000a001")
 
 
-async def _seed(sessionmaker: Any) -> None:
+async def _seed(sessionmaker: Any) -> uuid.UUID:
+    """Seed price versions and an adult employer who has affirmatively granted AI processing.
+
+    The account is created by the shared factory and its consent is granted through the production
+    service, so the job-parse path is exercised against a real, consenting account.
+    """
     async with UnitOfWork(sessionmaker) as uow:
         for version in sarvam_105b_intro_versions(verified_on=dt.date(2026, 12, 29)):
             await repository.insert_price_version(uow.session, version)
+    refs = await reference_data(sessionmaker)
+    account, _session = await make_employer(sessionmaker, now=NOW, refs=refs)
+    await grant_ai(sessionmaker, account=account, now=NOW)
+    return account
 
 
 async def _counts(sessionmaker: Any) -> dict[str, int]:
@@ -62,13 +73,13 @@ async def _counts(sessionmaker: Any) -> dict[str, int]:
 async def test_success_returns_draft_commits_actual_and_creates_no_job(
     sessionmaker: Any, truncate_tables: None
 ) -> None:
-    await _seed(sessionmaker)
+    account = await _seed(sessionmaker)
     provider = FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE))
     outcome = await parse_job_text(
         sessionmaker,
         gate=ENABLED,
         provider=provider,
-        account=ACCOUNT,
+        account=account,
         text=TEXT,
         key="k-success",
         now=NOW,
@@ -87,7 +98,7 @@ async def test_success_returns_draft_commits_actual_and_creates_no_job(
 async def test_invalid_model_output_is_rejected_not_repaired_and_still_charged(
     sessionmaker: Any, truncate_tables: None
 ) -> None:
-    await _seed(sessionmaker)
+    account = await _seed(sessionmaker)
     extra = (
         '{"trade": "mason", "city": "X", "headcount": 1, "hourly_rate_paise": 1, "approve": true}'
     )
@@ -96,7 +107,7 @@ async def test_invalid_model_output_is_rejected_not_repaired_and_still_charged(
         sessionmaker,
         gate=ENABLED,
         provider=provider,
-        account=ACCOUNT,
+        account=account,
         text=TEXT,
         key="k-invalid",
         now=NOW,
@@ -112,13 +123,13 @@ async def test_invalid_model_output_is_rejected_not_repaired_and_still_charged(
 async def test_unknown_outcome_keeps_reservation_held(
     sessionmaker: Any, truncate_tables: None
 ) -> None:
-    await _seed(sessionmaker)
+    account = await _seed(sessionmaker)
     provider = FakeLLMProvider(TimeoutError("read timed out after send"))
     outcome = await parse_job_text(
         sessionmaker,
         gate=ENABLED,
         provider=provider,
-        account=ACCOUNT,
+        account=account,
         text=TEXT,
         key="k-unknown",
         now=NOW,
@@ -133,13 +144,13 @@ async def test_unknown_outcome_keeps_reservation_held(
 async def test_provably_unsent_request_releases_capacity(
     sessionmaker: Any, truncate_tables: None
 ) -> None:
-    await _seed(sessionmaker)
+    account = await _seed(sessionmaker)
     provider = FakeLLMProvider(NotSentError("local validation"))
     outcome = await parse_job_text(
         sessionmaker,
         gate=ENABLED,
         provider=provider,
-        account=ACCOUNT,
+        account=account,
         text=TEXT,
         key="k-unsent",
         now=NOW,
@@ -152,7 +163,7 @@ async def test_provably_unsent_request_releases_capacity(
 async def test_disabled_feature_never_reaches_the_provider(
     sessionmaker: Any, truncate_tables: None
 ) -> None:
-    await _seed(sessionmaker)
+    account = await _seed(sessionmaker)
     provider = FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE))
     off = AIGate.from_settings(ai_enabled=False, ai_disabled_features="")
     with pytest.raises(AIUnavailableError):
@@ -160,7 +171,7 @@ async def test_disabled_feature_never_reaches_the_provider(
             sessionmaker,
             gate=off,
             provider=provider,
-            account=ACCOUNT,
+            account=account,
             text=TEXT,
             key="k-off",
             now=NOW,
@@ -172,13 +183,17 @@ async def test_disabled_feature_never_reaches_the_provider(
 async def test_missing_price_fails_closed_before_any_call(
     sessionmaker: Any, truncate_tables: None
 ) -> None:
+    # Deliberately no price versions: only the account and its consent are created.
+    refs = await reference_data(sessionmaker)
+    account, _session = await make_employer(sessionmaker, now=NOW, refs=refs)
+    await grant_ai(sessionmaker, account=account, now=NOW)
     provider = FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE))
     with pytest.raises(AIUnavailableError) as exc:
         await parse_job_text(
             sessionmaker,
             gate=ENABLED,
             provider=provider,
-            account=ACCOUNT,
+            account=account,
             text=TEXT,
             key="k-noprice",
             now=NOW,
@@ -190,13 +205,13 @@ async def test_missing_price_fails_closed_before_any_call(
 async def test_phone_number_is_masked_before_the_model_sees_it(
     sessionmaker: Any, truncate_tables: None
 ) -> None:
-    await _seed(sessionmaker)
+    account = await _seed(sessionmaker)
     provider = FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE))
     outcome = await parse_job_text(
         sessionmaker,
         gate=ENABLED,
         provider=provider,
-        account=ACCOUNT,
+        account=account,
         text="Ring 9876543210 for the job",
         key="k-phone",
         now=NOW,
@@ -209,13 +224,13 @@ async def test_phone_number_is_masked_before_the_model_sees_it(
 
 
 async def test_replayed_key_is_never_resubmitted(sessionmaker: Any, truncate_tables: None) -> None:
-    await _seed(sessionmaker)
+    account = await _seed(sessionmaker)
     provider = FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE))
     first = await parse_job_text(
         sessionmaker,
         gate=ENABLED,
         provider=provider,
-        account=ACCOUNT,
+        account=account,
         text=TEXT,
         key="k-replay",
         now=NOW,
@@ -224,7 +239,7 @@ async def test_replayed_key_is_never_resubmitted(sessionmaker: Any, truncate_tab
         sessionmaker,
         gate=ENABLED,
         provider=provider,
-        account=ACCOUNT,
+        account=account,
         text=TEXT,
         key="k-replay",
         now=NOW,
@@ -238,13 +253,13 @@ async def test_replayed_key_is_never_resubmitted(sessionmaker: Any, truncate_tab
 async def test_settled_money_is_not_reversed_by_later_price_change(
     sessionmaker: Any, truncate_tables: None
 ) -> None:
-    await _seed(sessionmaker)
+    account = await _seed(sessionmaker)
     provider = FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE))
     await parse_job_text(
         sessionmaker,
         gate=ENABLED,
         provider=provider,
-        account=ACCOUNT,
+        account=account,
         text=TEXT,
         key="k-hist",
         now=NOW,

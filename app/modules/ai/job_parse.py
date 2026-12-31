@@ -17,10 +17,10 @@ from typing import Any
 
 from pydantic import Field
 
-from app.core.errors import AppError
+from app.core.errors import AppError, Forbidden
 from app.core.uow import UnitOfWork
 from app.db.models.enums import AIFeature
-from app.modules.ai import budget, repository
+from app.modules.ai import budget, consent, repository
 from app.modules.ai.budget import AIUnavailableError, Bound
 from app.modules.ai.gate import AIGate
 from app.modules.ai.identity import intent_fingerprint, scoped_reservation_key
@@ -115,31 +115,51 @@ async def parse_job_text(
     )
 
     # Transaction 1: admission. Refuses with AI_UNAVAILABLE before any provider call.
-    async with UnitOfWork(sessionmaker) as uow:
-        reservation = await budget.reserve(
-            uow.session,
-            key=reservation_key,
-            feature=Feature.JOB_PARSE,
-            provider=PROVIDER,
-            model=MODEL,
-            bound=_bound_for(prompt),
-            max_attempts=1,
-            now=now,
-            enabled=True,
-            intent=intent,
-        )
+    # Consent is checked first, in the same transaction as the reservation; an unauthorised caller
+    # never creates a reservation.
+    try:
+        async with UnitOfWork(sessionmaker) as uow:
+            await consent.require_granted(uow.session, account, consent.PURPOSE_AI_PROCESSING)
+            reservation = await budget.reserve(
+                uow.session,
+                key=reservation_key,
+                feature=Feature.JOB_PARSE,
+                provider=PROVIDER,
+                model=MODEL,
+                bound=_bound_for(prompt),
+                max_attempts=1,
+                now=now,
+                enabled=True,
+                intent=intent,
+            )
+    except Forbidden:
+        # Refused before any reservation or provider call: the standard manual fallback. The reason
+        # is internal only; the response never discloses which consent condition failed.
+        return ParseOutcome(status="manual_fallback", reason="consent_required")
     if reservation["replayed"]:
         return ParseOutcome(status="manual_fallback", reason="replay_not_resubmitted")
 
-    # Transaction 2: durable attempt identity, committed before any network activity.
-    async with UnitOfWork(sessionmaker) as uow:
-        attempt = await budget.begin_attempt(
-            uow.session,
-            reservation_id=reservation["id"],
-            fingerprint=_fingerprint(prompt),
-            now=now,
-        )
-
+    # Transaction 2: authoritative submission authorisation, then durable attempt identity.
+    # The consent check takes the account lock shared, so a withdrawal committed before this point
+    # wins and this attempt is refused before any provider call. Withdrawal after this point is a
+    # post-submission event: accounting is kept and future processing is blocked.
+    try:
+        async with UnitOfWork(sessionmaker) as uow:
+            await consent.require_granted(uow.session, account, consent.PURPOSE_AI_PROCESSING)
+            attempt = await budget.begin_attempt(
+                uow.session,
+                reservation_id=reservation["id"],
+                fingerprint=_fingerprint(prompt),
+                now=now,
+            )
+    except Forbidden:
+        # Refused before submission: release only the proven-unsubmitted exposure, in its own
+        # transaction, with no provider call and no duplicate reservation.
+        async with UnitOfWork(sessionmaker) as uow:
+            await budget.release_unauthorised(
+                uow.session, reservation_id=reservation["id"], now=now
+            )
+        return ParseOutcome(status="manual_fallback", reason="consent_required")
     # The provider call is outside every transaction.
     try:
         result = provider.complete(prompt=prompt, max_output_tokens=MAX_OUTPUT_TOKENS)

@@ -94,6 +94,10 @@ class ConsentType(TextEnum):
     DATA_PROCESSING = "data_processing"
     MARKETING = "marketing"
     LOCATION = "location"
+    # Prompt 19 AI purposes (migration 0013). Each is purpose-specific, affirmative and separate.
+    AI_PROCESSING = "ai_processing"
+    VOICE_PROCESSING = "voice_processing"
+    AI_EVALUATION_RETENTION = "ai_evaluation_retention"
 
 
 class AdminRole(TextEnum):

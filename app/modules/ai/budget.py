@@ -400,6 +400,36 @@ async def release_stale_pre_submission(
     return {"reservation_id": reservation.id, "state": "released"}
 
 
+async def release_unauthorised(
+    session: TransactionSession, *, reservation_id: uuid.UUID, now: dt.datetime
+) -> dict[str, Any]:
+    """Release a reservation refused by submission authorisation (for example, withdrawn consent).
+
+    Only a ``reserved`` reservation with no attempt is released: nothing can have been sent for
+    it. Counters are adjusted exactly once, in the same transaction as the state change. Any other
+    state is left alone and reported, so an in-flight or settled reservation is never released.
+    """
+    _check_now(now)
+    reservation = await repo.reservation_for_update(session, reservation_id)
+    if reservation.state != "reserved":
+        return {"reservation_id": reservation.id, "state": reservation.state, "released": False}
+    if await repo.attempts_for(session, reservation_id):
+        return {"reservation_id": reservation.id, "state": reservation.state, "released": False}
+    await repo.adjust_counters(
+        session,
+        reservation.period_key,
+        [GLOBAL, reservation.feature],
+        reserved=-reservation.reserved_micro_inr,
+        now=now,
+    )
+    reservation.state = "released"
+    reservation.release_reason = "consent_withdrawn_before_submission"
+    reservation.decided_at = now
+    reservation.updated_at = now
+    await session.flush()
+    return {"reservation_id": reservation.id, "state": "released", "released": True}
+
+
 async def expire_inflight_attempt(
     session: TransactionSession,
     *,

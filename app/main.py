@@ -37,6 +37,7 @@ from app.modules.admin_auth.credentials import HashSlots
 from app.modules.admin_auth.router import router as admin_auth_router
 from app.modules.admin_console.ops_router import router as admin_ops_router
 from app.modules.admin_console.router import router as admin_console_router
+from app.modules.ai.consent_router import router as ai_consent_router
 from app.modules.ai.feature_router import router as ai_feature_router
 from app.modules.ai.router import router as ai_router
 from app.modules.auth.router import router as auth_router
@@ -221,6 +222,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     app.include_router(attendance_router, prefix="/api/v1")
     app.include_router(ai_router, prefix="/api/v1")
     app.include_router(ai_feature_router, prefix="/api/v1")
+    app.include_router(ai_consent_router, prefix="/api/v1")
     app.include_router(disputes_router, prefix="/api/v1")
     app.include_router(safety_router, prefix="/api/v1")
     if not settings.is_production:

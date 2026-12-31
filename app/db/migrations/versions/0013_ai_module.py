@@ -246,9 +246,76 @@ def upgrade() -> None:
     op.execute("GRANT SELECT, INSERT, UPDATE ON TABLE public.ai_budget_counters TO mokama_app")
     op.execute("GRANT SELECT, INSERT, UPDATE ON TABLE public.ai_reservations TO mokama_app")
     op.execute("GRANT SELECT, INSERT, UPDATE ON TABLE public.ai_attempts TO mokama_app")
+    _upgrade_ai_consent()
+
+
+AI_CONSENT_TYPES = ("ai_processing", "voice_processing", "ai_evaluation_retention")
+_ORIGINAL_CONSENT_TYPES = ("terms", "privacy_notice", "data_processing", "marketing", "location")
+
+
+def _upgrade_ai_consent() -> None:
+    """Prompt 19 AI consent purposes on the existing ``consents`` table.
+
+    Extends the CHECK on ``consent_type`` (defined in a merged migration, so it is replaced here,
+    not edited there). AI consent history is append-only: a trigger refuses UPDATE and DELETE on
+    AI purpose rows only, so the existing terms and privacy behaviour is unchanged.
+    """
+    all_types = ", ".join(f"'{value}'" for value in (*_ORIGINAL_CONSENT_TYPES, *AI_CONSENT_TYPES))
+    op.execute("ALTER TABLE public.consents DROP CONSTRAINT ck_consents_consent_type_valid")
+    op.execute(
+        "ALTER TABLE public.consents ADD CONSTRAINT ck_consents_consent_type_valid "
+        f"CHECK (consent_type IN ({all_types}))"
+    )
+    op.execute(
+        """CREATE FUNCTION public.guard_ai_consent_history() RETURNS trigger LANGUAGE plpgsql
+        SET search_path = pg_catalog AS $$
+        BEGIN
+            IF OLD.consent_type IN ('ai_processing', 'voice_processing', 'ai_evaluation_retention') THEN
+                RAISE EXCEPTION 'AI consent history is append-only' USING ERRCODE = '55000';
+            END IF;
+            IF TG_OP = 'DELETE' THEN
+                RETURN OLD;
+            END IF;
+            RETURN NEW;
+        END $$"""
+    )
+    op.execute(
+        "CREATE TRIGGER guard_ai_consent_history BEFORE UPDATE OR DELETE ON public.consents "
+        "FOR EACH ROW EXECUTE FUNCTION public.guard_ai_consent_history()"
+    )
+    op.execute(
+        "COMMENT ON FUNCTION public.guard_ai_consent_history() IS "
+        "'AI consent rows are append-only history; withdrawal appends a new row.'"
+    )
+
+
+def _downgrade_ai_consent() -> None:
+    op.execute(
+        """
+        DO $guard$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM public.consents
+                        WHERE consent_type IN ('ai_processing', 'voice_processing',
+                                               'ai_evaluation_retention')) THEN
+                RAISE EXCEPTION 'refusing to discard AI consent history'
+                    USING DETAIL = 'consents holds AI purpose rows';
+            END IF;
+        END
+        $guard$
+        """
+    )
+    op.execute("DROP TRIGGER IF EXISTS guard_ai_consent_history ON public.consents")
+    op.execute("DROP FUNCTION IF EXISTS public.guard_ai_consent_history()")
+    op.execute("ALTER TABLE public.consents DROP CONSTRAINT ck_consents_consent_type_valid")
+    original = ", ".join(f"'{value}'" for value in _ORIGINAL_CONSENT_TYPES)
+    op.execute(
+        "ALTER TABLE public.consents ADD CONSTRAINT ck_consents_consent_type_valid "
+        f"CHECK (consent_type IN ({original}))"
+    )
 
 
 def downgrade() -> None:
+    _downgrade_ai_consent()
     op.execute(
         """
         DO $guard$

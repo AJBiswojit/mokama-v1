@@ -7,6 +7,7 @@ import datetime as dt
 import hashlib
 import re
 import uuid
+from collections.abc import Mapping
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -45,7 +46,11 @@ _NOTICES = {
 }
 
 
-def consent_is_current(row: Consent | None, notice_type: str) -> bool:
+def consent_is_current(
+    row: Consent | None,
+    notice_type: str,
+    catalogue: Mapping[str, tuple[str, str]] | None = None,
+) -> bool:
     """Whether one consent row satisfies the current notice for its type.
 
     The single implementation of the Prompt 05 consent gate: granted, not
@@ -55,7 +60,8 @@ def consent_is_current(row: Consent | None, notice_type: str) -> bool:
     discovery) call this instead of re-deriving the rule, so the two gates
     cannot drift apart.
     """
-    expected = _NOTICES.get(notice_type)
+    notices = _NOTICES if catalogue is None else catalogue
+    expected = notices.get(notice_type)
     if expected is None:
         raise KeyError(f"unknown notice type: {notice_type}")
     version, content = expected

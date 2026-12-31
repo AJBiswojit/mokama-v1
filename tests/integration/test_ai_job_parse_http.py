@@ -24,6 +24,7 @@ from app.modules.ai.providers import FakeLLMProvider, LLMResult, LLMUsage
 from app.modules.reference.seed import run_seed
 from sqlalchemy import func, select
 
+from tests.integration.ai_consent_support import grant_ai
 from tests.integration.jobs_support import app_settings, client_for, headers
 from tests.integration.requests_support import make_employer, make_worker, reference_data
 
@@ -94,6 +95,9 @@ async def ai_env(test_settings: Settings, sessionmaker: Any, truncate_tables: No
         sessionmaker, now=NOW - dt.timedelta(days=1), refs=refs
     )
     await _extend_sessions(sessionmaker, employer_session, worker_session, other_session)
+    # Each employer affirmatively grants AI processing through the production consent service.
+    for account in (employer, other_employer):
+        await grant_ai(sessionmaker, account=account, now=NOW)
     settings = app_settings(test_settings)
     clock = FixedClock(NOW)
     yield {
