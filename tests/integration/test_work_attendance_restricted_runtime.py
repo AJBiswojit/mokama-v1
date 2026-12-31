@@ -37,8 +37,11 @@ pytestmark = pytest.mark.integration
 CANCEL_AT = START + dt.timedelta(minutes=30)
 
 
-async def test_row16_authenticated_propose_and_decide_execute_as_mokama_app(  # noqa: F811
-    sessionmaker: Any, truncate_tables: None, test_database_url: str, http_settings: Settings
+async def test_row16_authenticated_propose_and_decide_execute_as_mokama_app(
+    sessionmaker: Any,
+    truncate_tables: None,
+    test_database_url: str,
+    http_settings: Settings,  # noqa: F811  (fixture imported by name above)
 ) -> None:
     from app.modules.reference.seed import run_seed
 
