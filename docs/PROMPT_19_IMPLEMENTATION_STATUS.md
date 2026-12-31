@@ -14,14 +14,16 @@ The repository is the source of truth; this file is updated at every substantive
 | Checkpoint | Meaning | Evidence |
 |---|---|---|
 | `a47f6bf` | Last **complete full gate** | Integration 1,065 + unit 672 = **1,737**; coverage **86.12%** (floor 85%); `GATE_EXIT=0`, `FINAL_EXIT=0`; migrations verified 0011→0012→0013 with downgrade and re-upgrade; **77** application tables; head `0013_ai_module`. Exact-head CI `52809664234` (py3.11 and py3.12 lint, types, tests, dependency audit, workflow syntax) success. |
-| `366caec` | Latest commit with **targeted** evidence | Not full-gated. Suites listed under "Targeted evidence since `a47f6bf`". The tracker and later docs commits follow it. |
+| `2fbd53f` | Attendance: row 16 and row 18 evidence (`09d51a3`), approval-provenance trigger fix and binding test | Targeted: attendance regression 141 passed (exit 0); provenance test 2 passed; red-green confirmed. |
+| `0ab664e` | **AI discrepancy resolution** (current head of this branch's AI work) | Targeted: 180 passed, exit 0 (discrepancy service 13, discrepancy HTTP 6, reconciliation, budget, concurrency, price versions, job parse, identity, admin security, migrations, unit identity/pricing). Migration drill on `mokama_migrations_test`: fresh head, single head, `alembic check` clean, guarded downgrade refusal with populated money, 0011→0012→0013 re-upgrade. Not full-gated. |
 
 Earlier checkpoints: `c897222` (1,012 + 649 = 1,661; 85.97%; head `0012`; 73 tables); `7811319`/`1f8d39a` (998 + 626 = 1,624; 85.99%; head `0011`; 72 tables).
 
 ## Migration chain and inventory
 
 - Linear chain: `… → 0011_safety_report_urgency → 0012_hourly_attendance_findings → 0013_ai_module` (head).
-- Application tables at `a47f6bf`: **77**. No migration was added in the commits listed here.
+- Application tables at `a47f6bf`: **77**. Introspection also reports `alembic_version` (78 base tables in total).
+- `0013` now also carries `ai_budget_counters.overrun_micro_inr` and `ai_reservations.authoritative_micro_inr` (additive, owner-approved as discrepancy accounting in the unmerged AI migration, `0ab664e`). The budget CHECK is unchanged.
 - `0013_ai_module` creates `ai_price_versions`, `ai_budget_counters`, `ai_reservations`, `ai_attempts`, their immutability/overlap/CHECK guards, and runtime grants.
 
 ## Approved owner decisions and source references
@@ -74,6 +76,11 @@ Mapping: `docs/ATTENDANCE_EVIDENCE_MAPPING.md`. Row 17 is now PASS. Rows 16 and 
 | Concurrent identical requests reserve once | IMPLEMENTED_VERIFIED | row locks via `lock_counters` | `tests/integration/test_ai_accounting_concurrency.py` (`6eb35d0`) |
 | Concurrent distinct requests cannot overspend a cap | IMPLEMENTED_VERIFIED | row locks | same file (8 concurrent, cap for 2) |
 | Concurrent reconciliation decides an UNKNOWN reservation once | IMPLEMENTED_VERIFIED | `reconcile_unknown` locks reservation | same file |
+| Discrepancy resolution: four outcomes, two-person approval, reauthorization, idempotency, mandatory audit | IMPLEMENTED_VERIFIED (targeted) | `app/modules/ai/discrepancy.py`, routes in `app/modules/ai/router.py` (`0ab664e`) | `tests/integration/test_ai_discrepancy_resolution.py` (13 passed), `test_ai_discrepancy_http.py` (6 passed) |
+| Mandatory example: budget 2,000, committed 1,990, reservation 10, actual 15 | IMPLEMENTED_VERIFIED (targeted) | `budget` overrun accounting | Actual 2,005, overrun 5, zero capacity, admission refused, duplicate confirmation inert (service and HTTP) |
+| Smaller overrun within the monthly budget; no release of unrelated UNKNOWN | IMPLEMENTED_VERIFIED (targeted) | `_settle` touches only its own reservation | `test_resolution_releases_only_its_own_reservation`; conservation test |
+| Audit persistence failure rolls back the whole resolution | IMPLEMENTED_VERIFIED (targeted) | single unit of work | `test_audit_persistence_failure_rolls_back_the_whole_resolution` |
+| Revocation between authorization and mutation writes nothing | IMPLEMENTED_VERIFIED (targeted) | in-transaction reauthorization | `test_revoked_between_authorization_and_transaction_writes_nothing` (HTTP) |
 | Concurrent price-version activation | NOT_STARTED | — | DB overlap trigger exists, race not tested |
 | Recovery racing provider submission | IMPLEMENTED_PARTIAL | `expire_inflight_attempt`, `record_unknown` | Sequential tests only (`test_ai_budget.py`) |
 | UNKNOWN as subset of reserved; never auto-released | IMPLEMENTED_VERIFIED | `_mark_unknown`, CHECK `unknown ≤ reserved` | `test_unknown_outcome_retains_reservation_and_is_never_auto_released` |
@@ -82,7 +89,7 @@ Mapping: `docs/ATTENDANCE_EVIDENCE_MAPPING.md`. Row 17 is now PASS. Rows 16 and 
 | Owner-approved reconciliation safeguards (evidence ref opaque, discrepancy never clamped, inert replay, open-discrepancy admission block) | IMPLEMENTED_VERIFIED (targeted) | `app/modules/ai/reconciliation.py` (`f8f723a`), `repository.open_discrepancy_count`, `budget.reserve` | `tests/integration/test_ai_reconciliation_safeguards.py` (6 passed) |
 | Request identity: scoped key, intent fingerprint, replay and conflict (§3) | IMPLEMENTED_VERIFIED (targeted) | `app/modules/ai/identity.py`, `job_parse.py`, migration `0013` `intent_fingerprint` (`f8f723a`) | `tests/integration/test_ai_request_identity.py` (5 passed), `tests/unit/test_ai_identity.py` (4 passed), `test_ai_budget.py`, `test_ai_job_parse.py` |
 | Reconciliation route | IMPLEMENTED_VERIFIED (targeted) | `app/modules/ai/reconciliation.py`, `app/modules/ai/router.py` (`9045cf0`); permission `ai.reconcile` in `app/modules/admin_auth/permissions.py` (super_admin only) | `tests/integration/test_ai_reconciliation_http.py` (11 ASGI tests: super_admin commit and release, replay, key conflict, evidence-kind mismatch, missing amount, role refusal, stale and missing TOTP, revocation race, AI-disabled). Route matrix updated in `test_admin_security.py` (`ai-accounting` section). |
-| Restricted-role grants for accounting operations (5C) | IMPLEMENTED_UNVERIFIED | grants in `0013` | No restricted `mokama_app` test for the AI tables yet |
+| Restricted-role grants for accounting operations (5C) | IMPLEMENTED_UNVERIFIED | grants in `0013` | No restricted `mokama_app` lifecycle test for the AI tables yet |
 | `AI_UNAVAILABLE` error code and HTTP 503 | IMPLEMENTED_VERIFIED | `AIUnavailableError` in `budget.py` | Used by fail-closed tests |
 | `AI_UNAVAILABLE` localized text (en, hi, or) | IMPLEMENTED_VERIFIED (owner-approved copy) | `app/core/messages/{en,hi,or}.json`, `AIUnavailableError` default message, empty envelope details (`3541c61`) | `test_disabled_ai_returns_localized_unavailable_for_every_locale` (`test_ai_job_parse_http.py`); `tests/unit/test_i18n.py` 27 passed. Copy is owner-approved interface copy, not native evaluation or verified translation (D-19-D). |
 | Global and feature kill switches | IMPLEMENTED_VERIFIED | `app/modules/ai/gate.py`, `app/core/config.py` (`AI_ENABLED=false`) | `test_ai_gate_privacy.py` (unit), `test_ai_job_parse.py::test_disabled_feature_never_reaches_the_provider` |
@@ -120,9 +127,8 @@ NOT_STARTED: consent and withdrawal; redaction and retention enforcement; audio 
 
 ## Remaining acceptance gaps
 
-1. Attendance mapping rows 16 (restricted `mokama_app` lifecycle) and 18 (populated 0012 downgrade refusal).
-2. Approval provenance trigger: a dedicated binding test.
-3. Concurrent price-version activation; recovery racing provider submission beyond sequential tests.
+1. Attendance: no PARTIAL rows remain in `docs/ATTENDANCE_EVIDENCE_MAPPING.md` (Part 1 33 PASS, Part 2 18 PASS). Rows 16, 17 and 18 were reconciled with executed evidence.
+2. AI: concurrent price-version activation (must not overlap); recovery racing provider submission beyond sequential tests; concurrent reconciliation versus overrun admission; stale-approval invalidation under concurrency; reconciliation replay after HTTP idempotency expiry; cross-account reservation and draft isolation; restricted `mokama_app` lifecycle for the AI tables.
 4. Restricted-role grant evidence for AI accounting tables (5C).
 5. `AI_UNAVAILABLE` localized text (blocked, see Owner decisions).
 6. All NOT_STARTED workstreams in the section above.
@@ -132,17 +138,19 @@ NOT_STARTED: consent and withdrawal; redaction and retention enforcement; audio 
 
 None open for the Prompt 19 items already worked. Resolved: `ai.unavailable` copy (approved verbatim for en, hi, or, D-19-D); reconciliation evidence kinds (approved with safeguards, D-19-B and D-19-D).
 
-No owner decision is yet recorded for: the resolution path for an open discrepancy (currently blocks admission until an authorized process resolves it; policy gap); and the waiver path for unresolved financial disputes (policy gap, recorded in earlier entries).
+Resolved in this checkpoint: the resolution path for an open discrepancy, authorized by the owner and recorded as DECISIONS item 8 (`0ab664e`).
+
+Still open: the waiver path for unresolved financial disputes (policy gap, recorded in earlier entries). No owner decision is recorded for it, and it is not implemented.
 
 ## Next implementation task
 
 The Prompt 19 scope is not complete. Remaining work in priority order, none yet done in this session:
 
-1. Part A attendance HTTP: the authenticated proposal, approval, rejection and execution routes and the revoke race (the file `test_work_attendance_http.py` covers reads and revocation; confirm each item against the brief before claiming).
-2. Attendance rows 16 and 18: restricted `mokama_app` propose-and-decide run, and populated 0012 downgrade refusal in a scratch database.
-3. Approval provenance binding test.
-4. Post-cancellation entitlement, ESCROW scenarios A, B and C, RECORD_ONLY conservation. These need an adjudication path that is confirmed in the code first.
-5. Restricted-role AI accounting tests (5C), concurrent price-version activation, recovery racing provider submission with independent transactions.
+1. Restricted-role AI accounting lifecycle as `mokama_app` (5C), with protected history mutation denials.
+2. Concurrent price-version activation, recovery racing provider submission with independent transactions, concurrent reconciliation versus new admission.
+3. Consent, retention and privacy (section 5), then provider adapters with mocked transports (section 6).
+4. Voice (section 8), remaining features and the 40-case inventory (sections 7 and 9).
+5. Full chained gate, migration drill, and exact-head CI on the final committed tree (py3.11 and py3.12).
 6. Privacy and consent (section 5), provider adapters with mocked transports (section 6), remaining AI features and the 40-case inventory (section 7).
 7. Full chained gate, migrations, and exact-head CI on the final committed tree.
 

@@ -6,8 +6,9 @@
 
 ## Current task — Prompt 19 (AI module and attendance closure, in progress)
 
-- Tracker: `docs/PROMPT_19_IMPLEMENTATION_STATUS.md`. Last full gate: `a47f6bf` (1,737 tests, 86.12%, head `0013_ai_module`).
-- This checkpoint added: the reconciliation route (`9045cf0`), the replay-intent defect fix (`7b130c6`), concurrency tests (`6eb35d0`), attendance dispute binding and read-projection tests (`3a69bdc`, `513b236`), a redaction regression (`366caec`), and the tracker and decisions (`D-19-A`, `D-19-B`, `D-19-C`).
+- Tracker: `docs/PROMPT_19_IMPLEMENTATION_STATUS.md`. Last full gate: `a47f6bf` (1,737 tests, 86.12%, head `0013_ai_module`). Latest targeted checkpoint: `0ab664e`.
+- Latest checkpoint (`0ab664e`, targeted only): AI discrepancy resolution with two-person approval, mandatory audit and the 2,000 INR overrun example (DECISIONS item 8); attendance rows 16 and 18 and provenance binding (`09d51a3`, `2fbd53f`). Targeted: 180 passed. Migration drill on `mokama_migrations_test` passed. Not full-gated. Last full gate remains `a47f6bf`.
+- Earlier: the reconciliation route (`9045cf0`), the replay-intent defect fix (`7b130c6`), concurrency tests (`6eb35d0`), attendance dispute binding and read-projection tests (`3a69bdc`, `513b236`), a redaction regression (`366caec`), and the tracker and decisions (`D-19-A`, `D-19-B`, `D-19-C`).
 - Blocked: Odia copy for `ai.unavailable` (owner-supplied only). Owner confirmation needed for the reconciliation evidence-kind taxonomy.
 - Next: attendance mapping rows 16 and 18; then the remaining AI accounting and privacy workstreams.
 
