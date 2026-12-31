@@ -1773,6 +1773,73 @@ async def _grant_matrix(database_url: str) -> set[tuple[str, str]]:
     return {(str(row[0]), str(row[1])) for row in rows}
 
 
+_AI_UPDATE_COLUMNS: dict[str, set[str]] = {
+    "ai_budget_counters": {
+        "committed_micro_inr",
+        "reserved_micro_inr",
+        "unknown_micro_inr",
+        "overrun_micro_inr",
+        "updated_at",
+    },
+    "ai_reservations": {
+        "state",
+        "updated_at",
+        "decided_at",
+        "release_reason",
+        "actual_micro_inr",
+        "authoritative_micro_inr",
+    },
+    "ai_attempts": {"state", "finished_at"},
+}
+
+
+async def test_ai_accounting_update_is_column_scoped(fresh_alembic_target: str) -> None:
+    """At head, runtime UPDATE on AI accounting is exactly the enumerated columns, nothing more.
+
+    ``has_table_privilege`` cannot see column grants, so this asserts the column matrix
+    directly with ``has_column_privilege`` and checks that no table-wide UPDATE remains.
+    """
+    assert _alembic("upgrade", "head", database_url=fresh_alembic_target).returncode == 0
+    engine = _engine(fresh_alembic_target)
+    try:
+        async with engine.connect() as connection:
+            table_update = {
+                row[0]
+                for row in (
+                    await connection.execute(
+                        text(
+                            "SELECT c.relname FROM pg_class c JOIN pg_namespace n "
+                            "ON n.oid = c.relnamespace WHERE n.nspname = 'public' "
+                            "AND c.relname = ANY(CAST(:t AS text[])) "
+                            "AND has_table_privilege('mokama_app', c.oid, 'UPDATE')"
+                        ),
+                        {"t": list(_AI_UPDATE_COLUMNS)},
+                    )
+                ).all()
+            }
+            assert table_update == set()
+            for table, columns in _AI_UPDATE_COLUMNS.items():
+                granted = {
+                    row[0]
+                    for row in (
+                        await connection.execute(
+                            text(
+                                "SELECT a.attname FROM pg_attribute a "
+                                "JOIN pg_class c ON c.oid = a.attrelid "
+                                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                                "WHERE n.nspname = 'public' AND c.relname = :t "
+                                "AND a.attnum > 0 AND NOT a.attisdropped "
+                                "AND has_column_privilege('mokama_app', c.oid, a.attnum, 'UPDATE')"
+                            ),
+                            {"t": table},
+                        )
+                    ).all()
+                }
+                assert granted == columns, (table, sorted(granted ^ columns))
+    finally:
+        await engine.dispose()
+
+
 async def test_grants_change_only_on_reference_and_settings_and_downgrade_restores_them(
     fresh_alembic_target: str,
 ) -> None:
@@ -1855,15 +1922,14 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
         ("hourly_attendance_findings", p)
         for p in ("SELECT", "INSERT")
     } | {
-        # Prompt 19 (owner-approved 0013): AI accounting. Price versions are immutable
-        # (SELECT, INSERT); counters, reservations and attempts are SELECT, INSERT, UPDATE with
-        # no DELETE. Guard triggers and CHECK constraints enforce the rest.
-        ("ai_price_versions", p)
-        for p in ("SELECT", "INSERT")
+        # Prompt 19 (0013): AI accounting. Price versions are read-only at runtime (SELECT).
+        # Counters, reservations and attempts are SELECT, INSERT, with UPDATE granted only per
+        # column (table-level UPDATE is absent; see test_ai_accounting_update_is_column_scoped).
+        ("ai_price_versions", "SELECT"),
     } | {
         (table, p)
         for table in ("ai_budget_counters", "ai_reservations", "ai_attempts")
-        for p in ("SELECT", "INSERT", "UPDATE")
+        for p in ("SELECT", "INSERT")
     } | {
         # Optional redacted evaluation records: UPDATE is only the one-way deletion
         # transition (clears text, sets deleted_at); a guard trigger refuses DELETE.

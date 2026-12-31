@@ -14,9 +14,11 @@ Adds four tables. Money is integer micro-INR (1 INR = 1,000,000 micro-INR); no f
 - ``ai_attempts``: durable attempt identity recorded before submission. A partial unique index
   allows at most one in-flight submission per reservation.
 
-Runtime privileges: ``mokama_app`` has SELECT and INSERT on price versions (UPDATE and DELETE
-are refused by trigger), and SELECT, INSERT and UPDATE on the accounting tables. Downgrade
-refuses while any reservation exists so accounting history is never silently discarded.
+Runtime privileges: ``mokama_app`` has SELECT only on price versions. Price versions are
+provisioned by the operator path (``scripts/provision_ai_price.py``), never by the runtime role.
+UPDATE and DELETE are refused by trigger. Accounting tables take column-scoped UPDATE only
+(see the grants below). Downgrade refuses while any reservation exists so accounting history is
+never silently discarded.
 
 Single linear head on top of ``0012_hourly_attendance_findings``. No merged migration is
 modified and no financial migration is mixed into this file beyond AI accounting tables.
@@ -242,10 +244,23 @@ def upgrade() -> None:
         "COMMENT ON TABLE public.ai_attempts IS "
         "'Durable provider attempt identity recorded before any submission.'"
     )
-    op.execute("GRANT SELECT, INSERT ON TABLE public.ai_price_versions TO mokama_app")
-    op.execute("GRANT SELECT, INSERT, UPDATE ON TABLE public.ai_budget_counters TO mokama_app")
-    op.execute("GRANT SELECT, INSERT, UPDATE ON TABLE public.ai_reservations TO mokama_app")
-    op.execute("GRANT SELECT, INSERT, UPDATE ON TABLE public.ai_attempts TO mokama_app")
+    # Least privilege (Prompt 19 §6): the runtime role reads prices but never creates them.
+    op.execute("GRANT SELECT ON TABLE public.ai_price_versions TO mokama_app")
+    # Column-scoped UPDATE (Prompt 19 §6). Financial facts and identities are never writable by the
+    # runtime role: reserved amounts, price bindings, limits, request fingerprints and linkage stay
+    # read-only. The runtime writes only the lifecycle and settlement columns it owns.
+    op.execute("GRANT SELECT, INSERT ON TABLE public.ai_budget_counters TO mokama_app")
+    op.execute(
+        "GRANT UPDATE (committed_micro_inr, reserved_micro_inr, unknown_micro_inr, "
+        "overrun_micro_inr, updated_at) ON TABLE public.ai_budget_counters TO mokama_app"
+    )
+    op.execute("GRANT SELECT, INSERT ON TABLE public.ai_reservations TO mokama_app")
+    op.execute(
+        "GRANT UPDATE (state, updated_at, decided_at, release_reason, actual_micro_inr, "
+        "authoritative_micro_inr) ON TABLE public.ai_reservations TO mokama_app"
+    )
+    op.execute("GRANT SELECT, INSERT ON TABLE public.ai_attempts TO mokama_app")
+    op.execute("GRANT UPDATE (state, finished_at) ON TABLE public.ai_attempts TO mokama_app")
     _upgrade_ai_consent()
     _upgrade_evaluation_records()
 
