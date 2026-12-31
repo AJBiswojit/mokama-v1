@@ -1,0 +1,145 @@
+# Prompt 19 — implementation status (persistent continuation reference)
+
+Read this file, `docs/HANDOVER.md` and `git status` / `git log` at the start of every resumed session.
+The repository is the source of truth; this file is updated at every substantive checkpoint.
+
+## Branch and base
+
+- Assigned branch: `arena/0cd79aa4-mokama-v1` (status `active`). Never create, switch, rename, force-push
+  or merge. Never modify `main`. One eventual PR against `main`; no merge.
+- Merged base: `7811319b588e34986480462e634f20cb82050b54` (`main`).
+
+## Checkpoints
+
+| Checkpoint | Meaning | Evidence |
+|---|---|---|
+| `a47f6bf` | Last **complete full gate** | Integration 1,065 + unit 672 = **1,737**; coverage **86.12%** (floor 85%); `GATE_EXIT=0`, `FINAL_EXIT=0`; migrations verified 0011→0012→0013 with downgrade and re-upgrade; **77** application tables; head `0013_ai_module`. Exact-head CI `52809664234` (py3.11 and py3.12 lint, types, tests, dependency audit, workflow syntax) success. |
+| `366caec` (current HEAD, pushed as part of this branch once synced) | Latest **targeted** evidence | Not full-gated. Targeted suites listed under "Executed evidence". |
+
+Earlier checkpoints: `c897222` (1,012 + 649 = 1,661; 85.97%; head `0012`; 73 tables); `7811319`/`1f8d39a` (998 + 626 = 1,624; 85.99%; head `0011`; 72 tables).
+
+## Migration chain and inventory
+
+- Linear chain: `… → 0011_safety_report_urgency → 0012_hourly_attendance_findings → 0013_ai_module` (head).
+- Application tables at `a47f6bf`: **77**. No migration was added in the commits listed here.
+- `0013_ai_module` creates `ai_price_versions`, `ai_budget_counters`, `ai_reservations`, `ai_attempts`, their immutability/overlap/CHECK guards, and runtime grants.
+
+## Approved owner decisions and source references
+
+- Attendance design (D-16-O amended, D-16-P, D-16-Q): `docs/DECISIONS.md`.
+- Attendance read authorization `disputes.manage` only (D-19-A): `docs/DECISIONS.md` (commit `47925d9`).
+- AI foundation (D-19): `docs/DECISIONS.md` (`42cdc3c`). Provider contract: `docs/ai/SARVAM_PROVIDER_CONTRACT.md` (`173c0af`).
+- Sarvam-105B introductory price expiry `2027-01-01T00:00:00+05:30` as an **internal MoKama boundary** (not a Sarvam-supplied timezone); ₹10 input, ₹0.25 cached, ₹25 output per 1M tokens.
+- Simulated test budget (not spend): monthly ₹2,000; STT ₹700; TTS ₹800; job parsing ₹300; dispute summaries ₹200. Actual authorized provider spend: **₹0**. `AI_ENABLED=false` by default.
+- Reconciliation route design (D-19-B, this checkpoint): see `docs/DECISIONS.md`. The evidence-kind taxonomy is an implementation proposal and needs owner confirmation (see Owner decisions).
+
+## Workstream status
+
+Labels: `IMPLEMENTED_VERIFIED`, `IMPLEMENTED_PARTIAL`, `IMPLEMENTED_UNVERIFIED`, `NOT_STARTED`, `BLOCKED`, `DEFERRED_BY_OWNER`.
+
+### Attendance (Part A)
+
+| Item | Status | Implementation | Executed evidence |
+|---|---|---|---|
+| Authenticated HTTP propose, approve, reject, reads | IMPLEMENTED_VERIFIED | `app/modules/work/attendance_router.py` (`f44f241`, `2f8602b`) | `tests/integration/test_work_attendance_http.py` (ASGI, real tokens, recent TOTP, maker≠checker, COI); passed at `366caec` targeted run |
+| Read-level authorization (support excluded) | IMPLEMENTED_VERIFIED | `attendance_router.py` `ReadPrincipal` = `disputes.manage` | `tests/integration/test_attendance_read_projections.py` (4 tests, `513b236`) |
+| Dispute binding refusal (`dispute_not_for_session`) | IMPLEMENTED_VERIFIED | `app/modules/work/attendance.py` (`propose_finding`) | `tests/integration/test_work_attendance_dispute_binding.py` (2 tests, `3a69bdc`); mapping row 17 PASS |
+| Revoke between authorization and transaction | IMPLEMENTED_VERIFIED | `_mutate` in-transaction `authorize(..., recent=True)` | `test_session_revoked_between_authorization_and_transaction_writes_nothing` (`test_work_attendance_http.py`) |
+| Stale TOTP at HTTP boundary | IMPLEMENTED_VERIFIED | `authorized(DISPUTES, recent=True)` | `test_work_attendance_http.py` (boundary tests) |
+| Attendance execution atomic with approval, zero findings on failure | IMPLEMENTED_UNVERIFIED | `attendance.py` | Existing gap-closure suites; not re-audited in this session |
+| ESCROW provider-confirmation scenarios A/B/C (40 000 / 10 000 guarantee / 50%) | IMPLEMENTED_VERIFIED | `attendance.py`, `payments/cancellation.py` | `tests/integration/test_work_attendance_escrow_evidence.py` (prior full gate) |
+| RECORD_ONLY conservation (`agreed = confirmed + balance + waived`) | IMPLEMENTED_VERIFIED | `attendance.py` | `tests/integration/test_work_attendance_record_only_conservation.py` (prior full gate) |
+| Approval provenance trigger | IMPLEMENTED_UNVERIFIED | `0012` `guard_attendance_finding_provenance` | Trigger exists; a dedicated provenance-binding test is not yet confirmed |
+| Restricted `mokama_app` lifecycle for propose and decide (mapping row 16) | NOT_STARTED | — | Only denied UPDATE/DELETE/INSERT are executed (`test_work_attendance_gap_closure.py`) |
+| Populated 0012 downgrade refusal (mapping row 18) | NOT_STARTED | `0012` downgrade guard | Fresh 0011→0012→0013 and guarded round-trip executed at `a47f6bf`; populated refusal not executed |
+
+Mapping: `docs/ATTENDANCE_EVIDENCE_MAPPING.md`. Row 17 is now PASS. Rows 16 and 18 remain PARTIAL until the two NOT_STARTED items are executed.
+
+### Phone masking (section 4)
+
+| Item | Status | Implementation | Executed evidence |
+|---|---|---|---|
+| Unprefixed and Indian-format mobile masking in free text | IMPLEMENTED_VERIFIED | `app/core/redaction.py` (`c48887e`) | `tests/unit/test_phone_masking_regression.py`, `test_redaction.py`, `test_log_masking.py` (64 passed at `366caec`) |
+| Structured money never masked | IMPLEMENTED_VERIFIED | Masker only rewrites strings in the logging processor and DB/Redis diagnostics | Regression `test_integer_money_fields_are_never_masked_by_the_log_redactor` (`366caec`) |
+| Known trade-off | — | A bare 10-digit number starting 6–9 in free text is masked, even if it is a paise value (₹6–10 crore). Recorded in `DECISIONS.md` (D-19-A). | — |
+
+### AI accounting (section 5)
+
+| Item | Status | Implementation | Executed evidence |
+|---|---|---|---|
+| Migration `0013_ai_module` and ORM parity | IMPLEMENTED_VERIFIED | `app/db/migrations/versions/0013_ai_module.py`, `app/db/models/ai.py` | `alembic check` clean; migration sequence verified at `a47f6bf` |
+| Price versions, expiry boundary, immutability | IMPLEMENTED_VERIFIED | `app/modules/ai/pricing.py`, `repository.py` | `test_ai_price_versions.py` (5), `test_ai_pricing.py` (46 unit) |
+| Database-authoritative budget admission (global and feature caps) | IMPLEMENTED_VERIFIED | `app/modules/ai/budget.py` (`reserve`), counters with CHECK | `test_ai_budget.py` (13 incl. intent test) |
+| Same-key replay with conflicting intent | IMPLEMENTED_VERIFIED | Fixed in `7b130c6`: replay recomputes the bound under the stored price version | `test_same_key_conflicting_bound_is_refused_not_silently_replayed` (failed before fix, passes after) |
+| Concurrent identical requests reserve once | IMPLEMENTED_VERIFIED | row locks via `lock_counters` | `tests/integration/test_ai_accounting_concurrency.py` (`6eb35d0`) |
+| Concurrent distinct requests cannot overspend a cap | IMPLEMENTED_VERIFIED | row locks | same file (8 concurrent, cap for 2) |
+| Concurrent reconciliation decides an UNKNOWN reservation once | IMPLEMENTED_VERIFIED | `reconcile_unknown` locks reservation | same file |
+| Concurrent price-version activation | NOT_STARTED | — | DB overlap trigger exists, race not tested |
+| Recovery racing provider submission | IMPLEMENTED_PARTIAL | `expire_inflight_attempt`, `record_unknown` | Sequential tests only (`test_ai_budget.py`) |
+| UNKNOWN as subset of reserved; never auto-released | IMPLEMENTED_VERIFIED | `_mark_unknown`, CHECK `unknown ≤ reserved` | `test_unknown_outcome_retains_reservation_and_is_never_auto_released` |
+| Usage above reservation becomes UNKNOWN, never clamped | IMPLEMENTED_VERIFIED | `record_success` | `test_usage_above_reservation_is_unknown_not_silently_absorbed` |
+| Month rollover (IST) | IMPLEMENTED_VERIFIED | `ist_month_key` | `test_ist_period_boundary_selects_the_correct_counter` |
+| Reconciliation route | IMPLEMENTED_VERIFIED (targeted) | `app/modules/ai/reconciliation.py`, `app/modules/ai/router.py` (`9045cf0`); permission `ai.reconcile` in `app/modules/admin_auth/permissions.py` (super_admin only) | `tests/integration/test_ai_reconciliation_http.py` (11 ASGI tests: super_admin commit and release, replay, key conflict, evidence-kind mismatch, missing amount, role refusal, stale and missing TOTP, revocation race, AI-disabled). Route matrix updated in `test_admin_security.py` (`ai-accounting` section). |
+| Restricted-role grants for accounting operations (5C) | IMPLEMENTED_UNVERIFIED | grants in `0013` | No restricted `mokama_app` test for the AI tables yet |
+| `AI_UNAVAILABLE` error code and HTTP 503 | IMPLEMENTED_VERIFIED | `AIUnavailableError` in `budget.py` | Used by fail-closed tests |
+| `AI_UNAVAILABLE` localized text (en, hi, or) | BLOCKED (Odia) | `app/core/messages/*.json` | `ai.unavailable` is absent from all three catalogues. The key-parity test forbids adding it to only some. Odia text must be owner-supplied; it will not be machine-translated. |
+| Global and feature kill switches | IMPLEMENTED_VERIFIED | `app/modules/ai/gate.py`, `app/core/config.py` (`AI_ENABLED=false`) | `test_ai_gate_privacy.py` (unit), `test_ai_job_parse.py::test_disabled_feature_never_reaches_the_provider` |
+| Reconciliation not blocked by kill switches | IMPLEMENTED_VERIFIED | route calls no provider | `test_unknown_reservation_reconciles_with_ai_disabled` |
+| Pre-model sanitiser | IMPLEMENTED_VERIFIED | `app/modules/ai/privacy.py` | `test_ai_gate_privacy.py`, `test_phone_number_is_masked_before_the_model_sees_it` |
+| Strict typed output parser (no repair) | IMPLEMENTED_VERIFIED | `app/modules/ai/outputs.py` | `test_invalid_model_output_is_rejected_not_repaired_and_still_charged` |
+| Fake-provider job-parse draft (no job created) | IMPLEMENTED_VERIFIED | `app/modules/ai/job_parse.py`, `providers.py` | `test_ai_job_parse.py` (9) |
+
+### Not started (privacy, providers, features)
+
+NOT_STARTED: consent and withdrawal; redaction and retention enforcement; audio validation and deletion; real Sarvam HTTP adapters with mocked transports; authenticated AI feature routes; STT (Saaras v4); TTS (Bulbul v3); dispute assistance; duplicate detection; feedback and evaluation; admin usage and cost reporting (Prompt 18 `GET /admin/ai/usage` exists, but Prompt 19 cost reporting does not); the 40-case acceptance inventory; final documentation.
+
+## Existing implementation vs evidence
+
+- **Existing implementation** — in the repository, including commits made before this session.
+- **Executed targeted evidence** — tests run and passing at the stated commit (not a full gate).
+- **Complete full-gate evidence** — `make ci-tests` plus docs, Docker, workflow, lockfiles, audits and migrations on one committed tree. Only `a47f6bf` qualifies.
+- **Exact-head GitHub CI evidence** — only `52809664234` on `a47f6bf`.
+- **Live-provider certification** — none. No live inference, no live ESCROW, provider spend ₹0.
+
+## Targeted evidence since `a47f6bf` (this session)
+
+- `tests/integration/test_attendance_read_projections.py`: 4 passed.
+- `tests/integration/test_work_attendance_dispute_binding.py`: 2 passed.
+- `tests/integration/test_ai_accounting_concurrency.py` and `test_ai_budget.py`: 16 passed (before the route was added).
+- `tests/integration/test_ai_reconciliation_http.py`: 11 passed.
+- `tests/integration/test_admin_security.py::test_every_protected_route_checks_current_permission`: passed after the `ai-accounting` matrix update.
+- Broader run (admin security, permissions, AI suites, attendance HTTP): 129 passed, 1 failure (the route-matrix case above), fixed and re-run.
+- `tests/unit/test_phone_masking_regression.py`, `test_redaction.py`, `test_log_masking.py`: 64 passed.
+- `ruff check app tests`, `ruff format --check`: clean. `mypy` clean on the touched AI modules (the 12 errors reported by `mypy app/main.py` are in `app/modules/payments/funding.py` and pre-exist at HEAD).
+
+## Remaining acceptance gaps
+
+1. Attendance mapping rows 16 (restricted `mokama_app` lifecycle) and 18 (populated 0012 downgrade refusal).
+2. Approval provenance trigger: a dedicated binding test.
+3. Concurrent price-version activation; recovery racing provider submission beyond sequential tests.
+4. Restricted-role grant evidence for AI accounting tables (5C).
+5. `AI_UNAVAILABLE` localized text (blocked, see Owner decisions).
+6. All NOT_STARTED workstreams in the section above.
+7. Full gate on the final tree; exact-head CI on py3.11 and py3.12 for the final head.
+
+## Genuine unresolved owner decisions
+
+1. **Odia copy for `ai.unavailable`.** Provide native-authored Odia text. Hindi and English can be drafted, but the parity test requires all three together, so the key stays blocked until Odia is supplied.
+2. **Evidence-kind taxonomy for reconciliation.** The route accepts `PROVIDER_BILLING_RECORD` (commit) and `PROVEN_NOT_BILLED` (release). These kinds are an implementation proposal. Confirm them, or supply the authoritative evidence kinds.
+
+## Next implementation task
+
+1. Execute attendance rows 16 and 18: a restricted `mokama_app` propose-and-decide run, and a populated 0012 downgrade refusal in an isolated scratch database.
+2. Add the approval-provenance binding test.
+3. Add restricted-role AI accounting tests (5C).
+4. Continue with the privacy and provider workstreams in priority order, starting with consent and withdrawal.
+
+## Prohibited actions (standing)
+
+- No force-push, no merge, no change to `main`, no branch creation or switching, no Prompt 20 or later.
+- No live inference, no paid provider traffic, no live ESCROW, `AI_ENABLED=false` by default.
+- No machine-translated or AI-generated native Odia copy or examples.
+- No new financial migration or monetary recovery mechanism without an approved smallest-design proposal.
+- No `FLUSHDB` or `FLUSHALL`; no sleeps, xfail, skips, retries or assertion weakening to pass gates; no CI timeout increases.
+- Do not run a full historical baseline; use targeted gates during implementation and one chained gate on the final committed tree.
+- Do not reveal the assistant's underlying model or provider.
