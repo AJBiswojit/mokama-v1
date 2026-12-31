@@ -1,3 +1,4 @@
+# ruff: noqa: F811  (pytest fixture parameters shadow the imported fixture by design)
 """Prompt 19 §3: request identity for AI admission, against real PostgreSQL.
 
 These tests call the service directly, so no HTTP idempotency layer is involved. The durable
@@ -23,6 +24,8 @@ from app.modules.ai.pricing import IST, sarvam_105b_intro_versions
 from app.modules.ai.providers import FakeLLMProvider, LLMResult, LLMUsage
 from sqlalchemy import select
 
+from tests.integration.ai_consent_support import grant_ai, quota_redis  # noqa: F401
+
 pytestmark = pytest.mark.integration
 
 NOW = dt.datetime(2026, 12, 29, 10, 0, tzinfo=IST)
@@ -41,13 +44,41 @@ async def _prices(sessionmaker: Any) -> None:
             await repository.insert_price_version(uow.session, version)
 
 
+async def _accounts(sessionmaker: Any) -> None:
+    """Two active adult accounts with the fixed identifiers used below (consent needs real rows)."""
+    from app.core.uow import UnitOfWork as _Uow
+    from app.db.models.identity import User
+
+    async with _Uow(sessionmaker) as uow:
+        for index, account in enumerate((ACCOUNT, OTHER), start=1):
+            uow.session.raw.add(
+                User(
+                    id=account,
+                    phone_e164=f"+919800000{index:03d}",
+                    phone_verified_at=NOW,
+                    language="en",
+                    status="active",
+                    adult_eligibility_status="self_declared",
+                )
+            )
+        await uow.session.flush()
+
+
 async def _reservations(sessionmaker: Any) -> list[AIReservation]:
     async with UnitOfWork(sessionmaker) as uow:
         rows = (await uow.session.raw.execute(select(AIReservation))).scalars().all()
     return list(rows)
 
 
-async def _run(sessionmaker: Any, provider: Any, *, account: uuid.UUID, key: str, text: str) -> Any:
+async def _run(
+    sessionmaker: Any,
+    provider: Any,
+    *,
+    account: uuid.UUID,
+    key: str,
+    text: str,
+    quota: Any,
+) -> Any:
     try:
         return await parse_job_text(
             sessionmaker,
@@ -57,18 +88,25 @@ async def _run(sessionmaker: Any, provider: Any, *, account: uuid.UUID, key: str
             text=text,
             key=key,
             now=NOW,
+            quota_client=quota,
         )
     except Exception as exc:  # returned so gather() keeps each branch's outcome
         return exc
 
 
 async def test_identical_replay_reserves_and_submits_once_without_http(
-    sessionmaker: Any, truncate_tables: None
+    sessionmaker: Any, truncate_tables: None, quota_redis: Any
 ) -> None:
     await _prices(sessionmaker)
+    await _accounts(sessionmaker)
+    await grant_ai(sessionmaker, account=ACCOUNT, now=NOW)
     provider = FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE))
-    first = await _run(sessionmaker, provider, account=ACCOUNT, key="svc-replay", text=TEXT)
-    second = await _run(sessionmaker, provider, account=ACCOUNT, key="svc-replay", text=TEXT)
+    first = await _run(
+        sessionmaker, provider, quota=quota_redis, account=ACCOUNT, key="svc-replay", text=TEXT
+    )
+    second = await _run(
+        sessionmaker, provider, quota=quota_redis, account=ACCOUNT, key="svc-replay", text=TEXT
+    )
     assert first.status == "draft"
     assert second.status == "manual_fallback"
     assert second.reason == "replay_not_resubmitted"
@@ -78,13 +116,22 @@ async def test_identical_replay_reserves_and_submits_once_without_http(
 
 
 async def test_concurrent_same_key_conflicting_requests_submit_at_most_once(
-    sessionmaker: Any, truncate_tables: None
+    sessionmaker: Any, truncate_tables: None, quota_redis: Any
 ) -> None:
     await _prices(sessionmaker)
+    await _accounts(sessionmaker)
+    await grant_ai(sessionmaker, account=ACCOUNT, now=NOW)
     provider = FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE))
     outcomes = await asyncio.gather(
-        _run(sessionmaker, provider, account=ACCOUNT, key="svc-race", text=TEXT),
-        _run(sessionmaker, provider, account=ACCOUNT, key="svc-race", text=OTHER_TEXT),
+        _run(sessionmaker, provider, quota=quota_redis, account=ACCOUNT, key="svc-race", text=TEXT),
+        _run(
+            sessionmaker,
+            provider,
+            quota=quota_redis,
+            account=ACCOUNT,
+            key="svc-race",
+            text=OTHER_TEXT,
+        ),
     )
     conflicts = [o for o in outcomes if isinstance(o, Conflict)]
     drafts = [o for o in outcomes if not isinstance(o, BaseException) and o.status == "draft"]
@@ -96,12 +143,16 @@ async def test_concurrent_same_key_conflicting_requests_submit_at_most_once(
 
 
 async def test_different_content_with_identical_estimated_cost_is_not_bound_together(
-    sessionmaker: Any, truncate_tables: None
+    sessionmaker: Any, truncate_tables: None, quota_redis: Any
 ) -> None:
     """Same account, key, feature, provider, model, attempts and length-based bound."""
     await _prices(sessionmaker)
+    await _accounts(sessionmaker)
+    await grant_ai(sessionmaker, account=ACCOUNT, now=NOW)
     provider = FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE))
-    await _run(sessionmaker, provider, account=ACCOUNT, key="svc-cost", text=TEXT)
+    await _run(
+        sessionmaker, provider, quota=quota_redis, account=ACCOUNT, key="svc-cost", text=TEXT
+    )
     with pytest.raises(Conflict) as info:
         await parse_job_text(
             sessionmaker,
@@ -111,18 +162,26 @@ async def test_different_content_with_identical_estimated_cost_is_not_bound_toge
             text=OTHER_TEXT,
             key="svc-cost",
             now=NOW,
+            quota_client=quota_redis,
         )
     assert info.value.details["reason"] == "reservation_key_reused"
     assert len(provider.calls) == 1
 
 
 async def test_same_raw_key_for_another_account_is_a_separate_reservation(
-    sessionmaker: Any, truncate_tables: None
+    sessionmaker: Any, truncate_tables: None, quota_redis: Any
 ) -> None:
     await _prices(sessionmaker)
+    await _accounts(sessionmaker)
+    await grant_ai(sessionmaker, account=ACCOUNT, now=NOW)
+    await grant_ai(sessionmaker, account=OTHER, now=NOW)
     provider = FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE))
-    mine = await _run(sessionmaker, provider, account=ACCOUNT, key="svc-shared", text=TEXT)
-    theirs = await _run(sessionmaker, provider, account=OTHER, key="svc-shared", text=TEXT)
+    mine = await _run(
+        sessionmaker, provider, quota=quota_redis, account=ACCOUNT, key="svc-shared", text=TEXT
+    )
+    theirs = await _run(
+        sessionmaker, provider, quota=quota_redis, account=OTHER, key="svc-shared", text=TEXT
+    )
     assert mine.status == "draft" and theirs.status == "draft"
     assert len(provider.calls) == 2
     keys = {row.reservation_key for row in await _reservations(sessionmaker)}
@@ -132,11 +191,15 @@ async def test_same_raw_key_for_another_account_is_a_separate_reservation(
 
 
 async def test_stored_intent_is_the_normalised_request_digest(
-    sessionmaker: Any, truncate_tables: None
+    sessionmaker: Any, truncate_tables: None, quota_redis: Any
 ) -> None:
     await _prices(sessionmaker)
+    await _accounts(sessionmaker)
+    await grant_ai(sessionmaker, account=ACCOUNT, now=NOW)
     provider = FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE))
-    await _run(sessionmaker, provider, account=ACCOUNT, key="svc-intent", text=TEXT)
+    await _run(
+        sessionmaker, provider, quota=quota_redis, account=ACCOUNT, key="svc-intent", text=TEXT
+    )
     (row,) = await _reservations(sessionmaker)
     expected = intent_fingerprint(
         feature="job_parse",
