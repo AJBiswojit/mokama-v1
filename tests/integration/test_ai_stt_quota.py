@@ -102,7 +102,7 @@ async def test_out_of_range_seconds_are_a_programming_error_not_a_charge(quota_r
     with pytest.raises(ValueError):
         await _charge(quota_redis, account, 31)
     with pytest.raises(ValueError):
-        await _charge(quota_redis, account, True)  # type: ignore[arg-type]
+        await _charge(quota_redis, account, True)
 
 
 async def test_replay_of_the_same_operation_charges_nothing(quota_redis: Any) -> None:

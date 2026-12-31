@@ -22,12 +22,17 @@ from typing import Any
 import httpx
 import pytest
 from app.core.clock import FrozenClock
-from app.core.errors import AppError, Conflict, ValidationFailed
-from app.core.uow import ExternalCallInTransaction, UnitOfWork, in_transaction
+from app.core.errors import AppError, Conflict, ExternalCallInTransaction, ValidationFailed
+from app.core.uow import UnitOfWork, in_transaction
 from app.modules.ai import budget, consent, quota, repository
 from app.modules.ai.budget import AIUnavailableError
 from app.modules.ai.gate import AIGate
-from app.modules.ai.pricing import IST, Feature, sarvam_saaras_v4_stt_versions
+from app.modules.ai.pricing import (
+    FEATURE_BUDGET_MICRO_INR,
+    IST,
+    Feature,
+    sarvam_saaras_v4_stt_versions,
+)
 from app.modules.ai.quota import AIRateLimitedError
 from app.modules.ai.sarvam.contract import STT_MAX_RESPONSE_BYTES, AppLocale
 from app.modules.ai.sarvam.provider import SarvamSpeechProvider
@@ -611,7 +616,7 @@ async def test_i_budget_exhaustion_refuses_before_quota_is_spent(
             uow.session,
             PERIOD,
             ["stt"],
-            committed=budget.FEATURE_BUDGET_MICRO_INR[Feature.STT] - 1,
+            committed=FEATURE_BUDGET_MICRO_INR[Feature.STT] - 1,
             now=NOW,
         )
     script = Script(lambda _r: _ok())

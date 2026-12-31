@@ -19,8 +19,8 @@ from typing import Any
 import httpx
 import pytest
 from app.core.clock import FrozenClock
-from app.core.errors import AppError
-from app.core.uow import ExternalCallInTransaction, UnitOfWork, in_transaction
+from app.core.errors import AppError, ExternalCallInTransaction
+from app.core.uow import UnitOfWork, in_transaction
 from app.modules.ai import consent, repository
 from app.modules.ai.budget import AIUnavailableError
 from app.modules.ai.circuit import _epoch_ms

@@ -20,7 +20,7 @@ async def _chunks(data: bytes, size: int = 4096) -> AsyncIterator[bytes]:
 
 
 def _reason(error: ValidationFailed) -> str:
-    return error.details["errors"][0]["reason"]
+    return str(error.details["errors"][0]["reason"])
 
 
 async def _read(body: bytes, content_type: str) -> Any:
