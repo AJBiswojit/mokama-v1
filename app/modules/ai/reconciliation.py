@@ -121,6 +121,11 @@ async def reconcile(
         raise _invalid("evidence_ref", "must_be_opaque_identifier")
     if not reason.strip():
         raise _invalid("reason", "required")
+    # Malformed amounts are rejected before any authority check, as the original rules did.
+    if decision == "committed" and actual_micro_inr is None:
+        raise _invalid("actual", "required")
+    if decision == "released" and actual_micro_inr is not None:
+        raise _invalid("actual", "must_be_absent")
 
     reservation = await repository.reservation_for_update(session, reservation_id)
     if reservation.state != "unknown":
@@ -174,43 +179,12 @@ async def reconcile(
             "replayed": False,
         }
 
-    before = {
-        "state": "unknown",
-        "reserved_micro_inr": reserved,
-        "price_version_id": str(reservation.price_version_id),
-        "counters": await _counters(session, reservation),
-    }
-    result = await budget.reconcile_unknown(
-        session,
-        reservation_id=reservation_id,
-        decision=decision,
-        actual_micro_inr=actual_micro_inr,
-        now=now,
+    # Economic decisions (commit within the reservation, or release) need an independent checker.
+    # This single-actor path never moves money: the approved two-person path is
+    # ``discrepancy.decide``, which settles through ``_settle``. Refusal happens before any write.
+    raise Conflict(
+        details={"reason": "two_person_approval_required", "state": "unknown"},
     )
-    if decision == "committed":
-        effect = {"committed_micro_inr": int(actual_micro_inr or 0), "released_micro_inr": 0}
-    else:
-        effect = {"committed_micro_inr": 0, "released_micro_inr": reserved}
-    admin_audit(
-        session,
-        actor=actor,
-        action=DECISION_ACTION,
-        entity="ai_reservation",
-        target=reservation_id,
-        now=now,
-        reason=reason.strip(),
-        before=before,
-        after={
-            "state": result["state"],
-            "decision": decision,
-            "evidence_kind": evidence_kind,
-            "evidence_ref": evidence_ref,
-            "actual_micro_inr": actual_micro_inr,
-            "financial_effect": effect,
-            "counters": await _counters(session, reservation),
-        },
-    )
-    return {"reservation_id": result["reservation_id"], "state": result["state"], "replayed": False}
 
 
 async def open_discrepancies(session: TransactionSession) -> list[dict[str, Any]]:

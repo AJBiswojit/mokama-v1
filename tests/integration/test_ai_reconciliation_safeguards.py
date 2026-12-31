@@ -62,44 +62,28 @@ async def _reservation(sessionmaker: Any, reservation_id: uuid.UUID) -> AIReserv
         return row
 
 
-async def test_identical_decision_replay_is_inert_and_conflicting_replay_is_refused(
+async def test_single_actor_commit_is_refused_and_writes_nothing(
     sessionmaker: Any, truncate_tables: None
 ) -> None:
+    """Superseded: a single admin can no longer commit exposure. Refusal is before any write."""
     rid = await _unknown_reservation(sessionmaker)
-    first = await _decide(sessionmaker, rid)
-    assert first["state"] == "committed" and first["replayed"] is False
-    counter_after_first = await _counter(sessionmaker, budget.GLOBAL)
+    before = await _counter(sessionmaker, budget.GLOBAL)
+    with pytest.raises(Conflict) as info:
+        await _decide(sessionmaker, rid)
+    assert info.value.details["reason"] == "two_person_approval_required"
+    assert (await _reservation(sessionmaker, rid)).state == "unknown"
+    assert await _counter(sessionmaker, budget.GLOBAL) == before
+    assert await _audit(sessionmaker, reconciliation.DECISION_ACTION) == 0
 
-    again = await _decide(sessionmaker, rid)
-    assert again["replayed"] is True
-    assert await _audit(sessionmaker, reconciliation.DECISION_ACTION) == 1
-    assert await _counter(sessionmaker, budget.GLOBAL) == counter_after_first
 
+async def test_single_actor_commit_writes_no_decision_audit(
+    sessionmaker: Any, truncate_tables: None
+) -> None:
+    """Superseded provenance test: economic decisions are audited only on the approved path."""
+    rid = await _unknown_reservation(sessionmaker)
     with pytest.raises(Conflict):
-        await _decide(
-            sessionmaker, rid, decision="released", evidence_kind=NOT_BILLED, actual_micro_inr=None
-        )
-    assert (await _reservation(sessionmaker, rid)).state == "committed"
-    assert await _audit(sessionmaker, reconciliation.DECISION_ACTION) == 1
-
-
-async def test_decision_audit_carries_before_and_after_provenance(
-    sessionmaker: Any, truncate_tables: None
-) -> None:
-    rid = await _unknown_reservation(sessionmaker)
-    await _decide(sessionmaker, rid, actual_micro_inr=5_000)
-    async with UnitOfWork(sessionmaker) as uow:
-        row = (
-            await uow.session.raw.execute(
-                select(AuditLog).where(AuditLog.action == reconciliation.DECISION_ACTION)
-            )
-        ).scalar_one()
-    assert row.actor_id == ADMIN
-    assert row.reason == "billing record reviewed"
-    assert row.before["state"] == "unknown" and row.before["reserved_micro_inr"] > 0
-    assert row.after["state"] == "committed"
-    assert row.after["financial_effect"] == {"committed_micro_inr": 5_000, "released_micro_inr": 0}
-    assert row.after["counters"]["global"]["unknown"] == 0
+        await _decide(sessionmaker, rid, actual_micro_inr=5_000)
+    assert await _audit(sessionmaker, reconciliation.DECISION_ACTION) == 0
 
 
 async def test_authoritative_charge_above_reservation_is_preserved_not_clamped(
@@ -154,28 +138,22 @@ async def test_evidence_must_match_decision_and_be_opaque(
     assert await _audit(sessionmaker, reconciliation.DECISION_ACTION) == 0
 
 
-async def test_proven_not_billed_release_is_credited_once_and_replay_is_inert(
+async def test_single_actor_release_is_refused_and_writes_nothing(
     sessionmaker: Any, truncate_tables: None
 ) -> None:
+    """Superseded: uncertain exposure is never released by one administrator on opaque evidence."""
     rid = await _unknown_reservation(sessionmaker)
-    released = await _decide(
-        sessionmaker,
-        rid,
-        decision="released",
-        evidence_kind=NOT_BILLED,
-        evidence_ref="no-charge-0001",
-        actual_micro_inr=None,
-    )
-    assert released["state"] == "released"
-    counter = await _counter(sessionmaker, budget.GLOBAL)
-    again = await _decide(
-        sessionmaker,
-        rid,
-        decision="released",
-        evidence_kind=NOT_BILLED,
-        evidence_ref="no-charge-0001",
-        actual_micro_inr=None,
-    )
-    assert again["replayed"] is True
-    assert await _counter(sessionmaker, budget.GLOBAL) == counter
-    assert await _audit(sessionmaker, reconciliation.DECISION_ACTION) == 1
+    before = await _counter(sessionmaker, budget.GLOBAL)
+    with pytest.raises(Conflict) as info:
+        await _decide(
+            sessionmaker,
+            rid,
+            decision="released",
+            evidence_kind=NOT_BILLED,
+            evidence_ref="no-charge-0001",
+            actual_micro_inr=None,
+        )
+    assert info.value.details["reason"] == "two_person_approval_required"
+    assert (await _reservation(sessionmaker, rid)).state == "unknown"
+    assert await _counter(sessionmaker, budget.GLOBAL) == before
+    assert await _audit(sessionmaker, reconciliation.DECISION_ACTION) == 0

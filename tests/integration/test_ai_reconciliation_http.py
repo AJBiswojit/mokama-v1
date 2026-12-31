@@ -84,7 +84,11 @@ async def _setup(env: Any) -> tuple[Any, Any, uuid.UUID]:
     return client, e, reservation_id
 
 
-async def test_super_admin_commits_unknown_with_billing_evidence(env: Any) -> None:
+async def test_super_admin_alone_cannot_commit_unknown_exposure(env: Any) -> None:
+    """Superseded: a single super_admin can no longer commit uncertain exposure on opaque evidence.
+
+    The approved path is the two-person discrepancy route. Refusal is before any write.
+    """
     client, e, reservation_id = await _setup(env)
     admin = await e.admin("super_admin")
     headers = await e.headers(admin, recent_at=e.clock.now())
@@ -93,18 +97,18 @@ async def test_super_admin_commits_unknown_with_billing_evidence(env: Any) -> No
         headers={**headers, "Idempotency-Key": "reconcile-commit-0001"},
         json=_body(),
     )
-    assert response.status_code == 200, response.text
-    assert response.json() == {"reservation_id": str(reservation_id), "state": "committed"}
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["details"]["reason"] == "two_person_approval_required"
     assert response.headers["cache-control"] == "no-store"
-    assert await _state(e.sessionmaker, reservation_id) == {"state": "committed", "actual": 9_000}
+    assert await _state(e.sessionmaker, reservation_id) == {"state": "unknown", "actual": None}
     counter = await _counter(e.sessionmaker, "global")
-    assert counter["unknown"] == 0
-    assert counter["reserved"] == 0
-    assert counter["committed"] == 9_000
-    assert await _audit_count(e.sessionmaker) == 1
+    assert counter["committed"] == 0
+    assert counter["unknown"] == PER_ATTEMPT
+    assert await _audit_count(e.sessionmaker) == 0
 
 
-async def test_identical_replay_is_idempotent_and_writes_once(env: Any) -> None:
+async def test_refused_replay_stays_refused_and_writes_nothing(env: Any) -> None:
+    """Superseded replay test: a refused decision replays as the same refusal, never as a commit."""
     client, e, reservation_id = await _setup(env)
     admin = await e.admin("super_admin")
     headers = {
@@ -113,13 +117,13 @@ async def test_identical_replay_is_idempotent_and_writes_once(env: Any) -> None:
     }
     first = await client.post(ROUTE.format(reservation_id), headers=headers, json=_body())
     second = await client.post(ROUTE.format(reservation_id), headers=headers, json=_body())
-    assert first.status_code == second.status_code == 200
-    assert first.json() == second.json()
-    assert await _audit_count(e.sessionmaker) == 1
-    assert (await _counter(e.sessionmaker, "global"))["committed"] == 9_000
+    assert first.status_code == second.status_code == 409
+    assert await _audit_count(e.sessionmaker) == 0
+    assert (await _counter(e.sessionmaker, "global"))["committed"] == 0
 
 
 async def test_same_key_with_different_decision_is_refused(env: Any) -> None:
+    """A reused key with a different body is refused; both calls refuse and nothing is written."""
     client, e, reservation_id = await _setup(env)
     admin = await e.admin("super_admin")
     headers = {
@@ -127,15 +131,15 @@ async def test_same_key_with_different_decision_is_refused(env: Any) -> None:
         "Idempotency-Key": "reconcile-conflict-0001",
     }
     first = await client.post(ROUTE.format(reservation_id), headers=headers, json=_body())
-    assert first.status_code == 200
+    assert first.status_code == 409, first.text
     other = await client.post(
         ROUTE.format(reservation_id),
         headers=headers,
         json=_body(decision="released", evidence_kind="PROVEN_NOT_BILLED", actual_micro_inr=None),
     )
     assert other.status_code == 409, other.text
-    assert other.json()["error"]["code"] == "IDEMPOTENCY_KEY_REUSED"
-    assert await _state(e.sessionmaker, reservation_id) == {"state": "committed", "actual": 9_000}
+    assert await _state(e.sessionmaker, reservation_id) == {"state": "unknown", "actual": None}
+    assert await _audit_count(e.sessionmaker) == 0
 
 
 async def test_released_requires_proven_not_billed_and_no_amount(env: Any) -> None:
@@ -174,7 +178,8 @@ async def test_committed_without_billing_amount_is_refused(env: Any) -> None:
     assert await _state(e.sessionmaker, reservation_id) == {"state": "unknown", "actual": None}
 
 
-async def test_released_when_provably_not_billed_releases_capacity_once(env: Any) -> None:
+async def test_single_admin_cannot_release_capacity_on_opaque_evidence(env: Any) -> None:
+    """Superseded: one administrator cannot release capacity. Non-billing uses the approval path."""
     client, e, reservation_id = await _setup(env)
     admin = await e.admin("super_admin")
     headers = {
@@ -186,12 +191,14 @@ async def test_released_when_provably_not_billed_releases_capacity_once(env: Any
         headers=headers,
         json=_body(decision="released", evidence_kind="PROVEN_NOT_BILLED", actual_micro_inr=None),
     )
-    assert response.status_code == 200, response.text
-    assert response.json()["state"] == "released"
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["details"]["reason"] == "two_person_approval_required"
+    assert await _state(e.sessionmaker, reservation_id) == {"state": "unknown", "actual": None}
     counter = await _counter(e.sessionmaker, "global")
-    assert counter["unknown"] == 0
-    assert counter["reserved"] == 0
+    assert counter["unknown"] == PER_ATTEMPT
+    assert counter["reserved"] == PER_ATTEMPT
     assert counter["committed"] == 0
+    assert await _audit_count(e.sessionmaker) == 0
 
 
 @pytest.mark.parametrize("role", ["moderator", "support"])
@@ -263,8 +270,9 @@ async def test_revoked_between_authorization_and_transaction_writes_nothing(
     assert await _audit_count(e.sessionmaker) == 0
 
 
-async def test_unknown_reservation_reconciles_with_ai_disabled(env: Any) -> None:
-    """Accounting must not be stranded by a kill switch: this route never calls a provider."""
+async def test_refusal_with_ai_disabled_still_writes_nothing(env: Any) -> None:
+    """Superseded: the kill switch never gates accounting. With AI disabled the single-admin path
+    is still refused, and the approved path (test_ai_discrepancy_http) remains available."""
     client, e, reservation_id = await _setup(env)
     assert e.settings.ai_enabled is False
     admin = await e.admin("super_admin")
@@ -274,4 +282,5 @@ async def test_unknown_reservation_reconciles_with_ai_disabled(env: Any) -> None
         headers={**headers, "Idempotency-Key": "reconcile-disabled-0001"},
         json=_body(),
     )
-    assert response.status_code == 200, response.text
+    assert response.status_code == 409, response.text
+    assert await _state(e.sessionmaker, reservation_id) == {"state": "unknown", "actual": None}
