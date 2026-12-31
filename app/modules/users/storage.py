@@ -283,9 +283,14 @@ class S3Storage:
             raise
 
     async def delete_final(self, key: str) -> None:
-        """Delete one final object. Idempotent: S3 reports success for an absent key."""
+        """Delete one final object. Idempotent: S3 reports success for an absent key.
+
+        Only a ``final/`` key with the random 64-hex basename that the local backend also requires
+        is accepted, so a malformed key can never name any other object in the bucket.
+        """
         assert_no_active_transaction("s3 deletion")
-        if not key.startswith("final/"):
+        category, _, name = key.partition("/")
+        if category != "final" or len(name) != 64 or any(c not in "0123456789abcdef" for c in name):
             raise ValidationFailed(details={"reason": "invalid_storage_identity"})
 
         def remove() -> None:
