@@ -4,17 +4,15 @@
 > tracker), then this file, then `git status` and `git log` on `arena/0cd79aa4-mokama-v1`. The repository
 > is the source of truth. Update the tracker at every substantive checkpoint.
 
-## Current task — Prompt 19B (async Sarvam job-parse integration, in progress)
+## Current task — Prompt 19 Batch 19C-1 closure (authenticated STT)
 
-- Owner decision D-19-H approves Sarvam V2 (`POST /v2/chat/completions`, `sarvam-105b`). Reasoning is
-  JSON `null`. Output ceilings 512 and 768. No automatic V1 fallback.
-- The job-parse route runs through an async provider behind `app.state.llm_provider`. The production
-  Sarvam adapter and the fake implement one protocol. With no configuration the route fails closed.
-- Evidence: adapter 18 tests; service integration 13; authenticated HTTP 9; full AI and Sarvam
-  regression 371 passed. Details and gaps: `docs/PROMPT_19_IMPLEMENTATION_STATUS.md`, section "Batch 19B".
-- Not started: authenticated STT, TTS and the voice draft flow. WebM and M4A need a dependency proposal and
-  approval first. Batch 19A closure items A–F are not re-run in this session. `make check` and `make ci-tests`
-  have not been run on the final tree.
+- Tracker: `docs/PROMPT_19_IMPLEMENTATION_STATUS.md`, section "Batch 19C-1 closure record". Verdict and evidence are recorded there with exact node IDs.
+- Branch `arena/0cd79aa4-mokama-v1`. Scope closed: D-19-J price review and staleness (approved), price lifecycle A to H, operator refusals for `scripts/provision_ai_price.py`, the `mokama_app` restricted-runtime evidence, and the authenticated ASGI stale-lease scenario.
+- Defect fixed during closure: consent rows are now stamped with `clock_timestamp()` under the account lock, so the latest consent row is the last committed one (`app/modules/ai/consent.py`). Stale-lease defect fixed: a superseded STT owner cannot start a retry or release a newer lease (`app/modules/ai/speech.py`, `app/modules/ai/quota.py`).
+- Gates on the final tree: regression selection passing (see the tracker for the count and exit code); `make check VENV=/tmp/lockvenv` exit 0; `make docs-check` passing; migration drill passing on `mokama_migrations_test`.
+- Not done, and not a blocker for 19C-2: the deferred list in the tracker (19A and 19B residuals, `budget.reconcile_unknown` database-level guard, repository-wide `make ci-tests`, exact-head CI on py3.11 and py3.12, the final PR, live Sarvam certification).
+- Not started: TTS (19C-2) and the voice draft flow (19C-3). WebM and M4A need a dependency proposal and approval before any work on them.
+- Local tooling notes: load `eval "$(bash scripts/sandbox_services.sh env)"` before DB-backed tests. Run `make check` with `VENV=/tmp/lockvenv` for the locked environment. `mokama_migrations_test` must exist before `/tmp/m19_drill.py` runs.
 
 ## Current task — Prompt 19 (AI module and attendance closure, in progress)
 

@@ -3217,14 +3217,17 @@ Owner-approved policy for Prompt 19 Batch 19C-1 and the later AI batches. Limits
 - **AI feedback:** 60 per account per rolling hour.
 - **Monetary budgets** are database-authoritative: global ₹2,000; STT ₹700; TTS ₹800; job parsing ₹300; dispute summaries ₹200. There is no per-account rupee budget. Actual authorised provider expenditure is ₹0 during this batch.
 
-## D-19-J — STT price lifecycle, review and stale-price policy (2026-12-29)
+## D-19-J — STT price lifecycle, review and stale-price policy (owner-approved, 2026-12-29)
 
-- The approved STT rate is ₹0.49 per minute, pay-as-you-go, billed per second, from the official Sarvam pricing page. Verified-on date and source URL are recorded on each version. No expiry is invented: the provider has not published one.
+- The approved STT rate is ₹0.49 per minute, pay-as-you-go, billed per second, from the official Sarvam pricing page. Verified-on date and source URL are recorded on each version. No expiry is invented: the provider has not published one. No 2027 replacement pricing is invented.
 - Conservative internal rounding: `ceil(billed_seconds × 490000 / 60)` micro-INR. This is a MoKama policy. It is not a provider billing rule.
-- The LLM introductory expiry (`2027-01-01T00:00:00+05:30`, exclusive) does not apply to speech.
-- **Provisioning:** the only write path is `app/modules/ai/price_provisioning.py`, run through `scripts/provision_ai_price.py`. It requires the owner database URL, an interactive terminal and a typed confirmation. It is dry-run by default. A `verified_on` later than the current IST date is refused. The same version is reported as unchanged. A different version for the same start is refused. Overlaps are refused by the database trigger. Each new row writes an append-only audit record.
-- **Runtime:** `mokama_app` has SELECT only on `ai_price_versions`. No request path creates a price.
-- **Review and stale policy (proposed, pending owner confirmation):** a price is reviewed when Sarvam publishes a pricing change, when a new model is enabled, and at a fixed interval the owner sets (the interval is not yet approved). An unreviewed or expired price makes admission fail closed with zero provider calls. A successor must be provisioned with a new verified date before the old version's expiry.
+- The LLM introductory expiry (`2027-01-01T00:00:00+05:30`, exclusive) is preserved independently and does not apply to speech.
+- **Staleness:** a price becomes stale at 00:00 IST on the 90th calendar day after `verified_on`. An earlier explicit expiry wins. A known provider pricing change requires immediate review and suspends new admissions for that price.
+- **No automation:** there is no automatic renewal, no fallback price, no introductory extension, and no runtime price versions. Reverification is an authorized, audited operator action. It must keep the same rates. A changed rate requires a replacement.
+- **Historical identity:** attempts, reservations and accounting keep the price version they were admitted under. Staleness does not erase obligations and does not block reconciliation.
+- **Provisioning and lifecycle:** the only write path is `app/modules/ai/price_provisioning.py`, run through `scripts/provision_ai_price.py` (actions `provision`, `reverify`, `replace`, `suspend`). It requires the owner database URL, an interactive terminal and a typed `PROVISION`. It is dry-run by default. A `verified_on` later than the current IST date is refused. Closing a version appends a closure row. Each action writes an append-only audit record.
+- **Runtime:** `mokama_app` has SELECT only on `ai_price_versions` and `ai_price_closures`. No request path creates, closes or suspends a price.
+- **Shared scope:** the policy applies to all AI pricing infrastructure, not only STT.
 
 ## D-19-K — Speech language mismatch returns a reviewable transcript (owner decision, 2026-12-29)
 

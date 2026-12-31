@@ -465,13 +465,15 @@ Four tables. 77 application tables in total after this revision (73 at `0012`).
 
 | Table | Purpose | Database protections |
 | --- | --- | --- |
-| `ai_price_versions` | Verified provider price per provider, model, feature and billing unit, in integer micro-INR. | Immutable (UPDATE and DELETE refused, SQLSTATE 55000). Overlap refused per provider, model and feature under an advisory lock (SQLSTATE 23514). Expiry exclusive. Currency `INR` only. Source must be `https`. |
+| `ai_price_versions` | Verified provider price per provider, model, feature and billing unit, in integer micro-INR. | Immutable (UPDATE and DELETE refused, SQLSTATE 55000). Overlap refused per provider, model and feature under an advisory lock (SQLSTATE 23514). The effective window ends at the earliest of the explicit expiry, the staleness instant (00:00 IST, 90 calendar days after `verified_on`), and any closure. Expiry exclusive. Currency `INR` only. Source must be `https`. |
+| `ai_price_closures` | Append-only end of one price version's window, written by an audited operator action (replace, reverify or suspend). | One closure per version (primary key). Foreign key `RESTRICT`. Closure must end after the version starts. Immutable (SQLSTATE 55000). |
 | `ai_budget_counters` | Monthly `committed`, `reserved` and `unknown` micro-INR per IST period and scope (`global` or a feature). | `committed + reserved <= limit` and `unknown <= reserved` as CHECK constraints. Non-negative. Period format `YYYY-MM`. |
 | `ai_reservations` | One admitted request, holding its price version, IST period and reserved amount until committed, released or UNKNOWN. | Unique `reservation_key`. State check. Downgrade refused while any row exists. |
 | `ai_attempts` | Durable attempt identity, committed before any provider call. | Single in-flight attempt per reservation (partial unique index). Unique attempt number per reservation. |
 
-Runtime grants for `mokama_app`: `ai_price_versions` SELECT and INSERT; `ai_budget_counters`,
-`ai_reservations` and `ai_attempts` SELECT, INSERT and UPDATE. No DELETE. No TRUNCATE.
+Runtime grants for `mokama_app`: `ai_price_versions` and `ai_price_closures` SELECT only. `ai_budget_counters`,
+`ai_reservations` and `ai_attempts` SELECT and INSERT, with UPDATE granted per column only (never table-wide;
+see `test_ai_accounting_update_is_column_scoped`). No DELETE. No TRUNCATE.
 
 Downgrade: guarded. Refuses with "refusing to discard AI accounting history" when any
 reservation or nonzero counter exists. Verified on the migration database: guard refusal with a live
