@@ -41,7 +41,7 @@ expanded 31-row table in Part 1 is retained and not weakened.
 | 14 | Privacy-safe projections | `tests/integration/test_work_attendance_http.py::test_maker_checker_flow_over_http_with_replay_and_privacy` | Projection keys only | PASS |
 | 15 | Standard error envelope | `tests/integration/test_work_attendance_http.py` refusal tests | `error.details.reason` | PASS |
 | 16 | Authenticated ASGI tests | `tests/integration/test_work_attendance_http.py` (whole file) | real access token, `AdminSession`, `create_app` | PASS |
-| 17 | Genuine occurrence, session and assignment binding | `tests/integration/test_work_attendance_gap_closure.py::test_e_wrong_session_dispute_or_nonexistent_refused`; `tests/integration/test_work_attendance_dispute_binding.py` (cross-session and nonexistent dispute → Conflict `dispute_not_for_session`, zero findings) | No-cancellation-occurrence Conflict; nonexistent session NotFound; assignment derived from session, never supplied; mismatched or nonexistent `dispute_id` refused | PASS |
+| 17 | Genuine occurrence, session and assignment binding | `tests/integration/test_work_attendance_gap_closure.py::test_e_wrong_session_dispute_or_nonexistent_refused`; `tests/integration/test_work_attendance_dispute_binding.py` (2 passed in this closure: cross-session and nonexistent dispute → Conflict `dispute_not_for_session`, zero findings) | No-cancellation-occurrence Conflict; nonexistent session NotFound; assignment derived from session, never supplied; mismatched or nonexistent `dispute_id` refused | PASS |
 | 18 | Qualifying attendance before cancellation | `tests/integration/test_work_hourly_attendance_finding.py::test_qualifying_finding_satisfies_the_arrival_gate`; ESC A/B/C | `_arrived` True | PASS |
 | 19 | Qualifying attendance exactly at cancellation | `tests/integration/test_work_attendance_gap_closure.py::test_f_qualifying_attendance_exactly_at_cancellation_establishes_arrival` | `qualifying_arrival_at == CANCEL_AT` and `_arrived` True | PASS |
 | 20 | Later attendance refused | `tests/integration/test_work_hourly_attendance_finding.py::test_arrival_after_cancellation_is_refused` | Refused | PASS |
@@ -80,9 +80,9 @@ Row 32 and 33 are the concurrency and rollback requirements, numbered after the 
 | 13 | ESCROW protected guarantee settlement | `tests/integration/test_work_attendance_escrow_evidence.py::test_finding_raises_unconfirmed_guarantee_…` (3 cases) | PASS |
 | 14 | RECORD_ONLY protected obligation settlement | `tests/integration/test_work_attendance_record_only_conservation.py::test_raised_protection_…`; `tests/integration/test_work_hourly_attendance_finding.py::test_qualifying_finding_protects_guarantee_once_for_record_only` | PASS |
 | 15 | Previously settled money remains untouched | `tests/integration/test_work_attendance_escrow_evidence.py::test_settled_money_is_never_reversed_by_a_late_finding` | PASS |
-| 16 | Restricted `mokama_app` lifecycle and denied mutation | Denied mutation: `tests/integration/test_work_attendance_gap_closure.py::test_c_d_…` (runtime UPDATE/DELETE 42501) and `tests/integration/test_work_attendance_gap_closure.py::test_k_…` (runtime INSERT refused). Lifecycle: attendance propose and decide have **not** been executed under `mokama_app` | PARTIAL: lifecycle not executed under the restricted role |
+| 16 | Restricted `mokama_app` lifecycle and denied mutation | Lifecycle: `tests/integration/test_work_attendance_restricted_runtime.py` (attendance propose and decide executed as `mokama_app` through ASGI, committed `09d51a3`). Denied mutation: `tests/integration/test_work_attendance_gap_closure.py::test_c_d_…` (runtime UPDATE/DELETE 42501) and `…::test_k_…` (runtime INSERT refused) | PASS |
 | 17 | Rollback on mandatory audit or financial persistence failure | `tests/integration/test_work_attendance_gap_closure.py::test_17_mandatory_audit_or_financial_failure_rolls_back_everything` | PASS |
-| 18 | Migration upgrade, drift and guarded downgrade | Executed in this closure on the test database: `downgrade 0011`, `upgrade head` with the provenance trigger, `alembic check` reports no new operations. **Not yet executed:** guarded downgrade refusal with a populated findings table; fresh 0011→0012 install on an empty database in this session | PARTIAL: final migration drill pending in the Part C gate |
+| 18 | Migration upgrade, drift and guarded downgrade | `tests/integration/test_migration_0012_attendance_drill.py` (2 passed, committed `09d51a3`): guarded downgrade refused with populated findings; fresh 0011→0012 install; `alembic check` clean. Provenance trigger coverage: `tests/integration/test_work_attendance_approval_provenance.py` (2 passed, committed `2fbd53f`; fails on the pre-fix trigger) | PASS |
 
 ## Part 3. Waiver reachability (requirement 31)
 
@@ -103,13 +103,12 @@ It does **not** prove that the state is reachable.
 
 ## Remaining gaps
 
-- Row 16 lifecycle under `mokama_app` and Part 2 row 18 (guarded downgrade with populated rows,
-  fresh install) are PARTIAL until the Part C migration and privilege drill runs on the final tree.
-- Row 17 mismatched `dispute_id` refusal has no executed test.
+- No remaining attendance PARTIAL rows. Rows 16 and 18 (Part 2) and Part 1 row 17 were reconciled
+  with executed evidence in this closure; the migration drill is repeated on the final tree in the gate.
 - Row 31 positive waiver is structurally unreachable through services; the fixture evidence is
   supplemental only. No owner decision is needed unless a waiver path outside services is intended.
 
 ## Summary
 
-Part 1 (33 rows, including rows 32 and 33 for concurrency and rollback): PASS 32 · PARTIAL 1 (row 17) · FAIL 0 · BLOCKED 0 · NOT RUN 0.
-Part 2 (18 original items): PASS 16 · PARTIAL 2 (items 16 and 18) · FAIL 0 · BLOCKED 0 · NOT RUN 0.
+Part 1 (33 rows, including rows 32 and 33 for concurrency and rollback): PASS 33 · PARTIAL 0 · FAIL 0 · BLOCKED 0 · NOT RUN 0.
+Part 2 (18 original items): PASS 18 · PARTIAL 0 · FAIL 0 · BLOCKED 0 · NOT RUN 0.
