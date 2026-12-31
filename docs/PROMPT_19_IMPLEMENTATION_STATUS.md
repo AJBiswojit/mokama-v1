@@ -270,3 +270,16 @@ Evidence (service env loaded, exit 0):
 Status: the cached-token discount is parsed but its billing applicability for `sarvam-105b` is unverified. The discount is applied only under the intro price row. `reasoning_effort` is JSON `null`, and `total_tokens` is required and reconciled. `app.state` wiring is in `app/main.py`.
 
 Not done in this milestone: STT and TTS HTTP pipelines with quotas and leases, the TTS private cache, the restricted-runtime and route-matrix tests for Batch 19A, the voice flow (19C), decision-record updates, `make check`, and the final CI run.
+
+## Batch 19C-1 status (authenticated STT runtime): in progress
+
+Committed on `arena/0cd79aa4-mokama-v1`: `653484c` (pricing, daily quota, leases, bounded upload reader), `e5ff92b` (`transcribe_speech` service and `POST /api/v1/ai/stt`), `58790b5` (mypy fixes).
+
+Evidence so far (service env loaded):
+- Adapter and unit: `tests/unit/test_stt_pricing.py` (10), `tests/unit/test_speech_upload.py` (18), `tests/unit/test_sarvam_*.py` and `tests/unit/test_ai_*.py` in the 354-test focused run.
+- Integrated service over real PostgreSQL and Redis, with scripted transport: `tests/integration/test_ai_stt_service.py` (51 passed). Covers UNKNOWN preservation, cancellation after submission, crash after a durable attempt, and the status-code and timeout retry rules.
+- Quota: `tests/integration/test_ai_stt_quota.py` (18 passed).
+- HTTP smoke: `POST /api/v1/ai/stt` is registered and returns 401 before the body is read when unauthenticated.
+- `make check` exits 0 (ruff, format, mypy over 385 files).
+
+Not yet done for 19C-1: the STT price version is still a Python function, not a DB row (missing or expired prices fail closed); ASGI tests for authorized success and the full error envelopes; the restricted `mokama_app` run; the account-isolation and IST-rollover HTTP tests; the Redis-unavailable HTTP path; the migration and downgrade checks; and the full `make ci-tests` and exact-head CI. 19C-2 (TTS) and 19C-3 (voice flow) have not started, and 19A and 19B closure items are open.
