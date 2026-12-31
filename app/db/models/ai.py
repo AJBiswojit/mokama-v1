@@ -144,3 +144,32 @@ class AIAttempt(UUIDPrimaryKey, Base):
     request_fingerprint: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[dt.datetime] = mapped_column(nullable=False, server_default=text("now()"))
     finished_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+
+
+class AIEvaluationRecord(UUIDPrimaryKey, Base):
+    """Optional, redacted evaluation content retained only with affirmative consent (<= 180 days).
+
+    The database enforces the window, the text and deletion coupling, and the one-way deletion
+    transition. ``redacted_text`` is null once deleted; the row stays as a minimal tombstone.
+    """
+
+    __tablename__ = "ai_evaluation_records"
+    __table_args__ = (
+        Index(
+            "ix_ai_evaluation_records_expiry",
+            "expires_at",
+            postgresql_where=text("deleted_at IS NULL"),
+        ),
+        Index("ix_ai_evaluation_records_account", "account_id", "created_at"),
+        {"comment": "Redacted AI evaluation content, opt-in only, deleted at 180 days at most."},
+    )
+
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT", name="fk_ai_evaluation_records_account"),
+        nullable=False,
+    )
+    consent_version: Mapped[str] = mapped_column(Text, nullable=False)
+    redacted_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(nullable=False)
+    expires_at: Mapped[dt.datetime] = mapped_column(nullable=False)
+    deleted_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)

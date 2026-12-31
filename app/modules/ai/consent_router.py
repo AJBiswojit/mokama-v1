@@ -25,9 +25,15 @@ router = APIRouter(tags=["ai"])
 
 
 class AIConsentBody(BaseModel):
+    """A grant names the purpose, the presented language and the notice version it displayed.
+
+    The server selects the notice text and computes its digest. The body cannot supply either.
+    """
+
     model_config = ConfigDict(extra="forbid")
 
     purpose: Literal["ai_processing", "voice_processing", "ai_evaluation_retention"]
+    language: Literal["en", "hi", "or"]
     version: str = Field(min_length=1, max_length=64)
 
 
@@ -51,11 +57,20 @@ def _meta(request: Request) -> tuple[str, str | None]:
 
 @router.get("/ai/consents")
 async def read_consents(
-    request: Request, current: Current, response: Response
+    request: Request,
+    current: Current,
+    response: Response,
+    language: Literal["en", "hi", "or"] = "en",
 ) -> list[dict[str, Any]]:
+    """The caller's own consent state and the applicable notice in the requested language."""
     _no_store(response)
     user, _session_row, _roles = current
-    return await consent.status(request.app.state.sessionmaker, user.id)
+    return await consent.status(
+        request.app.state.sessionmaker,
+        user.id,
+        language=language,
+        production=request.app.state.settings.is_production,
+    )
 
 
 @router.post("/ai/consents", status_code=200)
@@ -74,6 +89,7 @@ async def grant_consent(
         production=request.app.state.settings.is_production,
         account=user.id,
         purpose=body.purpose,
+        language=body.language,
         version=body.version,
         ip_hash=ip_hash,
         agent=agent,

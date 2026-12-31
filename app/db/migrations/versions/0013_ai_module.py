@@ -247,6 +247,7 @@ def upgrade() -> None:
     op.execute("GRANT SELECT, INSERT, UPDATE ON TABLE public.ai_reservations TO mokama_app")
     op.execute("GRANT SELECT, INSERT, UPDATE ON TABLE public.ai_attempts TO mokama_app")
     _upgrade_ai_consent()
+    _upgrade_evaluation_records()
 
 
 AI_CONSENT_TYPES = ("ai_processing", "voice_processing", "ai_evaluation_retention")
@@ -289,6 +290,102 @@ def _upgrade_ai_consent() -> None:
     )
 
 
+def _upgrade_evaluation_records() -> None:
+    """Optional, redacted AI evaluation records (Prompt 19 Batch 19A).
+
+    * Retention window is at most 180 days, enforced here (not only in the service).
+    * ``redacted_text`` and ``deleted_at`` change together. The one permitted UPDATE is the
+      deletion transition, which clears the text and sets ``deleted_at`` once. Every other
+      column is immutable, and DELETE is refused, so deletion is a recorded state change.
+    * The runtime role receives SELECT, INSERT and UPDATE only (no DELETE).
+    """
+    op.execute(
+        """
+        CREATE TABLE public.ai_evaluation_records (
+            id uuid NOT NULL DEFAULT gen_random_uuid(),
+            account_id uuid NOT NULL,
+            consent_version text NOT NULL,
+            redacted_text text NULL,
+            created_at timestamptz NOT NULL,
+            expires_at timestamptz NOT NULL,
+            deleted_at timestamptz NULL,
+            CONSTRAINT pk_ai_evaluation_records PRIMARY KEY (id),
+            CONSTRAINT fk_ai_evaluation_records_account FOREIGN KEY (account_id)
+                REFERENCES public.users (id) ON DELETE RESTRICT,
+            CONSTRAINT ck_ai_evaluation_retention_window CHECK (
+                expires_at > created_at
+                AND expires_at <= created_at + interval '180 days'),
+            CONSTRAINT ck_ai_evaluation_text_or_deleted CHECK (
+                (redacted_text IS NULL) = (deleted_at IS NOT NULL)),
+            CONSTRAINT ck_ai_evaluation_text_length CHECK (
+                redacted_text IS NULL OR char_length(redacted_text) <= 4000)
+        )
+        """
+    )
+    op.execute(
+        "CREATE INDEX ix_ai_evaluation_records_expiry "
+        "ON public.ai_evaluation_records (expires_at) WHERE deleted_at IS NULL"
+    )
+    op.execute(
+        "CREATE INDEX ix_ai_evaluation_records_account "
+        "ON public.ai_evaluation_records (account_id, created_at)"
+    )
+    op.execute(
+        """
+        CREATE FUNCTION public.guard_ai_evaluation_records() RETURNS trigger
+        LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+        BEGIN
+            IF TG_OP = 'DELETE' THEN
+                RAISE EXCEPTION 'AI evaluation records are not deleted by row; use deletion'
+                    USING ERRCODE = '55000';
+            END IF;
+            IF OLD.deleted_at IS NOT NULL THEN
+                RAISE EXCEPTION 'deleted AI evaluation record is immutable' USING ERRCODE = '55000';
+            END IF;
+            IF NEW.id IS DISTINCT FROM OLD.id
+               OR NEW.account_id IS DISTINCT FROM OLD.account_id
+               OR NEW.consent_version IS DISTINCT FROM OLD.consent_version
+               OR NEW.created_at IS DISTINCT FROM OLD.created_at
+               OR NEW.expires_at IS DISTINCT FROM OLD.expires_at
+               OR NEW.redacted_text IS NOT NULL
+               OR NEW.deleted_at IS NULL THEN
+                RAISE EXCEPTION 'AI evaluation records change only by deletion'
+                    USING ERRCODE = '55000';
+            END IF;
+            RETURN NEW;
+        END $$
+        """
+    )
+    op.execute(
+        "CREATE TRIGGER guard_ai_evaluation_records BEFORE UPDATE OR DELETE "
+        "ON public.ai_evaluation_records FOR EACH ROW "
+        "EXECUTE FUNCTION public.guard_ai_evaluation_records()"
+    )
+    op.execute(
+        "COMMENT ON TABLE public.ai_evaluation_records IS "
+        "'Redacted AI evaluation content, opt-in only, deleted at 180 days at most.'"
+    )
+    op.execute("GRANT SELECT, INSERT, UPDATE ON TABLE public.ai_evaluation_records TO mokama_app")
+
+
+def _downgrade_evaluation_records() -> None:
+    op.execute(
+        """
+        DO $guard$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM public.ai_evaluation_records) THEN
+                RAISE EXCEPTION 'refusing to discard AI evaluation records'
+                    USING DETAIL = 'ai_evaluation_records holds rows';
+            END IF;
+        END
+        $guard$
+        """
+    )
+    op.execute("DROP TRIGGER IF EXISTS guard_ai_evaluation_records ON public.ai_evaluation_records")
+    op.execute("DROP FUNCTION IF EXISTS public.guard_ai_evaluation_records()")
+    op.execute("DROP TABLE IF EXISTS public.ai_evaluation_records")
+
+
 def _downgrade_ai_consent() -> None:
     op.execute(
         """
@@ -315,6 +412,7 @@ def _downgrade_ai_consent() -> None:
 
 
 def downgrade() -> None:
+    _downgrade_evaluation_records()
     _downgrade_ai_consent()
     op.execute(
         """

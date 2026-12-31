@@ -70,6 +70,8 @@ async def job_parse(
         text=body.text,
         key=key,
         now=request.app.state.clock.now(),
+        production=settings.is_production,
+        quota_client=getattr(request.app.state, "redis", None),
     )
     if outcome.status == "draft" and outcome.draft is not None:
         response = JSONResponse(

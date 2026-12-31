@@ -109,9 +109,10 @@ def _hdr(env: dict[str, Any], who: tuple[uuid.UUID, uuid.UUID]) -> dict[str, str
     return headers(env["settings"], user_id, session_id, env["clock"])
 
 
-def _grant_body(purpose: str = "ai_processing") -> dict[str, str]:
-    version, _digest = consent.AI_NOTICES[purpose]
-    return {"purpose": purpose, "version": version}
+def _grant_body(purpose: str = "ai_processing", language: str = "en") -> dict[str, str]:
+    notice = consent.notice_for(purpose, language, production=False)
+    assert notice is not None
+    return {"purpose": purpose, "language": language, "version": notice.version}
 
 
 async def test_lifecycle_read_grant_idempotent_withdraw_and_regrant(env: dict[str, Any]) -> None:
@@ -183,11 +184,11 @@ async def test_declining_ai_keeps_ordinary_functionality(env: dict[str, Any]) ->
 async def test_obsolete_notice_version_is_refused(env: dict[str, Any]) -> None:
     """A grant against a superseded notice version is refused and appends nothing."""
     app = _app(env, provider=FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE)))
-    body = {"purpose": "ai_processing", "version": "ai-processing-superseded-v0"}
+    body = {"purpose": "ai_processing", "language": "en", "version": "ai-processing-superseded-v0"}
     async with app.router.lifespan_context(app), client_for(app) as client:
         resp = await client.post(CONSENT_PATH, json=body, headers=_hdr(env, env["employer"]))
     assert resp.status_code == 409
-    assert resp.json()["error"]["code"] == "CONFLICT"
+    assert resp.json()["error"]["code"] == "AI_CONSENT_VERSION_OUTDATED"
     assert "ai-processing-superseded" not in resp.text
 
 
@@ -226,8 +227,8 @@ async def test_missing_consent_refuses_job_parse_before_any_provider_call(
             json={"text": TEXT},
             headers={**_hdr(env, env["employer"]), "Idempotency-Key": "consent-missing-1"},
         )
-    assert resp.status_code == 503
-    assert resp.json()["error"]["code"] == "AI_UNAVAILABLE"
+    assert resp.status_code == 403
+    assert resp.json()["error"]["code"] == "AI_CONSENT_REQUIRED"
     assert len(provider.calls) == 0
     assert await _job_count(env["sessionmaker"]) == 0
 
@@ -244,8 +245,8 @@ async def test_withdrawn_consent_refuses_fresh_processing(env: dict[str, Any]) -
             json={"text": TEXT},
             headers={**_hdr(env, who), "Idempotency-Key": "consent-withdrawn-1"},
         )
-    assert resp.status_code == 503
-    assert resp.json()["error"]["code"] == "AI_UNAVAILABLE"
+    assert resp.status_code == 403
+    assert resp.json()["error"]["code"] == "AI_CONSENT_REQUIRED"
     assert len(provider.calls) == 0
 
 
@@ -261,8 +262,8 @@ async def test_another_accounts_consent_is_unusable(env: dict[str, Any]) -> None
             headers={**_hdr(env, env["employer"]), "Idempotency-Key": "consent-cross-1"},
         )
         mine = await client.get(CONSENT_PATH, headers=_hdr(env, env["employer"]))
-    assert resp.status_code == 503
-    assert resp.json()["error"]["code"] == "AI_UNAVAILABLE"
+    assert resp.status_code == 403
+    assert resp.json()["error"]["code"] == "AI_CONSENT_REQUIRED"
     assert len(provider.calls) == 0
     assert all(item["granted"] is False for item in mine.json())
 

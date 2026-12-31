@@ -1865,6 +1865,11 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
         for table in ("ai_budget_counters", "ai_reservations", "ai_attempts")
         for p in ("SELECT", "INSERT", "UPDATE")
     } | {
+        # Optional redacted evaluation records: UPDATE is only the one-way deletion
+        # transition (clears text, sets deleted_at); a guard trigger refuses DELETE.
+        ("ai_evaluation_records", p)
+        for p in ("SELECT", "INSERT", "UPDATE")
+    } | {
         # Prompt 16's two new ledgers are lifecycle records: table-level
         # SELECT/INSERT only, with UPDATE granted per *mutable* column so an
         # agreed authorization term or a worker's correction evidence can never
@@ -1900,6 +1905,7 @@ async def test_grants_change_only_on_reference_and_settings_and_downgrade_restor
             "ai_budget_counters",
             "ai_reservations",
             "ai_attempts",
+            "ai_evaluation_records",
         }
     ), "existing table reads must be unchanged by 0005/0006"
 

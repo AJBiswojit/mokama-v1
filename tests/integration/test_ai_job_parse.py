@@ -1,3 +1,4 @@
+# ruff: noqa: F811  (pytest fixture parameters shadow the imported fixture by design)
 """Prompt 19 job-parse flow against deterministic fakes. No provider traffic; no jobs created."""
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from app.modules.ai.pricing import IST, sarvam_105b_intro_versions
 from app.modules.ai.providers import FakeLLMProvider, LLMResult, LLMUsage, NotSentError
 from sqlalchemy import func, select, text
 
-from tests.integration.ai_consent_support import grant_ai
+from tests.integration.ai_consent_support import grant_ai, quota_redis  # noqa: F401
 from tests.integration.jobs_support import make_employer, reference_data
 
 NOW = dt.datetime(2026, 12, 29, 10, 0, tzinfo=IST)
@@ -71,7 +72,7 @@ async def _counts(sessionmaker: Any) -> dict[str, int]:
 
 
 async def test_success_returns_draft_commits_actual_and_creates_no_job(
-    sessionmaker: Any, truncate_tables: None
+    sessionmaker: Any, truncate_tables: None, quota_redis: Any
 ) -> None:
     account = await _seed(sessionmaker)
     provider = FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE))
@@ -83,6 +84,7 @@ async def test_success_returns_draft_commits_actual_and_creates_no_job(
         text=TEXT,
         key="k-success",
         now=NOW,
+        quota_client=quota_redis,
     )
     assert outcome.status == "draft"
     assert outcome.draft is not None and outcome.draft.trade == "mason"
@@ -96,7 +98,7 @@ async def test_success_returns_draft_commits_actual_and_creates_no_job(
 
 
 async def test_invalid_model_output_is_rejected_not_repaired_and_still_charged(
-    sessionmaker: Any, truncate_tables: None
+    sessionmaker: Any, truncate_tables: None, quota_redis: Any
 ) -> None:
     account = await _seed(sessionmaker)
     extra = (
@@ -111,6 +113,7 @@ async def test_invalid_model_output_is_rejected_not_repaired_and_still_charged(
         text=TEXT,
         key="k-invalid",
         now=NOW,
+        quota_client=quota_redis,
     )
     assert outcome.status == "manual_fallback"
     assert outcome.reason == "invalid_output"
@@ -121,7 +124,7 @@ async def test_invalid_model_output_is_rejected_not_repaired_and_still_charged(
 
 
 async def test_unknown_outcome_keeps_reservation_held(
-    sessionmaker: Any, truncate_tables: None
+    sessionmaker: Any, truncate_tables: None, quota_redis: Any
 ) -> None:
     account = await _seed(sessionmaker)
     provider = FakeLLMProvider(TimeoutError("read timed out after send"))
@@ -133,6 +136,7 @@ async def test_unknown_outcome_keeps_reservation_held(
         text=TEXT,
         key="k-unknown",
         now=NOW,
+        quota_client=quota_redis,
     )
     assert outcome.reason == "unknown_outcome"
     counts = await _counts(sessionmaker)
@@ -142,7 +146,7 @@ async def test_unknown_outcome_keeps_reservation_held(
 
 
 async def test_provably_unsent_request_releases_capacity(
-    sessionmaker: Any, truncate_tables: None
+    sessionmaker: Any, truncate_tables: None, quota_redis: Any
 ) -> None:
     account = await _seed(sessionmaker)
     provider = FakeLLMProvider(NotSentError("local validation"))
@@ -154,6 +158,7 @@ async def test_provably_unsent_request_releases_capacity(
         text=TEXT,
         key="k-unsent",
         now=NOW,
+        quota_client=quota_redis,
     )
     assert outcome.reason == "not_sent"
     counts = await _counts(sessionmaker)
@@ -161,7 +166,7 @@ async def test_provably_unsent_request_releases_capacity(
 
 
 async def test_disabled_feature_never_reaches_the_provider(
-    sessionmaker: Any, truncate_tables: None
+    sessionmaker: Any, truncate_tables: None, quota_redis: Any
 ) -> None:
     account = await _seed(sessionmaker)
     provider = FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE))
@@ -175,13 +180,14 @@ async def test_disabled_feature_never_reaches_the_provider(
             text=TEXT,
             key="k-off",
             now=NOW,
+            quota_client=quota_redis,
         )
     assert provider.calls == []
     assert (await _counts(sessionmaker))["reservations"] == 0
 
 
 async def test_missing_price_fails_closed_before_any_call(
-    sessionmaker: Any, truncate_tables: None
+    sessionmaker: Any, truncate_tables: None, quota_redis: Any
 ) -> None:
     # Deliberately no price versions: only the account and its consent are created.
     refs = await reference_data(sessionmaker)
@@ -197,13 +203,14 @@ async def test_missing_price_fails_closed_before_any_call(
             text=TEXT,
             key="k-noprice",
             now=NOW,
+            quota_client=quota_redis,
         )
     assert exc.value.details["reason"] == "price_unavailable"
     assert provider.calls == []
 
 
 async def test_phone_number_is_masked_before_the_model_sees_it(
-    sessionmaker: Any, truncate_tables: None
+    sessionmaker: Any, truncate_tables: None, quota_redis: Any
 ) -> None:
     account = await _seed(sessionmaker)
     provider = FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE))
@@ -215,6 +222,7 @@ async def test_phone_number_is_masked_before_the_model_sees_it(
         text="Ring 9876543210 for the job",
         key="k-phone",
         now=NOW,
+        quota_client=quota_redis,
     )
     assert outcome.status == "draft"
     assert len(provider.calls) == 1
@@ -223,7 +231,9 @@ async def test_phone_number_is_masked_before_the_model_sees_it(
     assert "[phone]" in sent
 
 
-async def test_replayed_key_is_never_resubmitted(sessionmaker: Any, truncate_tables: None) -> None:
+async def test_replayed_key_is_never_resubmitted(
+    sessionmaker: Any, truncate_tables: None, quota_redis: Any
+) -> None:
     account = await _seed(sessionmaker)
     provider = FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE))
     first = await parse_job_text(
@@ -234,6 +244,7 @@ async def test_replayed_key_is_never_resubmitted(sessionmaker: Any, truncate_tab
         text=TEXT,
         key="k-replay",
         now=NOW,
+        quota_client=quota_redis,
     )
     second = await parse_job_text(
         sessionmaker,
@@ -243,6 +254,7 @@ async def test_replayed_key_is_never_resubmitted(sessionmaker: Any, truncate_tab
         text=TEXT,
         key="k-replay",
         now=NOW,
+        quota_client=quota_redis,
     )
     assert first.status == "draft"
     assert second.reason == "replay_not_resubmitted"
@@ -251,7 +263,7 @@ async def test_replayed_key_is_never_resubmitted(sessionmaker: Any, truncate_tab
 
 
 async def test_settled_money_is_not_reversed_by_later_price_change(
-    sessionmaker: Any, truncate_tables: None
+    sessionmaker: Any, truncate_tables: None, quota_redis: Any
 ) -> None:
     account = await _seed(sessionmaker)
     provider = FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE))
@@ -263,6 +275,7 @@ async def test_settled_money_is_not_reversed_by_later_price_change(
         text=TEXT,
         key="k-hist",
         now=NOW,
+        quota_client=quota_redis,
     )
     before = await _counts(sessionmaker)
     with pytest.raises(Exception, match="AI price versions are immutable"):
