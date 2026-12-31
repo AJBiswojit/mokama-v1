@@ -52,11 +52,23 @@ assert sum(FEATURE_BUDGET_MICRO_INR.values()) == MONTHLY_BUDGET_MICRO_INR
 
 
 class AIUnavailableError(AppError):
-    """AI cannot run for this request. The caller must use the manual fallback."""
+    """AI cannot run for this request. The caller must use the manual fallback.
+
+    The user-facing message is owner-approved interface copy (localized under ``ai.unavailable``).
+    The internal reason (kill switch, budget, price, counters) stays in ``details`` for server-side
+    logs and tests, and is never placed in the HTTP envelope: budget internals and provider state
+    are not user-facing.
+    """
 
     code = "AI_UNAVAILABLE"
     http_status = 503
     message_code = "ai.unavailable"
+    default_message = "AI assistance is currently unavailable. Please try again later."
+
+    def to_envelope(self, *, request_id: str | None = None) -> dict[str, Any]:
+        envelope = super().to_envelope(request_id=request_id)
+        envelope["error"]["details"] = {}
+        return envelope
 
 
 @dataclass(frozen=True, slots=True)

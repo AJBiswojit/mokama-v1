@@ -1,6 +1,7 @@
 {
   "language": "en",
   "messages": {
+    "ai.unavailable": "AI assistance is currently unavailable. Please try again later.",
     "error.bad_request": "The request could not be processed.",
     "error.conflict": "The request conflicts with the current state.",
     "error.external_call_in_transaction": "The request could not be completed safely.",

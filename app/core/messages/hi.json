@@ -1,6 +1,7 @@
 {
   "language": "hi",
   "messages": {
+    "ai.unavailable": "AI सहायता अभी उपलब्ध नहीं है। कृपया बाद में फिर से प्रयास करें।",
     "error.bad_request": "अनुरोध संसाधित नहीं किया जा सका।",
     "error.conflict": "अनुरोध वर्तमान स्थिति से टकराता है।",
     "error.external_call_in_transaction": "अनुरोध सुरक्षित रूप से पूरा नहीं किया जा सका।",
