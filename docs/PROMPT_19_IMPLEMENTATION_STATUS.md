@@ -15,6 +15,7 @@ The repository is the source of truth; this file is updated at every substantive
 |---|---|---|
 | `a47f6bf` | Last **complete full gate** | Integration 1,065 + unit 672 = **1,737**; coverage **86.12%** (floor 85%); `GATE_EXIT=0`, `FINAL_EXIT=0`; migrations verified 0011→0012→0013 with downgrade and re-upgrade; **77** application tables; head `0013_ai_module`. Exact-head CI `52809664234` (py3.11 and py3.12 lint, types, tests, dependency audit, workflow syntax) success. |
 | `2fbd53f` | Attendance: row 16 and row 18 evidence (`09d51a3`), approval-provenance trigger fix and binding test | Targeted: attendance regression 141 passed (exit 0); provenance test 2 passed; red-green confirmed. |
+| `0b731fe` | Reconciliation bypass closed; verified non-billing release; feature-scope tests. Targeted: **183 passed**, exit 0 (AI, admin security, migrations, unit identity/pricing). Not full-gated. |
 | `0ab664e` | **AI discrepancy resolution** (current head of this branch's AI work) | Targeted: 180 passed, exit 0 (discrepancy service 13, discrepancy HTTP 6, reconciliation, budget, concurrency, price versions, job parse, identity, admin security, migrations, unit identity/pricing). Migration drill on `mokama_migrations_test`: fresh head, single head, `alembic check` clean, guarded downgrade refusal with populated money, 0011→0012→0013 re-upgrade. Not full-gated. |
 
 Earlier checkpoints: `c897222` (1,012 + 649 = 1,661; 85.97%; head `0012`; 73 tables); `7811319`/`1f8d39a` (998 + 626 = 1,624; 85.99%; head `0011`; 72 tables).
@@ -111,6 +112,18 @@ NOT_STARTED: consent and withdrawal; redaction and retention enforcement; audio 
 - **Exact-head GitHub CI evidence** — only `52809664234` on `a47f6bf`.
 - **Live-provider certification** — none. No live inference, no live ESCROW, provider spend ₹0.
 
+## Reconciliation bypass closure (`20253a2`)
+
+- The original `POST /admin/ai-accounting/reservations/{id}/reconcile` and `reconciliation.reconcile` committed or released exposure on one super_admin's authority and an opaque reference. The economic branches now refuse with `two_person_approval_required` before any write. Malformed amounts still return 422 first. The discrepancy report branch (evidence intake, no balance change) is kept.
+- Superseded tests (each rewritten as a refusal test with zero side effects, not deleted): `test_ai_reconciliation_http.py` (commit, same-key replay, release, AI-disabled), `test_ai_reconciliation_safeguards.py` (identical replay, audit provenance, release once).
+- `budget.reconcile_unknown` has no HTTP or service caller. It remains an internal primitive, used by the approved release path and by its own tests.
+- Verified non-billing release (`0b731fe`): `VERIFIED_NOT_BILLED` releases only its own reservation with `PROVEN_NOT_BILLED` evidence and no amount. It is refused only when a billed amount is already recorded.
+
+## Budget scopes (item D)
+
+- Approved scopes: **global** and **feature** (`FEATURE_BUDGET_MICRO_INR`, for example `job_parse` ₹300). No account-specific AI budget exists in the schema or the approved design. This is a **policy gap**, not a test gap. Do not invent an account budget. Account isolation is enforced through reservation ownership (still to be tested under concurrency).
+- Tests: 1,900 prior + 10 reservation + 15 actual gives 1,915 committed, 85 remaining, zero global overrun, and the 5 INR recorded as a reservation underestimate. A feature-budget overrun is separate from the global budget.
+
 ## Targeted evidence since `a47f6bf` (this session)
 
 - Commits: `3541c61` (AI_UNAVAILABLE localized copy and empty details), `f8f723a` (request identity and reconciliation safeguards), `050fd81` (job-parse HTTP route), `0543ef4` (DECISIONS D-19-B and D-19-D).
@@ -140,13 +153,17 @@ None open for the Prompt 19 items already worked. Resolved: `ai.unavailable` cop
 
 Resolved in this checkpoint: the resolution path for an open discrepancy, authorized by the owner and recorded as DECISIONS item 8 (`0ab664e`).
 
-Still open: the waiver path for unresolved financial disputes (policy gap, recorded in earlier entries). No owner decision is recorded for it, and it is not implemented.
+Owner decision (this checkpoint): **no new discretionary waiver mechanism** under Prompt 19.
+- Worker obligations: Prompt 17 adjudication remains authoritative. Protected earned wages cannot be waived indirectly. Valid existing waivers are preserved. Unresolved disputes preserve applicable entitlements. No attendance finding waives wages automatically. No AI system may authorize a waiver.
+- AI expenditure: UNKNOWN stays reserved. UNRESOLVED stays financially unresolved. Acknowledgement cannot release capacity. Verified billing evidence permits reconciliation. Verified non-billing evidence permits release. Corrected charges need attributable adjustments. No write-off or financial waiver.
+- AI expenditure accounting is independent of ESCROW, RECORD_ONLY and worker wage accounting.
+- Contract and reachability of the earlier "waiver" gap: the Prompt 17 RECORD_ONLY waiver path (`agreed - max(earned, guarantee)`) is structurally unreachable through services (see `docs/ATTENDANCE_EVIDENCE_MAPPING.md` Part 3). Under this decision it stays unreachable and is not a Prompt 19 blocker.
 
 ## Next implementation task
 
 The Prompt 19 scope is not complete. Remaining work in priority order, none yet done in this session:
 
-1. Restricted-role AI accounting lifecycle as `mokama_app` (5C), with protected history mutation denials.
+1. Restricted-role AI accounting lifecycle as `mokama_app` (5C), with protected history mutation denials. **Not started in this checkpoint.**
 2. Concurrent price-version activation, recovery racing provider submission with independent transactions, concurrent reconciliation versus new admission.
 3. Consent, retention and privacy (section 5), then provider adapters with mocked transports (section 6).
 4. Voice (section 8), remaining features and the 40-case inventory (sections 7 and 9).
