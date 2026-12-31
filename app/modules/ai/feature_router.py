@@ -21,9 +21,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.errors import Forbidden, ValidationFailed
 from app.core.idempotency import validate_key
+from app.db.models.enums import AIFeature
 from app.modules.ai.budget import AIUnavailableError
 from app.modules.ai.gate import AIGate
 from app.modules.ai.job_parse import parse_job_text
+from app.modules.ai.speech import transcribe_speech
+from app.modules.ai.speech_upload import read_speech_upload
 from app.modules.auth.router import Current
 
 router = APIRouter(tags=["ai"])
@@ -82,4 +85,52 @@ async def job_parse(
         return response
     if outcome.reason in {"input_refused", "input_too_long"}:
         raise ValidationFailed(details={"errors": [{"field": "text", "reason": outcome.reason}]})
+    raise AIUnavailableError(details={"reason": outcome.reason or "unavailable"})
+
+
+@router.post("/ai/stt", status_code=200)
+async def speech_to_text(
+    request: Request,
+    current: Current,
+    idempotency_key: Key = None,
+) -> JSONResponse:
+    """Transcribe one WAV clip (multipart: ``file`` and ``language``) for an active employer.
+
+    The transcript is returned once, privately (``Cache-Control: no-store``). Nothing is stored.
+    Every non-transcript outcome is the standard ``AI_UNAVAILABLE`` fallback.
+    """
+    user = _require_active_employer(current)
+    key = validate_key(idempotency_key)
+    settings = request.app.state.settings
+    gate = AIGate.from_settings(
+        ai_enabled=settings.ai_enabled, ai_disabled_features=settings.ai_disabled_features
+    )
+    # Checked before the body is read, so a disabled feature never receives or spools audio.
+    gate.require(AIFeature.STT)
+    upload = await read_speech_upload(request.stream(), request.headers.get("content-type", ""))
+    outcome = await transcribe_speech(
+        request.app.state.sessionmaker,
+        gate=gate,
+        provider=getattr(request.app.state, "stt_provider", None),
+        account=user.id,
+        audio=upload.audio,
+        media_type=upload.part_media_type,
+        locale=upload.language,
+        key=key,
+        now=request.app.state.clock.now(),
+        audio_secret=settings.app_secret.get_secret_value().encode("utf-8"),
+        production=settings.is_production,
+        quota_client=getattr(request.app.state, "redis", None),
+    )
+    if outcome.status == "transcript" and outcome.transcript is not None:
+        response = JSONResponse(
+            content={
+                "status": "transcript",
+                "locale": outcome.locale,
+                "transcript": outcome.transcript,
+            },
+            status_code=200,
+        )
+        _no_store(response)
+        return response
     raise AIUnavailableError(details={"reason": outcome.reason or "unavailable"})
