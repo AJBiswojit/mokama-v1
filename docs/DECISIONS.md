@@ -3144,3 +3144,42 @@ recovery of settled money, any new financial authority.
 - Evidence (collected node counts): `tests/unit/test_sarvam_transport.py` 30, `test_sarvam_adapters.py` 37,
   `test_sarvam_llm.py` 35, `test_sarvam_admission.py` 7, `tests/integration/test_ai_circuit_breaker.py` 12.
   See `docs/PROMPT_19_IMPLEMENTATION_STATUS.md` for the executed results.
+
+### D-19-F (owner approval addendum, 2026-12-29)
+
+The owner approved the proposed bounds above, with these settled points. Where this addendum and the
+text above differ, this addendum governs.
+
+- **Limits approved.** TTS decoded audio 8 MiB. The limit applies to both the encoded HTTP response (with
+  base64 and JSON overhead) and the decoded output. STT transcript 20,000 characters. LLM output 16,000
+  characters. Job parse maximum output 512 tokens. Dispute summary maximum output 768 tokens. Stricter
+  provider limits apply where stricter. Authoritative details are never silently truncated. Oversized or
+  incomplete responses are refused safely and the manual fallback is kept. Truncated structured output is
+  rejected.
+- **Reasoning.** Job parsing and dispute summaries send `reasoning_effort: null` (JSON null, never the
+  string `"null"`, never omitted). Reasoning is disabled. If an endpoint conflict is found, it is reported and
+  the call fails closed. Open conflict: the V1 page gives `low` as the default in one place and `medium` in
+  another, and the chat page recommends V2. The adapter stays on V1, fails closed, and the owner has not yet
+  decided between V1 and V2.
+- **Usage.** `prompt_tokens`, `completion_tokens` and `total_tokens` are all required. Missing, null,
+  negative, non-integer or contradictory usage is never a free call. Reported expenditure is never reduced
+  silently.
+- **Structured output.** Strict `json_schema` is used where supported, with independent strict application
+  validation. The output parser is not relaxed.
+- **Retries.** Transport retries never create an extra billable submission. Retries happen only for proven
+  safe outcomes. Uncertain writes, lost responses and read timeouts are never blindly repeated. Deadline,
+  attempt count, consent, kill switch, price, reserved capacity and provenance are verified before every new
+  submission.
+- **Voice.** `shubh` is the only enabled Bulbul v3 voice. The list stays configurable for future approved
+  voices. No client-selected provider voices. No automatic fallback to Bulbul v4 Flash. Locale mapping:
+  `or`→`od-IN`, `hi`→`hi-IN`, `en`→`en-IN`. Application language identifiers are preserved. Mocked tests make
+  no native-speaker quality claim.
+- **Model output.** Model output is untrusted. Independent application validation rejects unexpected fields,
+  malformed JSON, invalid wages, unsupported dates and unauthorized instructions before any mutation. No
+  automatic job publication, dispute action or financial action.
+- **Voice-assisted employer flow.** Employer → consent → STT → sanitise → parse → editable draft → human
+  review. No automatic job creation or publication. No employer wage or date change without confirmation. No
+  raw audio or transcript persistence. STT and parsing reservations are separate. No automatic STT re-charge
+  after a parse failure. Manual fallback is kept.
+- **Pending.** WebM and M4A decoding needs a focused dependency proposal and owner approval. No hand-written
+  container parsers. WAV is the only supported STT container until then.

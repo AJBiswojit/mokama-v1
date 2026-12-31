@@ -71,8 +71,9 @@ TTS_V3_SPEAKERS: Final = frozenset(
 #: Only the documented default voice is approved for this product. Widening requires owner approval.
 TTS_APPROVED_SPEAKERS: Final = frozenset({"shubh"})
 
-# Language model. Reasoning is set explicitly; ``medium`` is the documented default.
-LLM_REASONING_EFFORT: Final = "medium"
+# Language model. Reasoning is disabled explicitly with JSON null (never the string "null" and never
+# omitted). Owner decision D-19-F. Null also changes the default temperature on sarvam-105b.
+LLM_REASONING_EFFORT: Final = None
 LLM_MAX_RESPONSE_BYTES: Final = 256 * 1024  # PROPOSED
 LLM_MAX_CONTENT_CHARS: Final = 16_000  # PROPOSED
 

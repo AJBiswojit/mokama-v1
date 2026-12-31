@@ -79,7 +79,9 @@ def test_request_names_the_approved_model_with_explicit_reasoning_and_output_cei
 ) -> None:
     body = build_request(feature, SYNTHETIC_USER)
     assert body["model"] == LLM_MODEL == "sarvam-105b"
-    assert body["reasoning_effort"] == LLM_REASONING_EFFORT == "medium"
+    assert "reasoning_effort" in body  # present, never omitted
+    assert body["reasoning_effort"] is None  # JSON null, not the string "null"
+    assert LLM_REASONING_EFFORT is None
     assert body["max_tokens"] in (512, 768)
     assert body["stream"] is False
     assert body["response_format"]["type"] == "json_schema"
@@ -145,6 +147,24 @@ def test_usage_is_normalised_with_cached_tokens_charged_at_the_full_input_rate()
         (
             _envelope(usage={"prompt_tokens": -1, "completion_tokens": 1}),
             FailureKind.MALFORMED_RESPONSE,
+        ),
+        (
+            _envelope(usage={"prompt_tokens": 300, "completion_tokens": 120}),
+            FailureKind.MALFORMED_RESPONSE,  # total_tokens missing
+        ),
+        (
+            _envelope(usage={"prompt_tokens": 300, "completion_tokens": 120, "total_tokens": None}),
+            FailureKind.MALFORMED_RESPONSE,
+        ),
+        (
+            _envelope(usage={"prompt_tokens": 300, "completion_tokens": 120, "total_tokens": 999}),
+            FailureKind.MALFORMED_RESPONSE,  # contradictory
+        ),
+        (
+            _envelope(
+                usage={"prompt_tokens": 300.0, "completion_tokens": 120, "total_tokens": 420}
+            ),
+            FailureKind.MALFORMED_RESPONSE,  # non-integer
         ),
         (
             _envelope(usage={"prompt_tokens": "300", "completion_tokens": 1}),

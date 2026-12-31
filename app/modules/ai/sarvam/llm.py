@@ -113,8 +113,10 @@ class _Choice(StrictModel):
 class _Usage(StrictModel):
     model_config = StrictModel.model_config | {"extra": "ignore"}
 
+    # All three counts are required. Partial usage is treated as unbilled-unknown, not as free.
     prompt_tokens: int = Field(ge=0)
     completion_tokens: int = Field(ge=0)
+    total_tokens: int = Field(ge=0)
 
 
 class _Envelope(StrictModel):
@@ -144,6 +146,10 @@ def parse_envelope(raw: bytes) -> LLMOutput:
         raise ProviderFailureError(FailureKind.OVERSIZED_RESPONSE)
     if envelope.usage is None:
         raise ProviderFailureError(FailureKind.MISSING_USAGE)
+    usage_in = envelope.usage
+    if usage_in.total_tokens != usage_in.prompt_tokens + usage_in.completion_tokens:
+        # Contradictory usage cannot be reconciled safely. Never treat it as a free call.
+        raise ProviderFailureError(FailureKind.MALFORMED_RESPONSE)
     # No cached-input figure is reported on the documented contract, so every prompt token is
     # charged at the full input rate. This is the conservative reading.
     usage = LLMUsage(
