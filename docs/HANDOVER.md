@@ -4,15 +4,15 @@
 > tracker), then this file, then `git status` and `git log` on `arena/0cd79aa4-mokama-v1`. The repository
 > is the source of truth. Update the tracker at every substantive checkpoint.
 
-## Current task — Prompt 19 Batch 19C-2 (authenticated TTS, notifications only)
+## Current task — Prompt 19 Batch 19C-2 closure (authenticated TTS, notifications only)
 
-- Tracker: `docs/PROMPT_19_IMPLEMENTATION_STATUS.md`, section "Batch 19C-2 implementation record". Owner decisions: `docs/DECISIONS.md` D-19-M.
-- Built: `POST /api/v1/ai/tts` (notification identity only, server-resolved text, `en`, `hi`, `or`, `shubh`), private keyed-digest cache in private storage, `ai_tts_audio` index (migration `0014`), storage `delete_final`, hourly `TTS_CACHE_SWEEP` on the existing scheduler, TTS price `sarvam-bulbul-v3-tts-payg` (dev and test provisioning only; not production).
-- Verified by named tests: privacy of the wire request, budget and kill switch, quota (60 per rolling hour, cache hits counted), consent (refusal before any spend), fallback to `AI_UNAVAILABLE`, cache hit and miss, 30-day retention and expiry boundary, sweep and retried deletion, database immutability of the index, and symlink-safe deletion.
-- Defects fixed during the batch are listed in the tracker (migration trigger, expired-row slot, scheduler decorator and return type, hourly entity identity). A stale 77-table inventory was corrected to 80 with the count verified against the migrations.
-- Known residuals: a narrow consent-withdrawal race on the cache-hit path (fails closed; quota not refunded); the platform default per-minute limiter sits in front of the AI quota. Implementation choices awaiting owner confirmation are labelled in D-19-M.
-- Not done: job-summary TTS (tracked follow-up, not activated), production price provisioning, live provider calls, and the voice draft flow (19C-3).
-- Verdict: implemented and verified for notifications only (full suite 2,342 passed, 0 failed, coverage 86.65%). Not production-enabled; see the tracker's 19C-2 record.
+- Tracker: `docs/PROMPT_19_IMPLEMENTATION_STATUS.md`, section "Batch 19C-2 closure record" (evidence, schema inventory, privilege reconciliation, the A to Z matrix, residuals). Owner decisions: `docs/DECISIONS.md` D-19-M, including the closure decisions A to E. No item is labelled awaiting owner confirmation.
+- Built: `POST /api/v1/ai/tts` (notification identity only, server-resolved text, `en`, `hi`, `or`, `shubh`), a private per-recipient keyed-digest cache in private storage, the `ai_tts_audio` index (`0014`, then `0015` for generation-anchored retention), storage `delete_final`, and the hourly `TTS_CACHE_SWEEP` on the existing scheduler.
+- Closure changes: a consent withdrawal committed between the cache read and the delivery re-check now releases that request's own quota charge (token-owned refund, no provider call, no reservation). Retention now starts at successful generation (`generated_at`, `expires_at = generated_at + 30 days`, set once at activation). The retention guard refuses any other write to those columns.
+- Migration head: `0015_ai_tts_generation_anchor`. Application tables: 80 at head (0011: 72, 0012: 73, 0013: 79, 0014: 80, 0015: 80). ORM and physical table sets are identical.
+- Known residuals: the platform default per-minute limiter sits in front of the AI quota. Odia copy has no native-review record in the repository (see the tracker). Job-summary TTS is a mandatory tracked follow-up and is not activated.
+- Not done: job-summary TTS, production price provisioning (dev and test only), live provider calls, and the voice draft flow (19C-3).
+- Verdict: see the tracker's closure record.
 
 ## Previous task — Prompt 19 Batch 19C-1 closure (authenticated STT)
 

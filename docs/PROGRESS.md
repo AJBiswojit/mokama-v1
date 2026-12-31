@@ -118,8 +118,8 @@ evidence); fresh-rebuild migration evidence re-run to head `0011_safety_report_u
 
 ## Prompt 19 — AI module (active branch; tracked in its own status document)
 
-- Authoritative tracker: `docs/PROMPT_19_IMPLEMENTATION_STATUS.md`. Batch 19C-1 (authenticated STT) is accepted. Batch 19C-2 (authenticated TTS, notifications only, `shubh`, `en`/`hi`/`or`) is implemented with its evidence in the tracker's 19C-2 record and the owner decisions in `docs/DECISIONS.md` D-19-M.
-- Migrations: head `0014_ai_tts_audio` (adds the private TTS audio index `ai_tts_audio`).
+- Authoritative tracker: `docs/PROMPT_19_IMPLEMENTATION_STATUS.md`. Batch 19C-1 (authenticated STT) is accepted. Batch 19C-2 (authenticated TTS, notifications only, `shubh`, `en`/`hi`/`or`) is implemented and closed with the evidence in the tracker's 19C-2 closure record (the earlier implementation record is in the same tracker) and the owner decisions in `docs/DECISIONS.md` D-19-M.
+- Migrations: head `0015_ai_tts_generation_anchor` (`0014_ai_tts_audio` adds the private TTS audio index `ai_tts_audio`; `0015` anchors retention to successful generation with `generated_at`).
 - Not done: job-summary TTS (tracked follow-up, not activated), voice draft flow (19C-3), production price provisioning, and any live provider call or spend.
 
 ## Prompt 17 — Disputes and adjudication (active branch)

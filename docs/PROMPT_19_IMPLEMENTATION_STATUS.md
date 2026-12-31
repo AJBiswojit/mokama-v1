@@ -19,6 +19,7 @@ The repository is the source of truth; this file is updated at every substantive
 | `f972926` | Batch 19A consent, quota, privacy and optional evaluation retention (owner-acknowledged as substantial intermediate progress). Targeted: consent HTTP, job parse, quota, consent races, retention (9), privacy markers, migrations (54). Migration drill on `mokama_migrations_test`: exit 0. Strict mypy clean in `/tmp/lockvenv` (357 files). |
 | `d088475` (Batch 19B; with `a9e060c`, `74a61a0`) | Rolling 60-minute TTS and AI feedback quotas (`a9e060c`); request-identity fixture repair (`74a61a0`); offline Sarvam HTTP adapters, resilience, Redis circuit breaker and admission (`d088475`). Full AI regression: **327 passed, exit 0** (unit and integration `test_ai_*` and `test_sarvam_*`). Strict mypy clean (373 files); ruff clean. Not full-gated. |
 | Batch 19C-1 closure commit (the commit that adds the closure record; its hash is the branch head after this change) | **Authenticated STT: ACCEPTED, ready for 19C-2.** Final regression, `make check` (locked), docs check and migration drill recorded in the closure section. Consent race defect and STT stale-lease defect fixed. | See "Batch 19C-1 closure record". |
+| Batch 19C-2 closure (documentation commit that adds the record; code in `3bfca76`, `1629f7e`, implementation `fd73ac4`) | **Authenticated TTS, notifications only: TTS ACCEPTED — READY FOR BATCH 19C-3.** Full suite 2,365 passed, coverage 86.71%; `make check`, `make docs-check`, migration evidence (0015, head) recorded in the closure section. Not production-enabled. | See "Batch 19C-2 closure record". |
 | `0ab664e` | **AI discrepancy resolution** (current head of this branch's AI work) | Targeted: 180 passed, exit 0 (discrepancy service 13, discrepancy HTTP 6, reconciliation, budget, concurrency, price versions, job parse, identity, admin security, migrations, unit identity/pricing). Migration drill on `mokama_migrations_test`: fresh head, single head, `alembic check` clean, guarded downgrade refusal with populated money, 0011→0012→0013 re-upgrade. Not full-gated. |
 
 Earlier checkpoints: `c897222` (1,012 + 649 = 1,661; 85.97%; head `0012`; 73 tables); `7811319`/`1f8d39a` (998 + 626 = 1,624; 85.99%; head `0011`; 72 tables).
@@ -405,9 +406,9 @@ Scope, as approved in D-19-M: `POST /api/v1/ai/tts` speaks only the caller's own
 
 ### Known residuals (recorded, not hidden)
 
-- **Consent race on hit (narrow).** A withdrawal committed between the consent pre-check and the cache-hit re-check is refused at the hit, but the quota unit charged at the pre-check is not refunded. This fails closed and no audio is delivered. Recorded for owner review.
+- **Consent race on hit (closed in the 19C-2 closure).** A withdrawal committed between the consent pre-check and the cache-hit re-check is refused at the hit. The quota charge made for that request is now released through the token-owned refund (`tts.synthesize_notification`). Evidence: `tests/integration/test_ai_tts_consent_race.py`.
 - **Platform default rate limit.** The platform's default per-account limit (60 per minute, `app/core/ratelimit.py`) sits in front of every authenticated route. It fires before the hourly AI quota in a burst. The HTTP quota test therefore fills the AI counter directly, as the STT suite does; the AI quota's own behaviour is verified against the real counter.
-- **Implementation choices awaiting owner confirmation** (labelled in D-19-M, not owner decisions): per-recipient cache scoping, admission-based expiry, and the hourly-sweep scheduler mechanism.
+- **Implementation choices**: per-recipient cache scoping (D-19-M A), generation-anchored expiry (D-19-M B, migration `0015`), and the hourly sweep (D-19-M C) are owner-approved decisions, recorded in D-19-M. No label remains awaiting owner confirmation.
 - **Not activated:** job-summary TTS (D-19-M item 2); production provisioning of the TTS price (dev and test only); no live provider call, no spend.
 
 ### Validation
@@ -419,4 +420,134 @@ Scope, as approved in D-19-M: `POST /api/v1/ai/tts` speaks only the caller's own
 
 ### Verdict
 
-**19C-2 TTS: IMPLEMENTED AND VERIFIED for notifications only, with the residuals listed above. Not production-enabled.** Activation remains gated by owner review of the job-summary follow-up, production price provisioning, and the implementation choices in D-19-M, which are labelled pending owner confirmation. No live provider call and no spend occurred.
+**19C-2 TTS: IMPLEMENTED AND VERIFIED for notifications only, with the residuals listed above. Not production-enabled.** Activation remains gated by owner review of the job-summary follow-up and production price provisioning. The implementation choices in D-19-M are owner decisions (closure A to E), not pending items. No live provider call and no spend occurred.
+
+## Batch 19C-2 closure record (TTS, notifications only, 2026-12-29)
+
+Closure commits on `arena/0cd79aa4-mokama-v1`, on top of the 19C-2 implementation `fd73ac4`: `3bfca76` (consent race refund, migration `0015`, closure tests), `1629f7e` (S3 deletion key rule and its test), and the documentation commit that adds this record. The exact pushed head is stated in the verdict below.
+
+### Verdict
+
+**TTS ACCEPTED — READY FOR BATCH 19C-3**
+
+Exact pushed head: the documentation commit that introduces this record. Its SHA is reported with the push and verified equal to `origin/arena/0cd79aa4-mokama-v1`.
+
+Scope is unchanged: notification TTS only, `en`, `hi` and `or` from the reviewed catalogue, speaker `shubh`, authenticated owner-only access. Job-summary TTS is a mandatory tracked follow-up and is not activated. No live provider call, no real spend, no production activation, no `main` change, no PR, no merge, no 19C-3.
+
+### Closure items and evidence
+
+1. **Owner decisions recorded.** D-19-M records A (per-recipient cache isolation), B (30 days from successful generation via durable `generated_at`), C (hourly `TTS_CACHE_SWEEP` under SELF_MANAGED), D (serving a valid cached entry during provider unavailability, only under the listed conditions; an explicitly disabled feature rejects everything), and E (`.local/` ignored; no generated audio committed). The "awaiting owner confirmation" labels are removed from `DECISIONS.md`, this tracker and `HANDOVER.md`.
+
+2. **Consent/quota race (defect found and fixed).** Before the fix, a withdrawal committed between the read-only consent pre-check and the cache-delivery re-check was refused, but the TTS quota charge made at admission was not released. The fix (`app/modules/ai/tts.py`, `synthesize_notification`) releases that request's own charge through the existing token-owned `quota.refund` on any failure before delivery. Nothing downstream runs after that failure, so no provider request, reservation, or audio exists. The refund removes only the matching token, so it never touches a concurrent legitimate charge, and a repeated refund is a no-op.
+   - Deterministic injection: the withdrawal commits in its own task (a concurrent request's transaction) after the cache read returns the audio as active and before the service's own consent re-check. An earlier draft injected the withdrawal before the read; that path is caught by the existing `_generate` refund and did not exercise the new code, so it was discarded.
+   - Mutation check: with the new refund removed, `test_withdrawal_before_delivery_refuses_and_releases_only_its_own_charge[AI_PROCESSING]`, `[VOICE_PROCESSING]` and `test_concurrent_legitimate_charge_survives_the_refused_request_refund` fail. With the fix restored, all 7 race tests pass.
+   - Withdrawal after a potentially billable provider submission is not treated as zero expenditure. That path is unchanged: the charge stays and the reservation settles or stays UNKNOWN.
+
+3. **Withdrawal, re-grant and no revival (both purposes).** `test_withdraw_regrant_then_new_identity_and_no_revival_of_the_old_audio[AI_PROCESSING]` and `[VOICE_PROCESSING]` verify: grant, generate, withdraw one required purpose, immediate `AI_CONSENT_REQUIRED` with no provider submission, re-grant before physical deletion, a new random object and identity on the next generation, the invalidated row refused by `tts_cache.activate` (returns False), and a sweep that deletes only the old object while the replacement remains readable and serves as a private hit with no new submission.
+
+4. **Outdated consent version.** `test_outdated_consent_notice_version_cannot_serve_cached_audio` shows that after the catalogue version changes, a cached entry returns `AI_CONSENT_VERSION_OUTDATED` before any charge, delivery or provider submission.
+
+5. **Retention anchored to generation (D-19-M B).** Migration `0015_ai_tts_generation_anchor` adds `generated_at`, makes `expires_at` nullable, and requires `expires_at = generated_at + 30 days` on an active row. Retention is written once, by the pending-to-active transition in `tts_cache.activate`. The database guard refuses any other write to `generated_at` or `expires_at`, including on invalidated or never-generated rows, which the first version left to a CHECK. Evidence: `test_retention_clock_starts_at_generation_not_at_admission` (admission at 10:00, generation at 10:12: expiry is generation plus 30 days), `test_pending_entry_carries_no_retention_instant_before_generation` (a pending row with a retention instant is refused by `ai_tts_retention_anchor`), and the restricted-role test below. The downgrade is refused while rows exist that the 0014 window would reject; it restores the exact 0014 guard before dropping the column. The upgrade is refused over existing rows.
+
+6. **Schema and migration inventory.** See the next section.
+
+6a. **Storage deletion extension.** `S3Storage.delete_final` previously accepted any `final/` key. It now applies the same random 64-hex basename rule as `LocalStorage` (`1629f7e`), so a malformed key cannot name another object. A missing object is success. `tests/unit/test_storage_s3_delete.py` checks the bucket and key sent, the repeated delete, and refusal of 10 malformed or foreign keys before any client call. A mutation that restores the prefix-only rule fails 7 of those cases.
+
+7. **Restricted runtime role.** See "Privilege reconciliation" below.
+
+8. **A–Z matrix.** See below. The closure's lettered list is not stored in the repository, so the A–Z mapping here is this batch's own mapping of the TTS requirements. It reuses existing node IDs, and each row states its limitation.
+
+### Schema and migration inventory (fresh scratch database, `mokama_schema_scratch_test`)
+
+Each step was an `alembic upgrade` on a freshly created scratch database, counted in `public`:
+
+| Revision | Application tables | Alembic version table | Extension-owned tables |
+|---|---|---|---|
+| `0011_safety_report_urgency` | 72 | yes | none |
+| `0012_hourly_attendance_findings` | 73 | yes | none |
+| `0013_ai_module` | 79 | yes | none |
+| `0014_ai_tts_audio` | 80 | yes | none |
+| `0015_ai_tts_generation_anchor` (head) | 80 | yes | none |
+
+- Migration additions: `0013` adds six AI tables (`ai_price_versions`, `ai_price_closures`, `ai_budget_counters`, `ai_reservations`, `ai_attempts`, `ai_evaluation_records`). `0014` adds `ai_tts_audio`. `0015` adds no table: it adds the `generated_at` column, the `ai_tts_retention_anchor` check, the guard function body, and the column grant.
+- ORM-registered application tables (`Base.metadata`): 80. Physical application tables at head: 80. The two name sets are identical (none missing, none extra).
+- The 80 is re-derived from the migrations and the ORM, not adjusted to match a test.
+- `alembic heads`: single head `0015_ai_tts_generation_anchor`. `alembic check` at head: "No new upgrade operations detected", exit 0.
+- Downgrade refusal with populated facts: a pending row (no retention instant) was inserted on the scratch database with FK checks disabled, for this check only. `alembic downgrade 0014_ai_tts_audio` exited 1 with "refusing to downgrade AI TTS retention anchor"; the revision stayed at `0015`. The row was then deleted, the downgrade succeeded (exit 0), the re-upgrade to head succeeded (exit 0), and `alembic check` was clean (exit 0).
+- The existing migration suite passes on `mokama_migrations_test` (round trip, autogenerate-diff, privilege allowlists, and the head assertions moved to `0015`).
+
+### Privilege reconciliation
+
+`test_tts_lifecycle_and_privilege_boundaries_under_mokama_app` (`tests/integration/test_ai_tts_restricted_runtime.py`) runs every TTS step on an engine that authenticates as `mokama_app`, and asserts `current_user` and `session_user` both equal `mokama_app`. Steps executed as the runtime role: source resolution, consent lookup, price lookup, reservation and attempt, submission, settlement, publication (pending to active, which writes `generated_at` and `expires_at` under the `0015` column grant), cache hit, consent withdrawal and invalidation, the scheduled sweep (physical deletion), and UNKNOWN handling (a read timeout keeps the reservation UNKNOWN).
+
+Denials, each in its own transaction and matched on its exact cause:
+- `DELETE FROM ai_tts_audio`, `UPDATE ai_tts_audio SET cache_digest`, `DELETE FROM ai_price_versions`, `DELETE FROM ai_attempts`, `DELETE FROM ai_reservations`, `UPDATE ai_budget_counters SET limit_micro_inr`: "permission denied" (no grant).
+- `UPDATE ai_tts_audio SET expires_at = expires_at + 1 day` and `SET generated_at = now()`: "retention instant is immutable" (granted column, refused by the guard).
+
+No broad runtime privilege was added. The only new grant is column-scoped `UPDATE (generated_at, expires_at)` on `ai_tts_audio`.
+
+### A–Z matrix (existing node IDs; `tests/` paths; PASS / PARTIAL / FAIL)
+
+Node IDs are shown without the module prefix when the file is unambiguous. Full IDs are in the test modules named in each row.
+
+| Item | Requirement | Status | Node IDs and executed assertions | Limitation |
+|---|---|---|---|---|
+| A | Authenticated endpoint only | PASS | `test_ai_tts_http.py::test_http_requires_authentication` (401, nothing submitted) | none |
+| B | Own authorised notifications only; foreign and missing are indistinguishable | PASS | `test_ai_tts_service.py::test_another_users_notification_is_not_found_and_spends_nothing`, `::test_missing_notification_is_indistinguishable_from_a_foreign_one`, `test_ai_tts_http.py::test_http_another_users_notification_is_404_and_submits_nothing` | none |
+| C | Server-side text resolution; no arbitrary text; strict request body | PASS | `test_ai_tts_http.py::test_http_rejects_unknown_fields_and_missing_identity`; `tests/unit/test_ai_tts_policy.py::test_only_the_notification_source_kind_is_registered` | none |
+| D | en, hi, or from the reviewed catalogue; no machine translation | PARTIAL | `test_ai_tts_http.py::test_http_generates_private_wav_then_serves_a_hit_without_a_submission`; `tests/unit/test_ai_tts_policy.py::test_digest_changes_with_every_identity_field` (locale `or`) | No native-review record for Odia is in the repository. Odia here is the existing reviewed notification catalogue. Job-summary Odia needs native review and is deferred. |
+| E | `shubh`, `bulbul:v3`, WAV 22,050 Hz, provider caching disabled | PASS | `test_ai_tts_service.py::test_real_adapter_sends_the_approved_request_and_returns_decoded_wav` asserts `speaker == shubh`, `model == bulbul:v3`, `language_code == hi-IN`, `enable_cached_responses is False`, `speech_sample_rate == 22050`, `output_audio_codec == wav` | Wire request checked against a fake transport; no live call |
+| F | Cache key hash(text, language, voice) with per-recipient isolation (D-19-M A) | PASS | `tests/unit/test_ai_tts_policy.py::test_digest_changes_with_every_identity_field` (includes `account`, source, locale, speaker, model, rate); `::test_digest_is_keyed_so_a_guess_cannot_be_confirmed_without_the_secret` | none |
+| G | Private storage, random keys, authorised access only | PASS | `test_ai_tts_http.py::test_http_stored_object_is_private_and_not_the_request_path`; `tests/unit/test_ai_tts_policy.py::test_local_delete_refuses_keys_outside_final_and_malformed_identities`; `tests/unit/test_storage_s3_delete.py::test_malformed_or_foreign_keys_are_refused_before_any_client_call` (S3 uses the same key rule) | S3 deletion verified against a fake client only, not a real bucket |
+| H | Rate limit 60 per rolling hour, cache hits included | PASS | `test_ai_tts_http.py::test_http_quota_includes_cache_hits` | The platform per-minute limiter fires first in a burst; the test fills the hourly counter directly |
+| I | Both AI_PROCESSING and VOICE_PROCESSING required | PASS | `test_ai_tts_service.py::test_missing_voice_consent_is_refused_before_any_submission`; `test_ai_tts_consent_race.py::test_withdrawal_before_delivery_refuses_and_releases_only_its_own_charge[AI_PROCESSING]` and `[VOICE_PROCESSING]` | none |
+| J | Consent enforced on every hit, before submission and before delivery | PASS | `test_ai_tts_service.py::test_withdrawing_voice_consent_denies_hits_and_invalidates_the_audio`; `test_ai_tts_consent_race.py::test_withdraw_regrant_then_new_identity_and_no_revival_of_the_old_audio[AI_PROCESSING]` and `[VOICE_PROCESSING]` (immediate denial, no provider call) | none |
+| K | Refusals: 403 AI_CONSENT_REQUIRED, 409 AI_CONSENT_VERSION_OUTDATED; no spend | PASS | `test_ai_tts_http.py::test_http_missing_voice_consent_returns_403_and_submits_nothing`; `test_ai_tts_consent_race.py::test_outdated_consent_notice_version_cannot_serve_cached_audio` (409, no charge, no submission) | none |
+| L | Withdrawal race releases only its own charge, with no audio or provider call (closure item 2) | PASS | `test_ai_tts_consent_race.py::test_withdrawal_before_delivery_refuses_and_releases_only_its_own_charge[AI_PROCESSING]`, `[VOICE_PROCESSING]`. Mutation check: these fail with the fix removed | The race is injected deterministically at the read-to-recheck window, not by thread timing |
+| M | A concurrent legitimate charge is never refunded | PASS | `test_ai_tts_consent_race.py::test_concurrent_legitimate_charge_survives_the_refused_request_refund` (the legitimate token remains in the window) | none |
+| N | Repeated refund of one charge is idempotent | PASS | `test_ai_tts_consent_race.py::test_repeated_cleanup_of_one_charge_removes_it_once`; existing `tests/integration/test_ai_stt_quota.py::test_refund_is_idempotent` | none |
+| O | Redis failure during compensation: refusal still reaches the caller; over-count, never over-credit | PASS | `test_ai_tts_consent_race.py::test_redis_failure_during_compensation_keeps_the_refusal_and_over_counts` (the original `AI_CONSENT_REQUIRED` surfaces; the warning `ai_quota_refund_failed` is logged; the unreleased charge remains) | The over-count lasts until the rolling window expires |
+| P | Withdraw, re-grant, old audio never revived, new identity, cleanup never deletes the replacement; both purposes (closure lifecycle) | PASS | `test_ai_tts_consent_race.py::test_withdraw_regrant_then_new_identity_and_no_revival_of_the_old_audio[AI_PROCESSING]`, `[VOICE_PROCESSING]` | none |
+| Q | Monthly ₹800 TTS allocation, not a new budget | PASS | `tests/unit/test_ai_tts_policy.py::test_tts_is_billed_at_the_monthly_tts_allocation_not_a_new_budget` | none |
+| R | ₹3.00 per 1,000 characters, exactly 3,000 micro-INR per billable character | PASS | `tests/unit/test_ai_tts_policy.py::test_tts_cost_is_exact_per_character_at_three_rupees_per_thousand`, `::test_tts_price_record_is_the_verified_pay_as_you_go_version`; operator dry run and scratch apply (see below) | The scratch apply is a development database, not production |
+| S | D-19-J 90-day verification window | PASS | `tests/unit/test_ai_tts_policy.py::test_tts_price_is_admissible_on_its_verification_day_and_stale_after_d19j_window` | none |
+| T | Missing or stale price: zero submission | PASS | `test_ai_tts_service.py::test_missing_price_refuses_with_zero_submission` | none |
+| U | Kill switch and disabled feature reject everything, including hits | PASS | `test_ai_tts_http.py::test_http_disabled_feature_is_ai_unavailable_and_submits_nothing`; `test_ai_tts_service.py::test_refused_gate_provider_and_storage_spend_nothing` | none |
+| V | Fail closed to AI_UNAVAILABLE manual fallback | PASS | `test_ai_tts_http.py::test_http_provider_failure_falls_back_to_ai_unavailable_not_silence`; `test_ai_tts_service.py::test_unknown_provider_outcome_fails_closed_and_keeps_its_exposure`; `::test_storage_write_failure_falls_back_and_invalidates_the_entry` | none |
+| W | Retention at most 30 days from generation; immutable expiry; database refuses extension and deletion | PASS | `test_ai_tts_consent_race.py::test_retention_clock_starts_at_generation_not_at_admission`, `::test_pending_entry_carries_no_retention_instant_before_generation`; `test_ai_tts_service.py::test_database_refuses_expiry_extension_and_deletion_of_audio_rows`; `tests/unit/test_ai_tts_policy.py::test_retention_is_at_most_thirty_days` | none |
+| X | Cache hits never extend retention; exact expiry boundary (serve one microsecond before, refuse at the instant) | PASS | `test_ai_tts_service.py::test_generates_once_then_serves_the_cache_without_a_second_submission` (`expires_at` unchanged after a hit); `::test_expiry_is_exact_one_microsecond_before_serves_and_at_the_instant_refuses` | none |
+| Y | Hourly durable sweep: idempotent, bounded, retried with backoff, physical deletion, orphan recovery; hourly identity | PASS | `test_ai_tts_service.py::test_sweep_deletes_expired_audio_and_leaves_accounting_untouched`, `::test_failed_deletion_is_retried_with_backoff_until_confirmed`, `::test_orphaned_pending_entry_is_invalidated_and_its_absent_key_is_idempotent`, `::test_sweep_invalidates_audio_whose_source_notification_is_gone`; `tests/integration/test_scheduler_tts_sweep.py::test_tts_sweep_is_an_hourly_recurring_spec`, `::test_materialiser_creates_one_sweep_per_hour_and_never_duplicates` | The 24-hour physical deletion target is shown by the sweep and schedule behaviour, not by a wall-clock run |
+| Z | Privacy and accounting: only the approved notification text is sent; deletion never alters accounting; `mokama_app` privileges (see privilege section) | PASS | `test_ai_tts_service.py::test_sweep_deletes_expired_audio_and_leaves_accounting_untouched`; `test_ai_tts_service.py::test_real_adapter_sends_the_approved_request_and_returns_decoded_wav` (payload keys); `test_ai_tts_restricted_runtime.py::test_tts_lifecycle_and_privilege_boundaries_under_mokama_app`; `tests/unit/test_ai_tts_policy.py::test_speakable_text_refuses_bounds_control_characters_and_contact_details` | Privacy evidence covers the notification source only. Job-summary privacy is deferred with job-summary TTS |
+
+Coverage gaps: none demonstrated. Two items remain PARTIAL-by-limitation: D (Odia native review evidence) and the wall-clock deletion target in Y. Neither is a defect in the implementation under the owner's scope.
+
+### Price provisioning (operator script, development only)
+
+- Dry run: `python scripts/provision_ai_price.py --catalogue sarvam-bulbul-v3-tts-payg --verified-on 2026-12-29 --reason "Official Sarvam pricing page reviewed 2026-12-29"` prints `rate_micro_inr=3000000` per 1,000 characters, `effective_from=2026-12-29T00:00:00+05:30`, `expires_at=none`, source `https://docs.sarvam.ai/api/getting-started/pricing`. Nothing written.
+- Apply on the scratch development database `mokama_schema_scratch_test` only: `--apply`, typed confirmation `PROVISION` in a pseudo-terminal. Result: `state=provisioned`, one row. The stored row: `rate_micro_inr 3000000`, `currency INR`, `expires_at NULL`, `verified_on 2026-12-29`, `source_url https://docs.sarvam.ai/api/getting-started/pricing`, `created_at` recorded. The schema has no free-text reason column, so provenance is the source URL, verification date and creation time.
+- Not applied to `mokama_test`: its price rows are immutable and the `no_price` tests depend on an empty table. Test fixtures provision through the same `provision_catalogue` function. No production provisioning was performed.
+
+### Defects found and fixed in this closure
+
+1. Consent race on the cache-hit path: the TTS quota charge was not released. Fixed in `synthesize_notification`; tests fail without the fix.
+2. Admission-anchored expiry (`0014` `ai_tts_expiry_window`): replaced by generation anchoring in `0015`.
+3. Retention guard gap: a write to `generated_at` on a row that never had a retention instant was refused only by the CHECK constraint. The guard now refuses it directly.
+4. Test-side: the first race injection took the wrong code path, and the Redis counter helper leaked across accounts because Redis is not cleared between tests. Both corrected; the helper is scoped to the account's counter digest.
+
+### Validation
+
+- `make check VENV=/tmp/lockvenv`: exit 0 on the final tree (ruff lint and format, mypy 404 files, cheap checks). Log: `/tmp/make_check_closure2.log`.
+- `make docs-check`: 9 of 9 passed, exit 0. Log: `/tmp/docs_check_closure.log`.
+- `git diff --check`: exit 0.
+- Targeted TTS, race, restricted-role, scheduler, STT restricted-runtime, rolling and STT quota, grants, migrations, auth-schema migration, 0012 drill, and scheduler contracts: 186 passed, exit 0 (before the S3 change). The S3 unit file adds 12 tests, passing in the full run.
+- Final-tree full suite: see above.
+- Full suite on the final tree (with the S3 change), CI coverage gate (`--cov=app --cov-fail-under=85`): **2,365 passed, 0 failed, exit 0**, coverage **86.71%** (floor 85%), 2,834.86 s. Log: `/tmp/full_suite_closure_final.log`. The earlier closure run on the pre-S3 tree was 2,353 passed, 86.68%.
+
+### Residuals and limitations (recorded, not hidden)
+
+- The platform per-minute limiter sits in front of the AI quota; the hourly quota is verified against the real counter.
+- Odia: no native-review record in the repository. Notifications use the existing reviewed catalogue. Job-summary Odia is deferred.
+- The S3 private storage backend's `delete_final` is tested with a recording fake client only (`tests/unit/test_storage_s3_delete.py`): it checks the bucket and key sent, the idempotent absent-object case, and that every malformed or foreign key is refused before any client call. It is not run against a real bucket in this sandbox.
+- The 24-hour physical-deletion target is not proven by a wall-clock run.
+- Job-summary TTS is a mandatory tracked follow-up and is not activated.
+- Production price provisioning, production activation, live provider calls and spend are out of scope and have not occurred.
