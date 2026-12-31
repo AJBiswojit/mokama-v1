@@ -6,7 +6,7 @@ import datetime as dt
 import uuid
 from typing import Any
 
-from sqlalchemy import select, text, update
+from sqlalchemy import func, select, text, update
 
 from app.core.uow import TransactionSession
 from app.db.models.ai import AIAttempt, AIBudgetCounter, AIPriceVersion, AIReservation
@@ -183,3 +183,19 @@ async def counters_snapshot(
         "reserved": int(row.reserved_micro_inr),
         "unknown": int(row.unknown_micro_inr),
     }
+
+
+async def open_discrepancy_count(session: TransactionSession) -> int:
+    """Discrepancies whose reservation is still UNKNOWN (authoritative charge above reservation)."""
+    from app.db.models.trust_ops import AuditLog
+
+    count = await session.execute(
+        select(func.count())
+        .select_from(AuditLog)
+        .join(AIReservation, AIReservation.id == AuditLog.entity_id)
+        .where(
+            AuditLog.action == "ai.reconcile_discrepancy",
+            AIReservation.state == "unknown",
+        )
+    )
+    return int(count.scalar_one())

@@ -46,6 +46,7 @@ async def _reserve(sessionmaker: Any, **overrides: Any) -> dict[str, Any]:
         "max_attempts": 1,
         "now": NOW,
         "enabled": True,
+        "intent": FP,
     }
     params.update(overrides)
     result: dict[str, Any] = {}

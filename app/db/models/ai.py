@@ -107,6 +107,7 @@ class AIReservation(UUIDPrimaryKey, Base):
     )
     max_attempts: Mapped[int] = mapped_column(Integer, nullable=False)
     reserved_micro_inr: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    intent_fingerprint: Mapped[str] = mapped_column(Text, nullable=False)
     actual_micro_inr: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     state: Mapped[str] = mapped_column(Text, nullable=False)
     release_reason: Mapped[str | None] = mapped_column(Text, nullable=True)

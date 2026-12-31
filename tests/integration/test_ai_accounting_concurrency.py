@@ -20,6 +20,7 @@ from sqlalchemy import select
 
 from tests.integration.test_ai_budget import (
     BOUND,
+    FP,
     MODEL,
     NOW,
     PER_ATTEMPT,
@@ -42,6 +43,7 @@ def _params(key: str, **overrides: Any) -> dict[str, Any]:
         "max_attempts": 1,
         "now": NOW,
         "enabled": True,
+        "intent": FP,
     }
     params.update(overrides)
     return params

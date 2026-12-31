@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import uuid
 from typing import Any
 
 import pytest
@@ -21,6 +22,7 @@ GOOD = '{"trade": "mason", "city": "Bengaluru", "headcount": 2, "hourly_rate_pai
 TEXT = "Need two masons in Bengaluru for tiling work this Friday"
 USAGE = LLMUsage(input_tokens=300, cached_input_tokens=0, output_tokens=120)
 ENABLED = AIGate.from_settings(ai_enabled=True, ai_disabled_features="")
+ACCOUNT = uuid.UUID("00000000-0000-4000-8000-00000000a001")
 
 
 async def _seed(sessionmaker: Any) -> None:
@@ -63,7 +65,7 @@ async def test_success_returns_draft_commits_actual_and_creates_no_job(
     await _seed(sessionmaker)
     provider = FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE))
     outcome = await parse_job_text(
-        sessionmaker, gate=ENABLED, provider=provider, text=TEXT, key="k-success", now=NOW
+        sessionmaker, gate=ENABLED, provider=provider, account=ACCOUNT, text=TEXT, key="k-success", now=NOW
     )
     assert outcome.status == "draft"
     assert outcome.draft is not None and outcome.draft.trade == "mason"
@@ -85,7 +87,7 @@ async def test_invalid_model_output_is_rejected_not_repaired_and_still_charged(
     )
     provider = FakeLLMProvider(LLMResult(text=extra, usage=USAGE))
     outcome = await parse_job_text(
-        sessionmaker, gate=ENABLED, provider=provider, text=TEXT, key="k-invalid", now=NOW
+        sessionmaker, gate=ENABLED, provider=provider, account=ACCOUNT, text=TEXT, key="k-invalid", now=NOW
     )
     assert outcome.status == "manual_fallback"
     assert outcome.reason == "invalid_output"
@@ -101,7 +103,7 @@ async def test_unknown_outcome_keeps_reservation_held(
     await _seed(sessionmaker)
     provider = FakeLLMProvider(TimeoutError("read timed out after send"))
     outcome = await parse_job_text(
-        sessionmaker, gate=ENABLED, provider=provider, text=TEXT, key="k-unknown", now=NOW
+        sessionmaker, gate=ENABLED, provider=provider, account=ACCOUNT, text=TEXT, key="k-unknown", now=NOW
     )
     assert outcome.reason == "unknown_outcome"
     counts = await _counts(sessionmaker)
@@ -116,7 +118,7 @@ async def test_provably_unsent_request_releases_capacity(
     await _seed(sessionmaker)
     provider = FakeLLMProvider(NotSentError("local validation"))
     outcome = await parse_job_text(
-        sessionmaker, gate=ENABLED, provider=provider, text=TEXT, key="k-unsent", now=NOW
+        sessionmaker, gate=ENABLED, provider=provider, account=ACCOUNT, text=TEXT, key="k-unsent", now=NOW
     )
     assert outcome.reason == "not_sent"
     counts = await _counts(sessionmaker)
@@ -131,7 +133,7 @@ async def test_disabled_feature_never_reaches_the_provider(
     off = AIGate.from_settings(ai_enabled=False, ai_disabled_features="")
     with pytest.raises(AIUnavailableError):
         await parse_job_text(
-            sessionmaker, gate=off, provider=provider, text=TEXT, key="k-off", now=NOW
+            sessionmaker, gate=off, provider=provider, account=ACCOUNT, text=TEXT, key="k-off", now=NOW
         )
     assert provider.calls == []
     assert (await _counts(sessionmaker))["reservations"] == 0
@@ -143,7 +145,7 @@ async def test_missing_price_fails_closed_before_any_call(
     provider = FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE))
     with pytest.raises(AIUnavailableError) as exc:
         await parse_job_text(
-            sessionmaker, gate=ENABLED, provider=provider, text=TEXT, key="k-noprice", now=NOW
+            sessionmaker, gate=ENABLED, provider=provider, account=ACCOUNT, text=TEXT, key="k-noprice", now=NOW
         )
     assert exc.value.details["reason"] == "price_unavailable"
     assert provider.calls == []
@@ -158,6 +160,7 @@ async def test_phone_number_is_masked_before_the_model_sees_it(
         sessionmaker,
         gate=ENABLED,
         provider=provider,
+        account=ACCOUNT,
         text="Ring 9876543210 for the job",
         key="k-phone",
         now=NOW,
@@ -173,10 +176,10 @@ async def test_replayed_key_is_never_resubmitted(sessionmaker: Any, truncate_tab
     await _seed(sessionmaker)
     provider = FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE))
     first = await parse_job_text(
-        sessionmaker, gate=ENABLED, provider=provider, text=TEXT, key="k-replay", now=NOW
+        sessionmaker, gate=ENABLED, provider=provider, account=ACCOUNT, text=TEXT, key="k-replay", now=NOW
     )
     second = await parse_job_text(
-        sessionmaker, gate=ENABLED, provider=provider, text=TEXT, key="k-replay", now=NOW
+        sessionmaker, gate=ENABLED, provider=provider, account=ACCOUNT, text=TEXT, key="k-replay", now=NOW
     )
     assert first.status == "draft"
     assert second.reason == "replay_not_resubmitted"
@@ -190,7 +193,7 @@ async def test_settled_money_is_not_reversed_by_later_price_change(
     await _seed(sessionmaker)
     provider = FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE))
     await parse_job_text(
-        sessionmaker, gate=ENABLED, provider=provider, text=TEXT, key="k-hist", now=NOW
+        sessionmaker, gate=ENABLED, provider=provider, account=ACCOUNT, text=TEXT, key="k-hist", now=NOW
     )
     before = await _counts(sessionmaker)
     with pytest.raises(Exception, match="AI price versions are immutable"):

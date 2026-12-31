@@ -127,16 +127,23 @@ async def reserve(
     max_attempts: int,
     now: dt.datetime,
     enabled: bool,
+    intent: str,
 ) -> dict[str, Any]:
     """Admit a request: one reservation covering ``max_attempts`` worst-case attempts.
 
-    Idempotent on ``key``: a replay with identical parameters returns the existing reservation
-    and reserves nothing new. Raises ``AIUnavailableError`` (fail closed) when AI is disabled, the
+    ``intent`` is the privacy-safe fingerprint of the normalised request (SHA-256 hex). It is
+    stored with the reservation, so a key replayed for a *different* request is refused even when
+    the feature, provider, model, attempt count and worst-case bound are identical.
+
+    Idempotent on ``key``: a replay with the identical intent returns the existing reservation and
+    reserves nothing new. Raises ``AIUnavailableError`` (fail closed) when AI is disabled, the
     price is missing, expired or ambiguous, or the budget cannot cover the reservation.
     """
     _check_now(now)
     if not key or len(key) > 200:
         raise ValidationFailed(details={"errors": [{"field": "key", "reason": "invalid"}]})
+    if not _HEX64.match(intent):
+        raise ValidationFailed(details={"errors": [{"field": "intent", "reason": "sha256"}]})
     if not 1 <= max_attempts <= MAX_ATTEMPTS_LIMIT:
         raise ValidationFailed(details={"errors": [{"field": "max_attempts", "reason": "range"}]})
     if not enabled:
@@ -144,6 +151,10 @@ async def reserve(
 
     period = ist_month_key(now)
     scopes = _scopes(feature)
+    # An authoritative charge above a reservation is an unresolved overspend. Until an authorized
+    # review resolves it, no new exposure is admitted (Prompt 19 §2, owner-approved).
+    if await repo.open_discrepancy_count(session) > 0:
+        raise _refuse("open_discrepancy")
     await repo.ensure_counters(session, period, _limits(feature))
     counters = await repo.lock_counters(session, period, scopes)
     if set(counters) != set(scopes):
@@ -155,6 +166,7 @@ async def reserve(
             existing.feature != feature.value
             or existing.max_attempts != max_attempts
             or existing.period_key != period
+            or existing.intent_fingerprint != intent
         ):
             raise Conflict(details={"reason": "reservation_key_reused"})
         await _assert_same_intent(session, existing, provider, model, bound)
@@ -185,6 +197,7 @@ async def reserve(
         price_version_id=price_row_id,
         max_attempts=max_attempts,
         reserved_micro_inr=amount,
+        intent_fingerprint=intent,
         state="reserved",
         created_at=now,
         updated_at=now,

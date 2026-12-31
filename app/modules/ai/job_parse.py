@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import uuid
 from typing import Any
 
 from pydantic import Field
@@ -20,8 +21,9 @@ from app.core.errors import AppError
 from app.core.uow import UnitOfWork
 from app.db.models.enums import AIFeature
 from app.modules.ai import budget, repository
-from app.modules.ai.budget import Bound
+from app.modules.ai.budget import AIUnavailableError, Bound
 from app.modules.ai.gate import AIGate
+from app.modules.ai.identity import intent_fingerprint, scoped_reservation_key
 from app.modules.ai.outputs import StrictModel, parse_strict
 from app.modules.ai.pricing import Feature, PriceVersion, llm_cost_micro_inr
 from app.modules.ai.privacy import sanitize_for_model
@@ -77,13 +79,21 @@ async def parse_job_text(
     sessionmaker: Any,
     *,
     gate: AIGate,
-    provider: LLMProvider,
+    provider: LLMProvider | None,
+    account: uuid.UUID,
     text: str,
     key: str,
     now: dt.datetime,
 ) -> ParseOutcome:
-    """Run one job-parse attempt. Returns a draft, or the manual fallback. Never persists."""
+    """Run one job-parse attempt. Returns a draft, or the manual fallback. Never persists.
+
+    ``account`` is the authenticated caller. ``key`` is the client idempotency key; it is scoped
+    to the account and feature before admission and is never stored raw.
+    """
     gate.require(AIFeature.JOB_PARSE)
+    if provider is None:
+        # Fail closed: no adapter is configured, so no spend is possible and nothing is reserved.
+        raise AIUnavailableError(details={"reason": "provider_not_configured"})
     try:
         clean = sanitize_for_model(text)
     except AppError:
@@ -92,11 +102,23 @@ async def parse_job_text(
     if len(prompt) > PROMPT_OVERHEAD_CHARS + 4000:
         return ParseOutcome(status="manual_fallback", reason="input_too_long")
 
+    reservation_key = scoped_reservation_key(
+        account=account, feature=Feature.JOB_PARSE.value, client_key=key
+    )
+    intent = intent_fingerprint(
+        feature=Feature.JOB_PARSE.value,
+        provider=PROVIDER,
+        model=MODEL,
+        resource=None,  # a draft is not tied to a business resource until it is confirmed
+        text=clean,
+        params={"max_output_tokens": MAX_OUTPUT_TOKENS, "prompt": "job_parse_v1"},
+    )
+
     # Transaction 1: admission. Refuses with AI_UNAVAILABLE before any provider call.
     async with UnitOfWork(sessionmaker) as uow:
         reservation = await budget.reserve(
             uow.session,
-            key=key,
+            key=reservation_key,
             feature=Feature.JOB_PARSE,
             provider=PROVIDER,
             model=MODEL,
@@ -104,6 +126,7 @@ async def parse_job_text(
             max_attempts=1,
             now=now,
             enabled=True,
+            intent=intent,
         )
     if reservation["replayed"]:
         return ParseOutcome(status="manual_fallback", reason="replay_not_resubmitted")

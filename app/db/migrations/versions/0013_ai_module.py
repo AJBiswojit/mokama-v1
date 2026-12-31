@@ -161,6 +161,7 @@ def upgrade() -> None:
             price_version_id uuid NOT NULL,
             max_attempts integer NOT NULL,
             reserved_micro_inr bigint NOT NULL,
+            intent_fingerprint text NOT NULL,
             actual_micro_inr bigint NULL,
             state text NOT NULL,
             release_reason text NULL,
@@ -175,6 +176,7 @@ def upgrade() -> None:
             CONSTRAINT ai_reservations_period CHECK (period_key ~ '^[0-9]{{4}}-[0-9]{{2}}$'),
             CONSTRAINT ai_reservations_attempts CHECK (max_attempts BETWEEN 1 AND 5),
             CONSTRAINT ai_reservations_amount CHECK (reserved_micro_inr > 0),
+            CONSTRAINT ai_reservations_intent CHECK (intent_fingerprint ~ '^[0-9a-f]{{64}}$'),
             CONSTRAINT ai_reservations_actual CHECK (
                 actual_micro_inr IS NULL OR actual_micro_inr >= 0),
             CONSTRAINT ai_reservations_state CHECK (state IN (
