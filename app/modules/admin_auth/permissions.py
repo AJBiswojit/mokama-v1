@@ -30,6 +30,8 @@ DATA_REQUESTS_MANAGE = "data_requests.manage"
 # ride on a broader grant.
 USERS_DELETE = "users.delete"
 AUDIT_READ = "audit.read"
+# Prompt 19 §5D: resolving an UNKNOWN AI reservation is an accounting decision, super_admin only.
+AI_RECONCILE = "ai.reconcile"
 
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     "support": frozenset(
@@ -83,6 +85,7 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
             DATA_REQUESTS_MANAGE,
             USERS_DELETE,
             AUDIT_READ,
+            AI_RECONCILE,
         }
     ),
 }

@@ -1080,6 +1080,8 @@ async def test_every_protected_route_checks_current_permission(admin_env: Enviro
             "dashboard",
             "stats",
             "ai",
+            # Prompt 19 §5D: UNKNOWN reservation reconciliation (AI_RECONCILE, super_admin only).
+            "ai-accounting",
             "users",
             "jobs",
             "reports",
