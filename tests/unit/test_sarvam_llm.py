@@ -7,6 +7,7 @@ a date, or a dispute decision.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 from typing import Any
 
@@ -14,6 +15,7 @@ import httpx
 import pytest
 from app.core.errors import ValidationFailed
 from app.modules.ai.job_parse import JobDraft
+from app.modules.ai.pricing import llm_cost_micro_inr, sarvam_105b_intro_versions
 from app.modules.ai.sarvam.contract import LLM_MODEL, LLM_PATH, LLM_REASONING_EFFORT
 from app.modules.ai.sarvam.failures import Billing, FailureKind, ProviderFailureError
 from app.modules.ai.sarvam.llm import (
@@ -128,11 +130,57 @@ async def test_the_adapter_posts_exactly_the_built_request_to_the_chat_endpoint(
 # ---------------------------------------------------------------- envelope and usage
 
 
-def test_usage_is_normalised_with_cached_tokens_charged_at_the_full_input_rate() -> None:
+def test_absent_cached_details_charge_every_prompt_token_at_the_full_rate() -> None:
     output = parse_envelope(json.dumps(_envelope()).encode())
     assert output.usage.input_tokens == 300
     assert output.usage.cached_input_tokens == 0  # not reported, so never assumed discounted
     assert output.usage.output_tokens == 120
+
+
+def test_null_cached_details_claim_no_discount() -> None:
+    body = _envelope()
+    body["usage"]["prompt_tokens_details"] = None
+    assert parse_envelope(json.dumps(body).encode()).usage.cached_input_tokens == 0
+
+
+def test_reported_cached_tokens_are_a_subset_of_prompt_and_priced_once() -> None:
+    body = _envelope()
+    body["usage"]["prompt_tokens_details"] = {"cached_tokens": 100}
+    usage = parse_envelope(json.dumps(body).encode()).usage
+    assert usage.input_tokens == 300  # the full prompt, cached part included
+    assert usage.cached_input_tokens == 100
+    # Intro prices (micro-INR per 1M): input 10_000_000, cached 250_000, output 25_000_000.
+    # 200 fresh * 10 + 100 cached * 0.25 + 120 output * 25 = 2000 + 25 + 3000 micro-INR.
+    price = sarvam_105b_intro_versions(verified_on=dt.date(2026, 12, 29))[0]
+    assert (
+        llm_cost_micro_inr(
+            price,
+            input_tokens=usage.input_tokens,
+            cached_input_tokens=usage.cached_input_tokens,
+            output_tokens=usage.output_tokens,
+        )
+        == 5025
+    )
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"cached_tokens": 301},
+        {"cached_tokens": -1},
+        {"cached_tokens": 1.5},
+        {"cached_tokens": True},
+        {"cached_tokens": None},
+        {},
+    ],
+    ids=["exceeds_prompt", "negative", "fractional", "boolean", "null", "missing_field"],
+)
+def test_impossible_or_malformed_cached_details_are_unknown(details: dict[str, Any]) -> None:
+    body = _envelope()
+    body["usage"]["prompt_tokens_details"] = details
+    with pytest.raises(ProviderFailureError) as caught:
+        parse_envelope(json.dumps(body).encode())
+    assert caught.value.proven_not_sent is False
 
 
 @pytest.mark.parametrize(

@@ -110,6 +110,14 @@ class _Choice(StrictModel):
     finish_reason: str | None = None
 
 
+class _PromptDetails(StrictModel):
+    """Documented V2 detail: ``prompt_tokens_details.cached_tokens`` (a subset of prompt_tokens)."""
+
+    model_config = StrictModel.model_config | {"extra": "ignore"}
+
+    cached_tokens: int = Field(ge=0)
+
+
 class _Usage(StrictModel):
     model_config = StrictModel.model_config | {"extra": "ignore"}
 
@@ -117,6 +125,9 @@ class _Usage(StrictModel):
     prompt_tokens: int = Field(ge=0)
     completion_tokens: int = Field(ge=0)
     total_tokens: int = Field(ge=0)
+    # Optional. When absent or null, no cached input is claimed and every prompt token is charged
+    # at the full input rate.
+    prompt_tokens_details: _PromptDetails | None = None
 
 
 class _Envelope(StrictModel):
@@ -151,12 +162,17 @@ def parse_envelope(raw: bytes) -> LLMOutput:
     if usage_in.total_tokens != usage_in.prompt_tokens + usage_in.completion_tokens:
         # Contradictory usage cannot be reconciled safely. Never treat it as a free call.
         raise ProviderFailureError(FailureKind.MALFORMED_RESPONSE)
-    # No cached-input figure is reported on the documented contract, so every prompt token is
-    # charged at the full input rate. This is the conservative reading.
+    details = usage_in.prompt_tokens_details
+    cached = 0 if details is None else details.cached_tokens
+    if cached > usage_in.prompt_tokens:
+        # Impossible: cached input is a subset of the prompt. Refused; the spend stays protected.
+        raise ProviderFailureError(FailureKind.MALFORMED_RESPONSE)
+    # ``cached_input_tokens`` is a subset of ``input_tokens``. The cost function charges it once, at
+    # the cached rate, and the fresh remainder at the input rate. Nothing is counted twice.
     usage = LLMUsage(
-        input_tokens=envelope.usage.prompt_tokens,
-        cached_input_tokens=0,
-        output_tokens=envelope.usage.completion_tokens,
+        input_tokens=usage_in.prompt_tokens,
+        cached_input_tokens=cached,
+        output_tokens=usage_in.completion_tokens,
     )
     return LLMOutput(text=content, usage=usage)
 
