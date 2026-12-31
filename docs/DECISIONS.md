@@ -3063,3 +3063,34 @@ their limits are traceable.
 Not approved and not implemented: any automatic release, any clamping of authoritative charges, any
 recovery of settled money, any new financial authority.
 
+
+## Prompt 19 closure entries (2026-12-29)
+
+6. **0012 provenance trigger edit (commit `2fbd53f`).** The attendance approval-provenance trigger in
+   `0012_hourly_attendance_findings.py` was corrected so a financially effective finding is bound to its
+   approved payload: determination, arrival, dispute and digests must match `approved_payload`. The change
+   is an edit to the unmerged `0012` on this branch, not to a merged migration. Evidence:
+   `tests/integration/test_work_attendance_approval_provenance.py` (2 passed) fails on the pre-fix trigger
+   and passes on the corrected one. No ordinary UPDATE or DELETE of finalized evidence was introduced.
+7. **Attendance rows 16 and 18 (commit `09d51a3`).** Row 16 is executed as `mokama_app` through ASGI
+   (`test_work_attendance_restricted_runtime.py`). Row 18 is the migration drill
+   (`test_migration_0012_attendance_drill.py`, 2 passed). Part 1 row 17 is reconciled to PASS using the
+   executed mismatched-dispute refusals (`test_work_attendance_dispute_binding.py`, 2 passed).
+8. **Discrepancy resolution mechanism (supersedes item 3 of the 0013 entry).** The owner authorized a durable
+   resolution path. Outcomes are `VERIFIED_ACTUAL_CHARGE`, `VERIFIED_NOT_BILLED`,
+   `VERIFIED_CORRECTED_CHARGE` (append-only, linked to the discrepancy and evidence) and `UNRESOLVED`
+   (keeps exposure and the admission block). Each outcome is proposed by a super-admin maker and executed
+   only by a different super-admin checker through `AdminActionApproval`, with recent TOTP, reauthorization in
+   the mutation transaction, idempotency and mandatory audit. Economic effect:
+   - `committed + overrun` grows by exactly the authoritative amount; committed takes capacity first.
+   - The budget CHECK is not weakened. Overrun is a separate, explicitly represented column.
+   - Only the relevant reservation is settled. Unrelated UNKNOWN and blocks are untouched.
+   - Acknowledgement (`UNRESOLVED`) is not economic resolution.
+   - Pending, rejected, expired or stale proposals change no balance. Material changes after a proposal
+     invalidate execution.
+   - Nothing is classified as a refund, and no approved budget is raised automatically.
+   The `0013` change adds two additive columns (`overrun_micro_inr`, `authoritative_micro_inr`) and their
+   CHECKs. This is permitted because `0013` is unmerged on this branch and the owner approved additive AI
+   accounting. Evidence: `tests/integration/test_ai_discrepancy_resolution.py` (13 passed) and
+   `tests/integration/test_ai_discrepancy_http.py` (6 passed), including the mandatory 2,000 INR example.
+   Migration drill on `mokama_migrations_test` covers guarded downgrade refusal with populated money.
