@@ -337,4 +337,4 @@ def test_request_source_defaults_to_typed_and_rejects_unknown_origins() -> None:
     assert JobParseBody(text="mason").source == "typed"
     assert JobParseBody(text="mason", source="voice_transcript").source == "voice_transcript"
     with pytest.raises(PydanticValidationError):
-        JobParseBody(text="mason", source="stt_operation_owned_by_someone_else")
+        JobParseBody(text="mason", source="stt_operation_owned_by_someone_else")  # type: ignore[arg-type]  # deliberately invalid

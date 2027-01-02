@@ -145,6 +145,7 @@ async def test_hindi_and_slug_names_resolve_and_unknown_labels_are_not_echoed(
     refs = await _catalogue(sessionmaker)
     async with UnitOfWork(sessionmaker) as uow:
         trade = await uow.session.raw.get(Trade, refs["trade"])
+        assert trade is not None
         trade.name_hi = "राजमिस्त्री"
         trade.name_hi_review = "reviewed"
     async with UnitOfWork(sessionmaker) as uow:
@@ -314,8 +315,34 @@ async def test_unreviewed_translation_never_decides_a_match(
     refs = await _catalogue(sessionmaker)
     async with UnitOfWork(sessionmaker) as uow:
         trade = await uow.session.raw.get(Trade, refs["trade"])
+        assert trade is not None
         trade.name_hi = "राजमिस्त्री"
         trade.name_hi_review = "unreviewed"
     async with UnitOfWork(sessionmaker) as uow:
         res = await resolve_references(uow.session, trade_text="राजमिस्त्री", location=None)
     assert res.trade.status is RefStatus.UNKNOWN and res.trade.id is None
+
+
+async def test_parse_at_the_introductory_expiry_boundary_is_refused_before_any_call(
+    sessionmaker: Any, truncate_tables: None, quota_redis: Any
+) -> None:
+    """Exclusive boundary 2027-01-01T00:00:00+05:30: the instant itself is already refused."""
+    account, _refs = await _employer(sessionmaker, voice=True)
+    provider = FakeLLMProvider(LLMResult(text=GOOD, usage=USAGE))
+    boundary = dt.datetime(2027, 1, 1, 0, 0, tzinfo=IST)
+    before = await _counts(sessionmaker)
+    with pytest.raises(AIUnavailableError):
+        await parse_job_text(
+            sessionmaker,
+            gate=ENABLED,
+            provider=provider,
+            account=account,
+            text=TEXT,
+            key="v-boundary",
+            now=boundary,
+            production=False,
+            quota_client=quota_redis,
+            voice_origin=True,
+        )
+    assert provider.calls == []
+    assert await _counts(sessionmaker) == before
