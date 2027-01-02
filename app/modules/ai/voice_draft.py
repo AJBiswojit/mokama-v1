@@ -272,6 +272,11 @@ def build_draft(extraction: Extraction, *, now: dt.datetime, wage_sanity_paise: 
         elif hourly is not None:
             job_type = "per_hour"
 
+    if job_type is None and daily is None and hourly is None:
+        # No wage basis at all: the employer must state a per-day or per-hour wage.
+        # Nothing is inferred.
+        missing.append("wage")
+
     if job_type == "per_day":
         if daily is None:
             missing.append("wage_per_day_rupees")

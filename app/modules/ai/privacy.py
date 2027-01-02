@@ -27,9 +27,14 @@ _EXIF_HINT = re.compile(r"\b(?:GPS|EXIF|Make|Model|DateTimeOriginal)\s*[:=]", re
 # untouched.
 _UPI = re.compile(r"\b[\w.-]{2,}@[a-z]{2,}\b", re.IGNORECASE)
 _SECRET_FIELD = re.compile(
-    r"\b(?:otp|one[ -]time[ -]password|pin|mpin|password|passcode|pwd|cvv|api[ _-]?key|"
-    r"secret|token|bearer)\b\s*(?:is|was|=|:|-)?\s*\S+",
+    r"\b(?:otp|one[ -]time[ -](?:password|code)|verification[ -]code|pin|mpin|password|"
+    r"passcode|pwd|cvv|api[ _-]?key|secret|token|bearer)\b\s*(?:is|was|=|:|-)?\s*\S+",
     re.IGNORECASE,
+)
+# Street-style private addresses: one or two capitalised words before a road, street or lane word.
+# Narrow on purpose: generic place words ("bus stop", "block office") are not matched.
+_STREET_ADDRESS = re.compile(
+    r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?\s+(?:Road|Rd|Street|St|Lane|Nagar|Colony|Layout|Marg|Cross)\b\.?"
 )
 _COORDINATES = re.compile(r"-?\d{1,3}\.\d{3,}\s*,\s*-?\d{1,3}\.\d{3,}")
 _LABELLED_ADDRESS = re.compile(
@@ -43,6 +48,7 @@ _MASKS: tuple[tuple[re.Pattern[str], str], ...] = (
     (_SECRET_FIELD, "[redacted]"),
     (_COORDINATES, "[location]"),
     (_LABELLED_ADDRESS, "[address]"),
+    (_STREET_ADDRESS, "[address]"),
     (_UPI, "[payment-id]"),
     (_PHONE, "[phone]"),
     (_AADHAAR, "[id]"),

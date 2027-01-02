@@ -32,7 +32,11 @@ from app.modules.ai.outputs import parse_strict
 from app.modules.ai.pricing import IST, Feature, PriceVersion, llm_cost_micro_inr
 from app.modules.ai.privacy import sanitize_for_model
 from app.modules.ai.providers import LLMProvider, LLMRequest, LLMResult, NotSentError
-from app.modules.ai.reference_resolution import ReferenceResolution, resolve_references
+from app.modules.ai.reference_resolution import (
+    ReferenceResolution,
+    RefStatus,
+    resolve_references,
+)
 from app.modules.ai.sarvam.admission import assert_expenditure_allowed
 from app.modules.ai.sarvam.failures import ProviderFailureError
 from app.modules.ai.voice_draft import Extraction, Status, VoiceDraft, build_draft
@@ -413,7 +417,22 @@ async def parse_job_text(
     except Exception as exc:
         logger.error("ai_reference_resolution_failed", error_type=type(exc).__name__)
         return ParseOutcome(status="manual_fallback", reason="reference_unavailable")
+    draft = _gate_on_references(draft, references)
     return ParseOutcome(status="draft", draft=draft, references=references)
+
+
+def _gate_on_references(draft: VoiceDraft, references: ReferenceResolution) -> VoiceDraft:
+    """A draft is complete only when every reference ``JobCreate`` needs is exact or implied.
+
+    Trade, state, district and block are all required IDs. Any other resolution (missing, unknown,
+    ambiguous, inactive, unsupported, contradictory) leaves the draft for employer review. No
+    identifier is filled in and nothing is fabricated.
+    """
+    required = (references.trade, references.state, references.district, references.block)
+    resolved = all(item.status in (RefStatus.EXACT, RefStatus.IMPLIED) for item in required)
+    if resolved or draft.status is not Status.DRAFT:
+        return draft
+    return draft.model_copy(update={"status": Status.REVIEW_REQUIRED})
 
 
 async def _record_failure(breaker: CircuitBreaker, ledger: _Ledger, now: dt.datetime) -> None:
