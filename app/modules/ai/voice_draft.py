@@ -326,7 +326,9 @@ def build_draft(extraction: Extraction, *, now: dt.datetime, wage_sanity_paise: 
         Flag.END_TIME_NOT_AFTER_START,
         Flag.WAGE_SCOPE_REQUIRED,
     }
-    review = bool(set(warnings) & blocking) or bool(uncertain) or bool(missing)
+    # More than one stated worker is never "complete": the employer must resolve the count.
+    multi_worker = requested is not None and requested > 1
+    review = bool(set(warnings) & blocking) or bool(uncertain) or bool(missing) or multi_worker
     if extraction.language_detected in (None, "mixed"):
         # Mismatch or uncertain language keeps the review_required behaviour (Part I, language).
         review = True

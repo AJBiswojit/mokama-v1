@@ -31,7 +31,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from app.core.uow import TransactionSession
-from app.db.models.reference import Block, District, State, Trade
+from app.db.models.reference import REVIEW_REVIEWED, Block, District, State, Trade
 from app.modules.ai.voice_draft import LocationText
 
 MAX_CANDIDATES: Final = 5
@@ -84,7 +84,16 @@ def normalise(value: str | None) -> str | None:
 
 
 def _names(row: Any, *, with_slug: bool = False) -> set[str]:
-    values = [row.name_en, row.name_hi, row.name_or]
+    """Names that may establish a match.
+
+    English names and slugs always count. A Hindi or Odia name counts only once it is marked
+    ``reviewed``. An unreviewed translation must never decide an authoritative match.
+    """
+    values: list[str | None] = [row.name_en]
+    if row.name_hi_review == REVIEW_REVIEWED:
+        values.append(row.name_hi)
+    if row.name_or_review == REVIEW_REVIEWED:
+        values.append(row.name_or)
     if with_slug:
         values.append(getattr(row, "slug", None))
     return {n for n in (normalise(v) for v in values if v) if n}

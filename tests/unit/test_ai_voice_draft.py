@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 
 import pytest
+from app.modules.ai.pricing import IST
 from app.modules.ai.voice_draft import Extraction, Flag, Status, build_draft, parse_extraction
 from pydantic import ValidationError
 
@@ -221,3 +222,119 @@ def test_draft_never_carries_financial_or_identity_fields() -> None:
 
 def test_ist_constant_is_plus_0530() -> None:
     assert dt.timedelta(hours=5, minutes=30) == IST_TZ.utcoffset(None)
+
+
+# ------------------------------------------------ Batch 19C-3: multi-worker, calendar, end time
+
+
+def test_three_workers_with_per_worker_wage_keeps_the_count_and_the_per_worker_wage() -> None:
+    draft = build_draft(
+        _daily(workers_needed=3, wage_scope="per_worker"), now=NOW, wage_sanity_paise=SANITY
+    )
+    assert draft.requested_worker_count == 3
+    assert draft.workers_needed == 1
+    assert draft.wage_per_day_paise == 80000  # ₹800 per worker, never multiplied
+    assert Flag.ONE_WORKER_PER_JOB in draft.warnings
+    assert "worker_count_resolution" in draft.employer_selections_required
+    assert draft.status is Status.REVIEW_REQUIRED
+
+
+def test_three_workers_with_group_total_is_never_divided() -> None:
+    draft = build_draft(
+        _daily(workers_needed=3, wage_scope="group_total", wage_per_day_rupees=2400),
+        now=NOW,
+        wage_sanity_paise=SANITY,
+    )
+    assert draft.wage_per_day_paise is None  # the ₹2,400 total is not per-worker and not divided
+    assert "wage_per_worker" in draft.missing_fields
+    assert Flag.WAGE_SCOPE_REQUIRED in draft.warnings
+    assert draft.status is Status.REVIEW_REQUIRED
+
+
+def test_three_workers_with_unstated_scope_requires_clarification_not_a_guess() -> None:
+    draft = build_draft(_daily(workers_needed=3), now=NOW, wage_sanity_paise=SANITY)
+    assert draft.wage_per_day_paise == 80000  # kept as a suggestion, never multiplied to 240000
+    assert Flag.WAGE_SCOPE_REQUIRED in draft.warnings
+    assert "wage_scope" in draft.uncertain_fields
+    assert draft.status is Status.REVIEW_REQUIRED
+
+
+def test_zero_workers_is_refused_at_the_strict_parse() -> None:
+    with pytest.raises(ValidationError):
+        _daily(workers_needed=0)
+
+
+def test_funding_plan_is_always_an_employer_selection_never_a_default() -> None:
+    draft = build_draft(_daily(), now=NOW, wage_sanity_paise=SANITY)
+    assert "funding_plan" in draft.employer_selections_required
+
+
+def test_leap_day_2028_is_valid_and_2027_02_29_is_refused() -> None:
+    leap = build_draft(
+        _daily(start_date="2028-02-29", end_date="2028-03-01"), now=NOW, wage_sanity_paise=SANITY
+    )
+    assert leap.start_date == dt.date(2028, 2, 29)
+    assert Flag.END_BEFORE_START not in leap.warnings
+    bad = build_draft(_daily(start_date="2027-02-29"), now=NOW, wage_sanity_paise=SANITY)
+    assert bad.status is Status.INVALID and bad.warnings == [Flag.INVALID_DATE]
+
+
+def test_year_end_rollover_uses_ist_date_and_never_moves_a_past_date() -> None:
+    new_year_eve = dt.datetime(2026, 12, 31, 10, 0, tzinfo=IST)
+    ok = build_draft(
+        _daily(start_date="2027-01-01", end_date="2027-01-02"),
+        now=new_year_eve,
+        wage_sanity_paise=SANITY,
+    )
+    assert Flag.PAST_START_DATE not in ok.warnings
+    past = build_draft(
+        _daily(start_date="2026-12-30", end_date="2027-01-01"),
+        now=new_year_eve,
+        wage_sanity_paise=SANITY,
+    )
+    assert Flag.PAST_START_DATE in past.warnings
+    assert past.start_date == dt.date(2026, 12, 30)  # not moved into the future
+
+
+def test_month_end_rollover_is_handled_without_guessing() -> None:
+    draft = build_draft(
+        _daily(start_date="2027-01-31", end_date="2027-02-01"), now=NOW, wage_sanity_paise=SANITY
+    )
+    assert draft.end_date == dt.date(2027, 2, 1)
+    assert Flag.END_BEFORE_START not in draft.warnings
+
+
+def test_end_time_not_after_start_time_is_flagged_and_needs_review() -> None:
+    draft = build_draft(
+        _daily(start_time="17:00", end_time="09:00"), now=NOW, wage_sanity_paise=SANITY
+    )
+    assert Flag.END_TIME_NOT_AFTER_START in draft.warnings
+    assert draft.status is Status.REVIEW_REQUIRED
+
+
+def test_missing_end_time_stays_missing_and_is_never_guessed() -> None:
+    draft = build_draft(_daily(end_time=None), now=NOW, wage_sanity_paise=SANITY)
+    assert draft.end_time is None
+    assert "end_time" in draft.missing_fields
+
+
+def test_uncertain_end_time_is_not_made_exact() -> None:
+    draft = build_draft(_daily(uncertain_fields=["end_time"]), now=NOW, wage_sanity_paise=SANITY)
+    assert draft.end_time is None
+    assert Flag.UNCERTAIN_END_TIME_DROPPED in draft.warnings
+
+
+def test_missing_title_and_short_description_stay_missing_not_padded() -> None:
+    draft = build_draft(_daily(title="Ab", description="short"), now=NOW, wage_sanity_paise=SANITY)
+    assert draft.title is None and "title" in draft.missing_fields
+    assert draft.description is None and "description" in draft.missing_fields
+
+
+def test_request_source_defaults_to_typed_and_rejects_unknown_origins() -> None:
+    from app.modules.ai.feature_router import JobParseBody
+    from pydantic import ValidationError as PydanticValidationError
+
+    assert JobParseBody(text="mason").source == "typed"
+    assert JobParseBody(text="mason", source="voice_transcript").source == "voice_transcript"
+    with pytest.raises(PydanticValidationError):
+        JobParseBody(text="mason", source="stt_operation_owned_by_someone_else")
