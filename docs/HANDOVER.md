@@ -509,3 +509,15 @@ for the voice path; an approved alias table for Hindi and Odia trade names; nati
 current official post-introductory Sarvam pricing. Job-summary TTS remains deferred.
 
 ## Prompt 02 — schema, migrations and CI investigation (historical, MERGED)
+
+## Batch 19C-3 — final checkpoint
+
+- Verdict: `VOICE FLOW PARTIAL`. Not ready for 19D. External blockers: native Odia review, current
+  official post-introductory pricing, approved alias table. 19D and Prompt 20 have not started.
+- Branch `arena/0cd79aa4-mokama-v1`. Final tested tree is commit `2334e20` (see git log for any
+  later docs-only commit). Migration head is unchanged: `0015_ai_tts_generation_anchor`.
+- Evidence: full suite 2,521 passed, coverage 86.75%, `make check` exit 0, `make docs-check` 9/9.
+- Tests to run first next time: `tests/integration/test_voice_e2e_workflows.py`,
+  `tests/integration/test_voice_language_dataset.py`, `tests/integration/test_voice_restricted_runtime.py`.
+- Date: the verified clock reads 2027-01-02 UTC. The intro price has expired. Do not use a 2026-12-29
+  reference for pricing.

@@ -1350,7 +1350,20 @@ production behaviour were not exercised. CI-side per-test counts are not recorde
 because the log/artifact blobs are unreachable from this sandbox - the counts
 above are local runs, and the CI conclusions come from the jobs API.
 
-## Batch 19C-3 — voice-assisted job drafting (PARTIAL, in progress)
+## Batch 19C-3 — voice-assisted job drafting (PARTIAL; evidence recorded, see status)
+
+- Verdict: `VOICE FLOW PARTIAL`. Blockers are external and recorded in `docs/ai/VOICE_JOB_DRAFTING.md`
+  section 13: native Odia review, current official post-introductory pricing, an approved alias table.
+- Final-tree evidence (commit `2334e20` and after): full suite 2,521 passed, 0 failed,
+  coverage 86.75% (floor 85%); `make check` exit 0; `make docs-check` 9/9; `git diff --check` clean.
+- Sixteen E2E workflows WF-01 to WF-16 pass (24 test nodes, WF-09 and WF-12 have two each),
+  plus the restricted `mokama_app` runtime test. Language dataset: 35 synthetic scenarios pass
+  at the raw and normalised layers. No native-reviewed or live-accuracy claim.
+- Fixed in this batch: a draft with no job type and no wage basis now reports `wage` as missing
+  (D-19-Y). Stale synthetic successor prices are refused after 90 days.
+- Earlier entry kept below for history.
+
+## Batch 19C-3 — voice-assisted job drafting (PARTIAL, checkpoint history)
 
 - Contract: I3 extraction schema (`job_parse_v2`) wired through the real Sarvam adapter; strict local
   parse; deterministic `build_draft`; authoritative reference resolution; `source` extension.
