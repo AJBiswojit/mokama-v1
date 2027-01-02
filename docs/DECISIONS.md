@@ -3267,3 +3267,56 @@ Owner closure decisions (approved 2026-12-29, Batch 19C-2 closure). These resolv
 - **E. Local runtime storage.** `.local/` is ignored by Git for local runtime storage. Generated audio and private storage objects are never committed. Automated tests use isolated temporary storage.
 
 Withdrawal refusals are part of this decision. A request refused because consent was withdrawn before cache delivery releases its own quota charge through the token-owned refund, consumes no quota, returns no audio, makes no provider request and creates no financial reservation. A refusal after a potentially billable provider submission is not evidence of zero expenditure.
+
+## Batch 19C-3 — voice-assisted employer job drafting (decisions, 2026-12-29)
+
+Owner authorisation (Batch 19C-3 implementation continuation) resolved the open implementation
+choices below. Each decision states what it does and what it does not do.
+
+- **D-19-N. Supersession of the four-field job draft.** The four-field `JobDraft` (`trade`, `city`,
+  `headcount`, `hourly_rate_paise`) and its provider schema are superseded by the Part I I3
+  extraction schema (`job_parse_v2`), plus the approved `end_time` and `wage_scope` fields. There
+  is one extraction engine: `voice_draft.Extraction` and `voice_draft.build_draft`. The behavioural
+  assertions of the earlier tests are preserved: strict rejection of extra keys, wrong types,
+  booleans as numbers, string money, and out-of-range values. Fixtures were updated to the new
+  shape. No test was deleted or weakened. The deterministic 27-test suite keeps its assertions.
+- **D-19-O. Four object classes are never interchangeable.** Untrusted provider extraction, validated
+  suggestion, authoritative catalogue match, and employer-confirmed `JobCreate` input are distinct
+  types. The provider never constructs a `JobCreate`. Only the explicit `POST /jobs` submission
+  creates a job.
+- **D-19-P. Multiple workers.** One worker per job is preserved (Part M1). A stated quantity above
+  one is kept as `requested_worker_count`, returns `one_worker_per_job`, and requires employer
+  resolution before the draft counts as complete. The system never creates several jobs, never
+  multiplies or divides a wage, and never changes booking cardinality. "Per worker" keeps the
+  amount per worker. A "group total" is never divided: the wage is left unset and reported missing.
+  An unstated scope requires clarification.
+- **D-19-Q. Authoritative reference resolution.** Only the backend establishes trade and geography
+  IDs, from the active catalogue. Matching is exact after normalisation. English names and trade
+  slugs always match. Hindi and Odia names match only when reviewed in the catalogue. No approved
+  alias table exists, so aliases are not matched (tracked blocker). The district→state and
+  block→district hierarchy is enforced, and conflicts are reported as `contradictory`. Inactive rows
+  are never selectable. The pilot area is never widened. A precise address is never derived.
+- **D-19-R. Voice origin is a consent selector, not a proof.** `source: voice_transcript` adds the
+  VOICE_PROCESSING check at pre-check, admission and attempt. It carries no STT operation
+  identifier: the STT stage stores nothing that could prove ownership. A client claim is never
+  trusted for authorisation beyond selecting which consent to check.
+- **D-19-S. Independent stages and re-authorisation.** STT and job parsing are separate operations.
+  Each stage re-checks the active employer role, the session, and the consent version. A successful
+  STT is never standing permission for another provider call. AI_EVALUATION_RETENTION stays optional
+  and independent.
+- **D-19-T. Wage ceiling fails closed before spend.** `WAGE_SANITY_MAX_PAISE_PER_DAY` is read before
+  quota, reservation or provider call. A missing or invalid setting returns `AI_UNAVAILABLE`.
+- **D-19-U. Reference date per logical parse.** The IST reference date is sent in the user message
+  and fixed for the whole logical parse. It is not read again on retry.
+- **D-19-V. Employer selections are never defaulted.** `funding_plan` and the worker-count resolution
+  are always employer selections. The AI never chooses a payment mode, funding plan, commission or
+  provider.
+- **D-19-W. Introductory price boundary.** The approved exclusive boundary is
+  `2027-01-01T00:00:00+05:30`. Nothing extends it and no 2027 rate is invented. The owner reports
+  that it has passed. The sandbox clock reads 2027-01-02 UTC, while this session's stated date is
+  2026-12-29. That discrepancy is recorded for the owner. Admission fails closed either way. No
+  production activation is authorised.
+- **D-19-X. Language dataset and native review.** Offline synthetic fixtures, deterministic contract
+  assertions, mocked provider output, native-reviewed examples and live-provider evaluation are
+  separate evidence classes. Mocked output never proves language accuracy. Native Odia review and
+  pilot cases remain owner prerequisites.

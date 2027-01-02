@@ -123,8 +123,9 @@ plan or credit purchase is authorized.
 **Sarvam-105B introductory pricing.** The official pricing page lists `sarvam-105b` under
 "Introductory pricing", and states that introductory pricing applies to `sarvam-105b`,
 `sarvam-105b-conversations` and two DeepSeek models "through the end of 2026". The page does
-not state a separate end date for `sarvam-105b`. The conservative reading used here is
-**expiry at the end of 2026-12-31 Asia/Kolkata**. The price-version record must carry that
+not state a separate end date for `sarvam-105b`. The approved exclusive boundary is
+**2027-01-01T00:00:00+05:30** (the same instant as the end of 2026-12-31 Asia/Kolkata). It is not
+extended, and no 2027 rate is invented. The price-version record must carry that
 expiry, and admission must fail closed after it unless a verified successor price is recorded.
 
 Currency note: the pricing page is in INR and states approximately ₹94 = $1. No conversion is
@@ -181,8 +182,11 @@ shown on the fetched pages are listed under Open items.
 
 ## Open items (not verified; must not be implemented as fact)
 
-1. **Sarvam-105B pricing after the introductory period.** Expiry reading (2026-12-31) must be
-   confirmed on the live pricing page before any post-2026 charge is admitted.
+1. **Sarvam-105B pricing after the introductory period.** The approved boundary
+   `2027-01-01T00:00:00+05:30` has passed, per the owner's correction in Batch 19C-3. No charge
+   after it is admissible unless the operator records a verified successor price. Current official
+   post-introductory rates were **not** verified in 19C-3. Date discrepancy recorded for the owner:
+   the sandbox clock reads 2027-01-02 UTC while the session date is 2026-12-29.
 2. **Data retention, provider logging and caching for these endpoints.** The privacy and data
    pages were not fetched. Until verified, the product treats every request as potentially
    retained by the provider and sends redacted input only.
@@ -251,3 +255,37 @@ Versions are provisioned only by `scripts/provision_ai_price.py` (operator path,
 Admission refuses a missing, future, expired or unverified price with zero provider calls.
 The rounding `ceil(billed_seconds × 490000 / 60)` is a MoKama policy, not a provider rule.
 Provider-confirmed billing is not returned by this adapter, so STT cost is recorded as an estimate.
+
+## Job-parse structured output v2 (Batch 19C-3)
+
+Supersedes the four-field draft (`trade`, `city`, `headcount`, `hourly_rate_paise`). The decision is
+recorded in `docs/DECISIONS.md`. The model and endpoint are unchanged: `sarvam-105b` on
+`POST /v2/chat/completions`.
+
+| Item | Value |
+| --- | --- |
+| Prompt identity | `job_parse_v2` (in the intent fingerprint and `ai_suggestions` params) |
+| System prompt | Fixed constant. It carries the Part I I3 rules plus the approved `end_time` and `wage_scope` fields. User text never enters it |
+| User message | `Reference date (Asia/Kolkata): YYYY-MM-DD` line, separator, then the sanitised employer text. The date is fixed per logical parse |
+| Schema | `response_format: json_schema`, `strict: true`, `additionalProperties: false`. Every key required; nullable types for optional values |
+| Keys | `title`, `trade_text`, `job_type`, `start_date`, `end_date`, `start_time`, `end_time`, `workers_needed`, `wage_scope`, `wage_per_day_rupees`, `rate_per_hour_rupees`, `max_hours`, `location_text` (`state`, `district`, `block`, `locality`), `description`, `language_detected`, `missing_fields`, `uncertain_fields`, `confidence` |
+| Not in the schema | Any identifier, payment or funding field, status, publication flag, commission, or rupee-to-paise value |
+| Money | Rupees as strict JSON numbers, bounded to 1,000,000. Converted to paise in code only |
+| `reasoning_effort` | Still explicit JSON `null` |
+| `max_tokens` | Still 512. Not raised |
+| Finish reason | Only `stop` is accepted. Unchanged |
+| Usage | Unchanged reconciliation: total equals prompt plus completion, cached tokens a subset of prompt |
+| Local validation | `Extraction` is a strict model. Wrong types, booleans as numbers, string money, unknown keys, out-of-range values and missing keys are refused at parse |
+
+Measured evidence (synthetic, offline, no live call):
+
+- canonical synthetic output: 532 characters (cap `LLM_MAX_CONTENT_CHARS` = 16,000);
+- outbound request overhead excluding user text: 3,563 characters;
+- schema: 2,016 characters.
+
+No live provider token measurement exists for v2. The 512-token output limit is kept. If a live
+evaluation later shows truncation (`finish_reason` other than `stop`), the refusal path applies and
+the limit must be changed through a recorded decision, not silently.
+
+Tests: `tests/unit/test_sarvam_llm.py` (schema, strict parse, hostile output) and
+`tests/unit/test_sarvam_provider.py` (wire body through `httpx.MockTransport`).

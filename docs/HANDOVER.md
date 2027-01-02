@@ -490,4 +490,22 @@ identity recovery decisions without the approvals documented in
 `docs/PROFILE_FILE_VERIFICATION.md`. Prompt 03 geography still requires a
 verified LGD manifest and import; no synthetic location is launch data.
 
+## Batch 19C-3 — voice-assisted job drafting (PARTIAL, checkpoint pending push)
+
+Read first: `docs/ai/VOICE_JOB_DRAFTING.md` (client contract and honest acceptance table),
+`docs/DECISIONS.md` D-19-N to D-19-X, and `docs/ai/SARVAM_PROVIDER_CONTRACT.md` (job-parse v2).
+
+Done: I3 extraction schema and strict parse; deterministic `build_draft`; authoritative reference
+resolution; `source` extension on `/ai/job-parse`; VOICE_PROCESSING checks at every stage; IST
+reference date per logical parse; wage ceiling read before spend; introductory-price boundary
+tests at 2027-01-01T00:00:00+05:30.
+
+Validated on the current tree: full suite 2,422 passed, 0 failed, 86.72% (floor 85%); `make check`
+exit 0; `make docs-check` 9/9; `git diff --check` clean; fde1581 is an ancestor of the checkpoint.
+
+Not done (blockers for `VOICE FLOW ACCEPTED`): the 16 E2E workflows through real ASGI routes;
+the language dataset of at least 20 labelled scenarios; the restricted `mokama_app` runtime journey
+for the voice path; an approved alias table for Hindi and Odia trade names; native Odia review;
+current official post-introductory Sarvam pricing. Job-summary TTS remains deferred.
+
 ## Prompt 02 — schema, migrations and CI investigation (historical, MERGED)

@@ -1349,3 +1349,13 @@ $ .../actions/runs/48042923542                                 (push, same SHA)
 production behaviour were not exercised. CI-side per-test counts are not recorded
 because the log/artifact blobs are unreachable from this sandbox - the counts
 above are local runs, and the CI conclusions come from the jobs API.
+
+## Batch 19C-3 — voice-assisted job drafting (PARTIAL, in progress)
+
+- Contract: I3 extraction schema (`job_parse_v2`) wired through the real Sarvam adapter; strict local
+  parse; deterministic `build_draft`; authoritative reference resolution; `source` extension.
+  See `docs/ai/VOICE_JOB_DRAFTING.md` and `docs/DECISIONS.md` D-19-N to D-19-X.
+- Regression after the supersession: 177 passed across the AI job-parse, consent, quota, identity,
+  Sarvam unit and voice-draft suites (checkpoint `96bb60f`). Full-suite totals are in the status document.
+- Open: sixteen E2E workflows, language dataset (at least 20 scenarios), restricted-runtime journey,
+  native Odia review, current official post-introductory pricing, and an approved alias table.
