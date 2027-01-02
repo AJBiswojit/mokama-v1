@@ -519,5 +519,6 @@ current official post-introductory Sarvam pricing. Job-summary TTS remains defer
 - Evidence: full suite 2,521 passed, coverage 86.75%, `make check` exit 0, `make docs-check` 9/9.
 - Tests to run first next time: `tests/integration/test_voice_e2e_workflows.py`,
   `tests/integration/test_voice_language_dataset.py`, `tests/integration/test_voice_restricted_runtime.py`.
-- Date: the verified clock reads 2027-01-02 UTC. The intro price has expired. Do not use a 2026-12-29
-  reference for pricing.
+- Date: the owner reports the intro price has expired. The sandbox clock reads 2027-01-02 UTC while
+  the session date is 2026-12-29. This discrepancy is open for the owner. Pricing reads the injected
+  clock and fails closed once the price is expired. No production price is activated.

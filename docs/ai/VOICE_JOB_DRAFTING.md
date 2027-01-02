@@ -217,9 +217,9 @@ publication rules and side effects apply. No AI route calls this path.
   provider call. A missing or invalid operator setting fails closed with `AI_UNAVAILABLE`.
 - Sarvam-105B introductory pricing. The approved boundary is
   `2027-01-01T00:00:00+05:30`, exclusive. Nothing extends it and no 2027 rate is invented.
-  The boundary is in the past: the verified sandbox clock reads 2027-01-02 UTC. An earlier
-  session note dated the work 2026-12-29; that date is superseded and must not be used as the
-  reference for pricing. Admission fails closed when the price is expired or when no successor
+  The owner reports that this boundary has passed. The sandbox clock reads 2027-01-02 UTC while
+  this session's stated date is 2026-12-29. That discrepancy is recorded for the owner and does
+  not change the behaviour. Admission fails closed when the price is expired or when no successor
   price is recorded. Manual job entry and STT review stay available.
 - Synthetic successor price versions exist only in tests (`synthetic-e2e`). Their verification
   date is a parameter. A successor older than 90 days is refused (`PRICE_MAX_VERIFICATION_AGE_DAYS`).
