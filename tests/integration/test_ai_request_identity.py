@@ -24,7 +24,7 @@ from app.modules.ai.pricing import IST, sarvam_105b_intro_versions
 from app.modules.ai.providers import FakeLLMProvider, LLMResult, LLMUsage
 from sqlalchemy import select
 
-from tests.integration.ai_consent_support import grant_ai, quota_redis  # noqa: F401
+from tests.integration.ai_consent_support import grant_ai, quota_redis, seed_wage_ceiling  # noqa: F401
 
 pytestmark = pytest.mark.integration
 
@@ -34,11 +34,21 @@ ACCOUNT = uuid.UUID("00000000-0000-4000-8000-00000000b001")
 OTHER = uuid.UUID("00000000-0000-4000-8000-00000000b002")
 TEXT = "Need two masons in Bengaluru for tiling work this Friday"
 OTHER_TEXT = "Need three masons in Mysuru for tiling work this Friday"
-GOOD = '{"trade": "mason", "city": "Bengaluru", "headcount": 2, "hourly_rate_paise": 6000}'
+GOOD = (
+    '{"title": "Mason for two days", "trade_text": "mason", "job_type": "per_day", '
+    '"start_date": "2027-01-04", "end_date": "2027-01-05", "start_time": "09:00", '
+    '"end_time": "17:00", "workers_needed": 1, "wage_scope": null, '
+    '"wage_per_day_rupees": 800, "rate_per_hour_rupees": null, "max_hours": null, '
+    '"location_text": {"state": "Odisha", "district": "Khordha", "block": null, '
+    '"locality": null}, "description": "Brick and plaster work at the site", '
+    '"language_detected": "en", "missing_fields": [], "uncertain_fields": [], '
+    '"confidence": 0.9}'
+)
 USAGE = LLMUsage(input_tokens=300, cached_input_tokens=0, output_tokens=120)
 
 
 async def _prices(sessionmaker: Any) -> None:
+    await seed_wage_ceiling(sessionmaker)
     async with UnitOfWork(sessionmaker) as uow:
         for version in sarvam_105b_intro_versions(verified_on=dt.date(2026, 12, 29)):
             await repository.insert_price_version(uow.session, version)
@@ -207,7 +217,7 @@ async def test_stored_intent_is_the_normalised_request_digest(
         model="sarvam-105b",
         resource=None,
         text=TEXT,
-        params={"max_output_tokens": 512, "prompt": "job_parse_v1"},
+        params={"max_output_tokens": 512, "prompt": "job_parse_v2"},
     )
     assert row.intent_fingerprint == expected
     assert row.reservation_key == scoped_reservation_key(

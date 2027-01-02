@@ -27,6 +27,7 @@ from app.modules.ai.providers import FakeLLMProvider, LLMResult, LLMUsage
 from app.modules.reference.seed import run_seed
 from sqlalchemy import func, select, text
 
+from tests.integration.ai_consent_support import seed_wage_ceiling
 from tests.integration.jobs_support import app_settings, client_for, headers
 from tests.integration.requests_support import make_employer, make_worker, reference_data
 
@@ -38,7 +39,16 @@ CONSENT_PATH = "/api/v1/ai/consents"
 WITHDRAW_PATH = "/api/v1/ai/consents/withdraw"
 JOB_PARSE_PATH = "/api/v1/ai/job-parse"
 TEXT = "Need two masons in Bengaluru for tiling work this Friday"
-GOOD = '{"trade": "mason", "city": "Bengaluru", "headcount": 2, "hourly_rate_paise": 6000}'
+GOOD = (
+    '{"title": "Mason for two days", "trade_text": "mason", "job_type": "per_day", '
+    '"start_date": "2027-01-04", "end_date": "2027-01-05", "start_time": "09:00", '
+    '"end_time": "17:00", "workers_needed": 1, "wage_scope": null, '
+    '"wage_per_day_rupees": 800, "rate_per_hour_rupees": null, "max_hours": null, '
+    '"location_text": {"state": "Odisha", "district": "Khordha", "block": null, '
+    '"locality": null}, "description": "Brick and plaster work at the site", '
+    '"language_detected": "en", "missing_fields": [], "uncertain_fields": [], '
+    '"confidence": 0.9}'
+)
 USAGE = LLMUsage(input_tokens=300, cached_input_tokens=0, output_tokens=120)
 
 
@@ -54,6 +64,7 @@ class FixedClock:
 
 
 async def _prices(sessionmaker: Any) -> None:
+    await seed_wage_ceiling(sessionmaker)
     async with UnitOfWork(sessionmaker) as uow:
         for version in sarvam_105b_intro_versions(verified_on=dt.date(2026, 12, 29)):
             await repository.insert_price_version(uow.session, version)

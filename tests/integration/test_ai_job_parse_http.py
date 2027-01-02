@@ -24,7 +24,7 @@ from app.modules.ai.providers import FakeLLMProvider, LLMResult, LLMUsage
 from app.modules.reference.seed import run_seed
 from sqlalchemy import func, select
 
-from tests.integration.ai_consent_support import grant_ai
+from tests.integration.ai_consent_support import grant_ai, seed_wage_ceiling
 from tests.integration.jobs_support import app_settings, client_for, headers
 from tests.integration.requests_support import make_employer, make_worker, reference_data
 
@@ -35,7 +35,16 @@ HORIZON = dt.datetime(2027, 1, 30, tzinfo=dt.UTC)
 PATH = "/api/v1/ai/job-parse"
 TEXT = "Need two masons in Bengaluru for tiling work this Friday"
 OTHER_TEXT = "Need three masons in Mysuru for tiling work this Friday"  # same length as TEXT
-GOOD = '{"trade": "mason", "city": "Bengaluru", "headcount": 2, "hourly_rate_paise": 6000}'
+GOOD = (
+    '{"title": "Mason for two days", "trade_text": "mason", "job_type": "per_day", '
+    '"start_date": "2027-01-04", "end_date": "2027-01-05", "start_time": "09:00", '
+    '"end_time": "17:00", "workers_needed": 1, "wage_scope": null, '
+    '"wage_per_day_rupees": 800, "rate_per_hour_rupees": null, "max_hours": null, '
+    '"location_text": {"state": "Odisha", "district": "Khordha", "block": null, '
+    '"locality": null}, "description": "Brick and plaster work at the site", '
+    '"language_detected": "en", "missing_fields": [], "uncertain_fields": [], '
+    '"confidence": 0.9}'
+)
 USAGE = LLMUsage(input_tokens=300, cached_input_tokens=0, output_tokens=120)
 COPY = {
     "en": "AI assistance is currently unavailable. Please try again later.",
@@ -56,6 +65,7 @@ class FixedClock:
 
 
 async def _prices(sessionmaker: Any) -> None:
+    await seed_wage_ceiling(sessionmaker)
     async with UnitOfWork(sessionmaker) as uow:
         for version in sarvam_105b_intro_versions(verified_on=dt.date(2026, 12, 29)):
             await repository.insert_price_version(uow.session, version)
@@ -175,12 +185,13 @@ async def test_successful_draft_creates_no_job_and_commits_actual_cost(ai_env: A
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["status"] == "draft"
-    assert body["draft"] == {
-        "trade": "mason",
-        "city": "Bengaluru",
-        "headcount": 2,
-        "hourly_rate_paise": 6000,
-    }
+    # Superseded four-field draft (Batch 19C-3): the I3 extraction is validated and converted.
+    assert body["draft"]["trade_text"] == "mason"
+    assert body["draft"]["wage_per_day_paise"] == 80000
+    assert body["draft"]["rate_per_hour_paise"] is None
+    assert body["draft"]["requested_worker_count"] == 1
+    assert body["draft"]["start_date"] == "2027-01-04"
+    assert set(body["references"]) >= {"trade", "state", "district", "block", "conflicts"}
     assert response.headers["cache-control"] == "no-store"
     assert len(provider.calls) == 1
     assert await _counts(sm) == {"reservations": 1, "attempts": 1, "jobs": 0}

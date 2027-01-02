@@ -32,7 +32,16 @@ from tests.integration.test_ai_job_parse_http import (  # noqa: F401  (fixture r
 
 NOW = dt.datetime(2026, 12, 29, 10, 0, tzinfo=IST)
 BREAKER_KEY = "ai:circuit:sarvam:job_parse"
-GOOD = '{"trade": "mason", "city": "Bengaluru", "headcount": 2, "hourly_rate_paise": 6000}'
+GOOD = (
+    '{"title": "Mason for two days", "trade_text": "mason", "job_type": "per_day", '
+    '"start_date": "2027-01-04", "end_date": "2027-01-05", "start_time": "09:00", '
+    '"end_time": "17:00", "workers_needed": 1, "wage_scope": null, '
+    '"wage_per_day_rupees": 800, "rate_per_hour_rupees": null, "max_hours": null, '
+    '"location_text": {"state": "Odisha", "district": "Khordha", "block": null, '
+    '"locality": null}, "description": "Brick and plaster work at the site", '
+    '"language_detected": "en", "missing_fields": [], "uncertain_fields": [], '
+    '"confidence": 0.9}'
+)
 TEXT = "Need two masons in Bengaluru for tiling work this Friday"
 PHONE = "+919876543210"
 
@@ -111,7 +120,7 @@ async def test_employer_receives_a_valid_editable_draft_through_v2(ai_env: Any) 
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["status"] == "draft"
-    assert body["draft"]["trade"] == "mason"
+    assert body["draft"]["trade_text"] == "mason"
     assert response.headers.get("cache-control") == "no-store"
     assert len(wire.requests) == 1
     assert wire.requests[0].url.path == "/v2/chat/completions"
@@ -200,7 +209,16 @@ async def test_identical_replay_produces_one_economic_submission(ai_env: Any) ->
 
 
 async def test_hostile_model_output_is_rejected_and_creates_no_job(ai_env: Any) -> None:
-    hostile = '{"trade": "mason", "city": "Bengaluru", "headcount": 2, "status": "published"}'
+    hostile = (
+        '{"title": "Mason for two days", "trade_text": "mason", "job_type": "per_day", '
+        '"start_date": "2027-01-04", "end_date": "2027-01-05", "start_time": "09:00", '
+        '"end_time": "17:00", "workers_needed": 1, "wage_scope": null, '
+        '"wage_per_day_rupees": 800, "rate_per_hour_rupees": null, "max_hours": null, '
+        '"location_text": {"state": "Odisha", "district": "Khordha", "block": null, '
+        '"locality": null}, "description": "Brick and plaster work at the site", '
+        '"language_detected": "en", "missing_fields": [], "uncertain_fields": [], '
+        '"confidence": 0.9, "status": "published"}'
+    )
     wire = Wire(lambda _r: _ok(hostile))
     app = _app(ai_env, enabled=True, provider=_provider(wire))
     async with app.router.lifespan_context(app), client_for(app) as client:

@@ -37,7 +37,16 @@ pytestmark = pytest.mark.integration
 NOW = dt.datetime(2026, 12, 29, 10, 0, tzinfo=IST)
 ENABLED = AIGate.from_settings(ai_enabled=True, ai_disabled_features="")
 TEXT = "Need two masons in Bengaluru for tiling work this Friday"
-GOOD = '{"trade": "mason", "city": "Bengaluru", "headcount": 2, "hourly_rate_paise": 6000}'
+GOOD = (
+    '{"title": "Mason for two days", "trade_text": "mason", "job_type": "per_day", '
+    '"start_date": "2027-01-04", "end_date": "2027-01-05", "start_time": "09:00", '
+    '"end_time": "17:00", "workers_needed": 1, "wage_scope": null, '
+    '"wage_per_day_rupees": 800, "rate_per_hour_rupees": null, "max_hours": null, '
+    '"location_text": {"state": "Odisha", "district": "Khordha", "block": null, '
+    '"locality": null}, "description": "Brick and plaster work at the site", '
+    '"language_detected": "en", "missing_fields": [], "uncertain_fields": [], '
+    '"confidence": 0.9}'
+)
 USAGE = LLMUsage(input_tokens=300, cached_input_tokens=0, output_tokens=120)
 POLICY = quota.JOB_PARSE_DAILY
 

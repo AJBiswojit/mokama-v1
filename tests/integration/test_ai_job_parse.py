@@ -18,17 +18,27 @@ from app.modules.ai.pricing import IST, sarvam_105b_intro_versions
 from app.modules.ai.providers import FakeLLMProvider, LLMResult, LLMUsage, NotSentError
 from sqlalchemy import func, select, text
 
-from tests.integration.ai_consent_support import grant_ai, quota_redis  # noqa: F401
+from tests.integration.ai_consent_support import grant_ai, quota_redis, seed_wage_ceiling  # noqa: F401
 from tests.integration.jobs_support import make_employer, reference_data
 
 NOW = dt.datetime(2026, 12, 29, 10, 0, tzinfo=IST)
-GOOD = '{"trade": "mason", "city": "Bengaluru", "headcount": 2, "hourly_rate_paise": 6000}'
+GOOD = (
+    '{"title": "Mason for two days", "trade_text": "mason", "job_type": "per_day", '
+    '"start_date": "2027-01-04", "end_date": "2027-01-05", "start_time": "09:00", '
+    '"end_time": "17:00", "workers_needed": 1, "wage_scope": null, '
+    '"wage_per_day_rupees": 800, "rate_per_hour_rupees": null, "max_hours": null, '
+    '"location_text": {"state": "Odisha", "district": "Khordha", "block": null, '
+    '"locality": null}, "description": "Brick and plaster work at the site", '
+    '"language_detected": "en", "missing_fields": [], "uncertain_fields": [], '
+    '"confidence": 0.9}'
+)
 TEXT = "Need two masons in Bengaluru for tiling work this Friday"
 USAGE = LLMUsage(input_tokens=300, cached_input_tokens=0, output_tokens=120)
 ENABLED = AIGate.from_settings(ai_enabled=True, ai_disabled_features="")
 
 
 async def _seed(sessionmaker: Any) -> uuid.UUID:
+    await seed_wage_ceiling(sessionmaker)
     """Seed price versions and an adult employer who has affirmatively granted AI processing.
 
     The account is created by the shared factory and its consent is granted through the production
@@ -87,7 +97,7 @@ async def test_success_returns_draft_commits_actual_and_creates_no_job(
         quota_client=quota_redis,
     )
     assert outcome.status == "draft"
-    assert outcome.draft is not None and outcome.draft.trade == "mason"
+    assert outcome.draft is not None and outcome.draft.trade_text == "mason"
     assert len(provider.calls) == 1
     counts = await _counts(sessionmaker)
     assert counts["jobs"] == 0
@@ -102,7 +112,14 @@ async def test_invalid_model_output_is_rejected_not_repaired_and_still_charged(
 ) -> None:
     account = await _seed(sessionmaker)
     extra = (
-        '{"trade": "mason", "city": "X", "headcount": 1, "hourly_rate_paise": 1, "approve": true}'
+        '{"title": "Mason for two days", "trade_text": "mason", "job_type": "per_day", '
+        '"start_date": "2027-01-04", "end_date": "2027-01-05", "start_time": "09:00", '
+        '"end_time": "17:00", "workers_needed": 1, "wage_scope": null, '
+        '"wage_per_day_rupees": 800, "rate_per_hour_rupees": null, "max_hours": null, '
+        '"location_text": {"state": "Odisha", "district": "Khordha", "block": null, '
+        '"locality": null}, "description": "Brick and plaster work at the site", '
+        '"language_detected": "en", "missing_fields": [], "uncertain_fields": [], '
+        '"confidence": 0.9, "approve": true}'
     )
     provider = FakeLLMProvider(LLMResult(text=extra, usage=USAGE))
     outcome = await parse_job_text(
@@ -189,6 +206,7 @@ async def test_disabled_feature_never_reaches_the_provider(
 async def test_missing_price_fails_closed_before_any_call(
     sessionmaker: Any, truncate_tables: None, quota_redis: Any
 ) -> None:
+    await seed_wage_ceiling(sessionmaker)
     # Deliberately no price versions: only the account and its consent are created.
     refs = await reference_data(sessionmaker)
     account, _session = await make_employer(sessionmaker, now=NOW, refs=refs)

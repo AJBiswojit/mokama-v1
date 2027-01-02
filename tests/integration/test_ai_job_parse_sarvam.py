@@ -32,12 +32,21 @@ from app.modules.ai.sarvam.provider import SarvamJobParseProvider
 from app.modules.ai.sarvam.transport import RetryPolicy, SarvamTransport
 from sqlalchemy import text
 
-from tests.integration.ai_consent_support import grant_ai, quota_redis  # noqa: F401
+from tests.integration.ai_consent_support import grant_ai, quota_redis, seed_wage_ceiling  # noqa: F401
 from tests.integration.jobs_support import make_employer, reference_data
 
 NOW = dt.datetime(2026, 12, 29, 10, 0, tzinfo=IST)
 BREAKER_KEY = "ai:circuit:sarvam:job_parse"
-GOOD = '{"trade": "mason", "city": "Bengaluru", "headcount": 2, "hourly_rate_paise": 6000}'
+GOOD = (
+    '{"title": "Mason for two days", "trade_text": "mason", "job_type": "per_day", '
+    '"start_date": "2027-01-04", "end_date": "2027-01-05", "start_time": "09:00", '
+    '"end_time": "17:00", "workers_needed": 1, "wage_scope": null, '
+    '"wage_per_day_rupees": 800, "rate_per_hour_rupees": null, "max_hours": null, '
+    '"location_text": {"state": "Odisha", "district": "Khordha", "block": null, '
+    '"locality": null}, "description": "Brick and plaster work at the site", '
+    '"language_detected": "en", "missing_fields": [], "uncertain_fields": [], '
+    '"confidence": 0.9}'
+)
 TEXT = "Need two masons in Bengaluru for tiling work this Friday"
 ENABLED = AIGate.from_settings(ai_enabled=True, ai_disabled_features="")
 # Synthetic intro prices: 300 input tokens at ₹10/1M and 120 output tokens at ₹25/1M.
@@ -108,6 +117,7 @@ async def _no_sleep(_: float) -> None:
 
 
 async def _seed(sessionmaker: Any) -> uuid.UUID:
+    await seed_wage_ceiling(sessionmaker)
     async with UnitOfWork(sessionmaker) as uow:
         for version in sarvam_105b_intro_versions(verified_on=dt.date(2026, 12, 29)):
             await repository.insert_price_version(uow.session, version)
@@ -179,7 +189,7 @@ async def test_a_success_returns_draft_through_v2_and_commits_exact_usage(
         sessionmaker, quota_redis, _provider(script), key="a-success", account=account
     )
     assert outcome.status == "draft" and outcome.draft is not None
-    assert outcome.draft.trade == "mason"
+    assert outcome.draft.trade_text == "mason"
     assert len(script.requests) == 1
     assert script.transaction_open_at_send == [False]  # no open transaction at the wire
     assert script.requests[0].url.path == "/v2/chat/completions"

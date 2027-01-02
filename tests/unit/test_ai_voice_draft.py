@@ -6,6 +6,7 @@ import datetime as dt
 
 import pytest
 from app.modules.ai.voice_draft import Extraction, Flag, Status, build_draft, parse_extraction
+from pydantic import ValidationError
 
 # 2026-12-29 10:00 IST
 NOW = dt.datetime(2026, 12, 29, 4, 30, tzinfo=dt.UTC)
@@ -13,14 +14,39 @@ SANITY = 1_000_000  # paise (₹10,000/day), synthetic test setting
 IST_TZ = dt.timezone(dt.timedelta(hours=5, minutes=30))
 
 
+_NULL_FIELDS: dict[str, object] = {
+    "title": None,
+    "trade_text": None,
+    "job_type": None,
+    "start_date": None,
+    "end_date": None,
+    "start_time": None,
+    "end_time": None,
+    "workers_needed": None,
+    "wage_scope": None,
+    "wage_per_day_rupees": None,
+    "rate_per_hour_rupees": None,
+    "max_hours": None,
+    "location_text": None,
+    "description": None,
+    "language_detected": None,
+    "missing_fields": [],
+    "uncertain_fields": [],
+    "confidence": None,
+}
+
+
 def _daily(**over: object) -> Extraction:
     base: dict[str, object] = {
+        **_NULL_FIELDS,
         "title": "Mason for three days",
         "trade_text": "mason",
         "job_type": "per_day",
         "start_date": "2027-01-02",
         "end_date": "2027-01-04",
         "start_time": "09:00",
+        "end_time": "17:00",
+        "description": "Brick and plaster work at the site",
         "wage_per_day_rupees": 800,
         "language_detected": "en",
         "missing_fields": [],
@@ -32,10 +58,14 @@ def _daily(**over: object) -> Extraction:
 
 def _hourly(**over: object) -> Extraction:
     base: dict[str, object] = {
+        **_NULL_FIELDS,
         "job_type": "per_hour",
         "start_date": "2027-01-02",
         "end_date": "2027-01-02",
         "start_time": "09:00",
+        "end_time": "11:00",
+        "title": "Electrician for two hours",
+        "description": "Fix a ceiling fan and check wiring",
         "rate_per_hour_rupees": 100,
         "max_hours": 2,
         "language_detected": "en",
@@ -81,8 +111,12 @@ def test_both_wage_bases_are_contradictory_and_need_review() -> None:
 
 
 @pytest.mark.parametrize("amount", [12.345, True, float("nan"), "abc", -5, 0, "1e40"])
-def test_unsafe_amounts_are_invalid(amount: object) -> None:
-    draft = build_draft(_daily(wage_per_day_rupees=amount), now=NOW, wage_sanity_paise=SANITY)
+def test_unsafe_amounts_are_never_a_draft(amount: object) -> None:
+    """Refused at the strict parse (wrong type) or by the paise check (precision, range)."""
+    try:
+        draft = build_draft(_daily(wage_per_day_rupees=amount), now=NOW, wage_sanity_paise=SANITY)
+    except ValidationError:
+        return  # Wrong JSON type: refused before any conversion.
     assert draft.status is Status.INVALID
     assert draft.warnings == [Flag.INVALID_WAGE]
 

@@ -2,8 +2,9 @@
 
 Contract:
 * Authenticated employer with an active role. Anonymous and worker-only callers are refused.
-* The endpoint returns a draft only. It never creates, publishes or edits a job; only the
-  confirmed ``POST /jobs`` path persists jobs.
+* The endpoint returns a validated draft and authoritative reference suggestions only. It never
+  creates, publishes or edits a job, and it never builds a ``JobCreate``. Only the employer's
+  explicit ``POST /jobs`` submission persists a job.
 * Every non-draft outcome (kill switch, missing provider, budget, invalid output, unknown outcome,
   replayed key) is the standard ``AI_UNAVAILABLE`` manual fallback. The client keeps the manual
   flow. Internal reasons never reach the response.
@@ -14,7 +15,7 @@ Contract:
 from __future__ import annotations
 
 import uuid
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Header, Request, Response
 from fastapi.responses import JSONResponse
@@ -38,9 +39,17 @@ Key = Annotated[str | None, Header(alias="Idempotency-Key")]
 
 
 class JobParseBody(BaseModel):
+    """Confirmed employer text to parse. ``source`` is a client claim, not proof of origin.
+
+    ``voice_transcript`` only adds the VOICE_PROCESSING consent check. It carries no operation
+    identifier, because the STT stage stores nothing that could be looked up. The default keeps
+    existing text-only clients unchanged.
+    """
+
     model_config = ConfigDict(extra="forbid")
 
     text: str = Field(min_length=1, max_length=4000)
+    source: Literal["typed", "voice_transcript"] = "typed"
 
 
 def _no_store(response: Response) -> None:
@@ -78,10 +87,15 @@ async def job_parse(
         now=request.app.state.clock.now(),
         production=settings.is_production,
         quota_client=getattr(request.app.state, "redis", None),
+        voice_origin=body.source == "voice_transcript",
     )
-    if outcome.status == "draft" and outcome.draft is not None:
+    if outcome.status == "draft" and outcome.draft is not None and outcome.references is not None:
         response = JSONResponse(
-            content={"status": "draft", "draft": outcome.draft.model_dump(mode="json")},
+            content={
+                "status": "draft",
+                "draft": outcome.draft.model_dump(mode="json"),
+                "references": outcome.references.model_dump(mode="json"),
+            },
             status_code=200,
         )
         _no_store(response)

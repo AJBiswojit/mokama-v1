@@ -17,7 +17,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict
 
 from app.core.errors import AppError
 from app.core.logging import get_logger
@@ -28,34 +28,37 @@ from app.modules.ai.budget import AIUnavailableError, Bound
 from app.modules.ai.circuit import CircuitBreaker, Probe
 from app.modules.ai.gate import AIGate
 from app.modules.ai.identity import intent_fingerprint, scoped_reservation_key
-from app.modules.ai.outputs import StrictModel, parse_strict
-from app.modules.ai.pricing import Feature, PriceVersion, llm_cost_micro_inr
+from app.modules.ai.outputs import parse_strict
+from app.modules.ai.pricing import IST, Feature, PriceVersion, llm_cost_micro_inr
 from app.modules.ai.privacy import sanitize_for_model
 from app.modules.ai.providers import LLMProvider, LLMRequest, LLMResult, NotSentError
+from app.modules.ai.reference_resolution import ReferenceResolution, resolve_references
 from app.modules.ai.sarvam.admission import assert_expenditure_allowed
 from app.modules.ai.sarvam.failures import ProviderFailureError
+from app.modules.ai.voice_draft import Extraction, Status, VoiceDraft, build_draft
+from app.modules.reference.settings_service import SettingsConfigurationError, SettingsService
 
 logger = get_logger(__name__)
 
 MAX_OUTPUT_TOKENS = 512
+WAGE_SANITY_KEY = "WAGE_SANITY_MAX_PAISE_PER_DAY"
 PROVIDER, MODEL = "sarvam", "sarvam-105b"
 PROMPT_OVERHEAD_CHARS = 600
 #: Total time allowed for one logical provider request, across its proven-unsent retries.
 PROVIDER_TIMEOUT_SECONDS = 45.0
 
 
-class JobDraft(StrictModel):
-    """Structured draft shown to the employer for confirmation. Not persisted."""
+class ParseOutcome(BaseModel):
+    """What the endpoint may return. ``draft`` is a validated suggestion, never a JobCreate.
 
-    trade: str = Field(min_length=1, max_length=64)
-    city: str = Field(min_length=1, max_length=64)
-    headcount: int = Field(ge=1, le=50)
-    hourly_rate_paise: int | None = Field(default=None, ge=0, le=1_000_000)
+    ``references`` holds authoritative catalogue matches only. Nothing here is persisted.
+    """
 
+    model_config = ConfigDict(extra="forbid")
 
-class ParseOutcome(StrictModel):
     status: str
-    draft: JobDraft | None = None
+    draft: VoiceDraft | None = None
+    references: ReferenceResolution | None = None
     reason: str | None = None
 
 
@@ -65,10 +68,7 @@ def _fingerprint(prompt: str) -> str:
 
 def _prompt(text: str) -> str:
     """Deterministic identity of the sanitised input. The provider owns the wire instruction."""
-    return (
-        "Extract a job draft as JSON with keys trade, city, headcount, hourly_rate_paise. "
-        "Return JSON only.\n---\n" + text
-    )
+    return "Extract a job draft as JSON (job_parse_v2 schema). Return JSON only.\n---\n" + text
 
 
 def _actual_cost(price: PriceVersion, result: LLMResult) -> int:
@@ -103,12 +103,17 @@ async def _authorise(
     price_version_id: uuid.UUID,
     fingerprint: str,
     now: dt.datetime,
+    voice_origin: bool = False,
 ) -> dict[str, Any]:
     """Transaction: consent, kill switch, price admissibility and a durable attempt, one commit."""
     async with UnitOfWork(sessionmaker) as uow:
         await consent.require_granted(
             uow.session, account, consent.PURPOSE_AI_PROCESSING, production=production
         )
+        if voice_origin:
+            await consent.require_granted(
+                uow.session, account, consent.PURPOSE_VOICE_PROCESSING, production=production
+            )
         price = await repository.price_row(uow.session, price_version_id)
         assert_expenditure_allowed(gate, AIFeature.JOB_PARSE, price, now=now)
         return await budget.begin_attempt(
@@ -156,6 +161,7 @@ async def parse_job_text(
     clock: Callable[[], dt.datetime] | None = None,
     after_admission: OrderingHook | None = None,
     after_authorisation: OrderingHook | None = None,
+    voice_origin: bool = False,
 ) -> ParseOutcome:
     """Run one job-parse request. Returns a draft or the manual fallback. Never persists a job.
 
@@ -186,6 +192,12 @@ async def parse_job_text(
         raise AIUnavailableError(details={"reason": "provider_not_configured"})
     if quota_client is None:
         raise AIUnavailableError(details={"reason": "quota_store_unavailable"})
+    # The wage ceiling is read before any quota or reservation. A missing or invalid operator
+    # setting fails closed here, so nothing is spent and the client keeps the manual form.
+    try:
+        wage_sanity = int(await SettingsService(sessionmaker).get(WAGE_SANITY_KEY))
+    except SettingsConfigurationError as exc:
+        raise AIUnavailableError(details={"reason": "settings_unavailable"}) from exc
     current: Callable[[], dt.datetime] = clock if clock is not None else (lambda: now)
     try:
         clean = sanitize_for_model(text)
@@ -195,6 +207,8 @@ async def parse_job_text(
     if len(prompt) > PROMPT_OVERHEAD_CHARS + 4000:
         return ParseOutcome(status="manual_fallback", reason="input_too_long")
 
+    # One reference instant per logical parse, preserved across every retry of that parse.
+    reference_date = now.astimezone(IST).date()
     reservation_key = scoped_reservation_key(
         account=account, feature=Feature.JOB_PARSE.value, client_key=key
     )
@@ -204,13 +218,17 @@ async def parse_job_text(
         model=MODEL,
         resource=None,  # a draft is not tied to a business resource until it is confirmed
         text=clean,
-        params={"max_output_tokens": MAX_OUTPUT_TOKENS, "prompt": "job_parse_v1"},
+        params={"max_output_tokens": MAX_OUTPUT_TOKENS, "prompt": "job_parse_v2"},
     )
 
     # 1. Read-only consent pre-check: a refused caller never spends quota.
     await consent.require_state(
         sessionmaker, account, consent.PURPOSE_AI_PROCESSING, production=production
     )
+    if voice_origin:
+        await consent.require_state(
+            sessionmaker, account, consent.PURPOSE_VOICE_PROCESSING, production=production
+        )
 
     # 2. Individual quota. Keyed by the account, never by role or session. Replays are not re-
     # charged.
@@ -229,6 +247,10 @@ async def parse_job_text(
             await consent.require_granted(
                 uow.session, account, consent.PURPOSE_AI_PROCESSING, production=production
             )
+            if voice_origin:
+                await consent.require_granted(
+                    uow.session, account, consent.PURPOSE_VOICE_PROCESSING, production=production
+                )
             reservation = await budget.reserve(
                 uow.session,
                 key=reservation_key,
@@ -268,6 +290,7 @@ async def parse_job_text(
             price_version_id=reservation["price_version_id"],
             fingerprint=fingerprint,
             now=current(),
+            voice_origin=voice_origin,
         )
         ledger.attempt_id = attempt["attempt_id"]
     except AppError:
@@ -305,6 +328,7 @@ async def parse_job_text(
             price_version_id=reservation["price_version_id"],
             fingerprint=fingerprint,
             now=current(),
+            voice_origin=voice_origin,
         )
         ledger.attempt_id = attempt_row["attempt_id"]
 
@@ -312,7 +336,7 @@ async def parse_job_text(
     # authorised.
     request = LLMRequest(
         feature=Feature.JOB_PARSE.value,
-        user_text=clean,
+        user_text=f"Reference date (Asia/Kolkata): {reference_date.isoformat()}\n---\n{clean}",
         max_output_tokens=MAX_OUTPUT_TOKENS,
         timeout_seconds=PROVIDER_TIMEOUT_SECONDS,
     )
@@ -374,11 +398,22 @@ async def parse_job_text(
     if settled["state"] != "committed":
         return ParseOutcome(status="manual_fallback", reason="usage_over_reservation")
     try:
-        draft = parse_strict(JobDraft, result.text)
+        extraction = parse_strict(Extraction, result.text)
     except AppError:
-        # The response was billed. Its spend stays committed; only the invalid draft is refused.
+        # The response was billed. Its spend stays committed; only the invalid output is refused.
         return ParseOutcome(status="manual_fallback", reason="invalid_output")
-    return ParseOutcome(status="draft", draft=draft)
+    draft = build_draft(extraction, now=now, wage_sanity_paise=wage_sanity)
+    if draft.status is Status.INVALID:
+        return ParseOutcome(status="manual_fallback", reason="invalid_output")
+    try:
+        async with UnitOfWork(sessionmaker) as uow:
+            references = await resolve_references(
+                uow.session, trade_text=extraction.trade_text, location=extraction.location_text
+            )
+    except Exception as exc:
+        logger.error("ai_reference_resolution_failed", error_type=type(exc).__name__)
+        return ParseOutcome(status="manual_fallback", reason="reference_unavailable")
+    return ParseOutcome(status="draft", draft=draft, references=references)
 
 
 async def _record_failure(breaker: CircuitBreaker, ledger: _Ledger, now: dt.datetime) -> None:
