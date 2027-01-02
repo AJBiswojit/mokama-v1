@@ -128,6 +128,12 @@ not state a separate end date for `sarvam-105b`. The approved exclusive boundary
 extended, and no 2027 rate is invented. The price-version record must carry that
 expiry, and admission must fail closed after it unless a verified successor price is recorded.
 
+**Status as of 19C-3 evidence.** The boundary has passed (the verified clock reads 2027-01-02 UTC).
+The public pricing page read in 19C-3 still lists the intro rate and does not state an end date
+for `sarvam-105b` specifically. No successor price is recorded in production, none was activated,
+and no 2027 rate is known to this repository. Offline E2E uses `synthetic-e2e` successor versions
+only, labelled as test fixtures. A synthetic successor is refused after 90 days of verification age.
+
 Currency note: the pricing page is in INR and states approximately ₹94 = $1. No conversion is
 used by this product.
 

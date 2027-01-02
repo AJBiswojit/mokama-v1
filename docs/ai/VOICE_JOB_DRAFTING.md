@@ -1,9 +1,10 @@
 # Voice-assisted employer job drafting (Prompt 19, Batch 19C-3)
 
-Status: **PARTIAL.** The contract below is implemented and tested in parts. The full acceptance
-set (sixteen E2E workflows, the language dataset, and the restricted-runtime journey) is **not**
-complete. See "Acceptance status" at the end. Do not treat this document as acceptance evidence
-for Prompt 19.
+Status: **Implemented for the 19C-3 contract; verdict recorded in the status document.** The sixteen
+E2E workflows, the restricted `mokama_app` journey and the 35-scenario synthetic language dataset
+are implemented and passing. Remaining gaps are external: native Odia review, live provider
+evaluation and current official post-introductory pricing. See "Acceptance status" at the end.
+This document is not Prompt 19 acceptance evidence by itself.
 
 Binding sources: Part I I1 to I5, Part M1 and M7, Prompt 19 item 4 (TTS is separate).
 
@@ -216,10 +217,12 @@ publication rules and side effects apply. No AI route calls this path.
   provider call. A missing or invalid operator setting fails closed with `AI_UNAVAILABLE`.
 - Sarvam-105B introductory pricing. The approved boundary is
   `2027-01-01T00:00:00+05:30`, exclusive. Nothing extends it and no 2027 rate is invented.
-  The owner reports that this boundary has passed. The sandbox clock reads 2027-01-02 UTC, while
-  this session's stated date is 2026-12-29. That discrepancy is recorded for the owner and does
-  not change the behaviour. Admission fails closed when the price is expired or when no successor
+  The boundary is in the past: the verified sandbox clock reads 2027-01-02 UTC. An earlier
+  session note dated the work 2026-12-29; that date is superseded and must not be used as the
+  reference for pricing. Admission fails closed when the price is expired or when no successor
   price is recorded. Manual job entry and STT review stay available.
+- Synthetic successor price versions exist only in tests (`synthetic-e2e`). Their verification
+  date is a parameter. A successor older than 90 days is refused (`PRICE_MAX_VERIFICATION_AGE_DAYS`).
 - STT has its own price. STT may remain available when parsing is unavailable.
 - Current official post-introductory pricing has not been verified in this batch. No live
   provider call was made to check it.
@@ -271,9 +274,10 @@ publication rules and side effects apply. No AI route calls this path.
 | Authoritative reference resolution | Implemented | `tests/integration/test_voice_job_parse.py` |
 | Voice consent across stages, fail-closed ceiling | Implemented | `tests/integration/test_voice_job_parse.py` |
 | Existing job-parse and consent regressions | Passing after supersession | Listed in the status document |
-| Sixteen E2E workflows through ASGI with restricted runtime | **Not complete** | Blocker |
-| Language dataset (at least 20 scenarios) | **Not complete** | Blocker |
-| Native Odia review and pilot cases | **Not available** (owner prerequisite) | Blocker |
+| Sixteen E2E workflows through ASGI (WF-01 to WF-16) | **Implemented and passing** | `tests/integration/test_voice_e2e_workflows.py` (24 passed) |
+| Restricted `mokama_app` journey (WF-15 runtime) | **Implemented and passing** | `tests/integration/test_voice_restricted_runtime.py` |
+| Language dataset (at least 20 scenarios) | **Implemented** (35 synthetic scenarios: en 21, hi 6, or 6, mixed 2) | `tests/integration/voice_language_dataset.py`, `tests/unit/test_voice_language_dataset.py`, `tests/integration/test_voice_language_dataset.py` |
+| Native Odia review and pilot cases | **Not available** (owner prerequisite). Dataset evidence labels are `synthetic_contract_fixture`, `deterministic_validation` and `mocked_provider_output` only. No native-reviewed claim is made. | Blocker for pilot claims |
 | Live provider evaluation | **Not run** (no live calls authorised) | Not a claim |
 | Current official post-introductory pricing | **Not verified** in this batch | Blocker |
 | Approved alias table for trades and places | **Not available** | Blocker |

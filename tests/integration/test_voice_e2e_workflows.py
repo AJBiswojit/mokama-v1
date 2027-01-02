@@ -210,7 +210,8 @@ async def _draft_from(
 ) -> dict[str, Any]:
     response = await parse_call(client, _settings(env), who, env["clock"], text_=text_, key=key)
     assert response.status_code == 200, response.text
-    return response.json()
+    body: dict[str, Any] = response.json()
+    return body
 
 
 # ===== WF-01 Odia successful journey

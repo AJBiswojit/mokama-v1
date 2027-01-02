@@ -3312,10 +3312,14 @@ choices below. Each decision states what it does and what it does not do.
   are always employer selections. The AI never chooses a payment mode, funding plan, commission or
   provider.
 - **D-19-W. Introductory price boundary.** The approved exclusive boundary is
-  `2027-01-01T00:00:00+05:30`. Nothing extends it and no 2027 rate is invented. The owner reports
-  that it has passed. The sandbox clock reads 2027-01-02 UTC, while this session's stated date is
-  2026-12-29. That discrepancy is recorded for the owner. Admission fails closed either way. No
-  production activation is authorised.
+  `2027-01-01T00:00:00+05:30`. Nothing extends it and no 2027 rate is invented. The boundary has
+  passed: the verified clock reads 2027-01-02 UTC. An earlier note that dated the work 2026-12-29 is
+  superseded. Admission fails closed once the price is expired. No production activation is
+  authorised.
+- **D-19-Y. Missing wage basis is a missing field.** A draft with neither a per-day nor a per-hour
+  wage, and no job type, lists `wage` as missing. Nothing is inferred and the draft stays
+  `review_required`. Synthetic successor prices are test-only, carry an explicit verification date,
+  and are refused once older than 90 days (`PRICE_MAX_VERIFICATION_AGE_DAYS`).
 - **D-19-X. Language dataset and native review.** Offline synthetic fixtures, deterministic contract
   assertions, mocked provider output, native-reviewed examples and live-provider evaluation are
   separate evidence classes. Mocked output never proves language accuracy. Native Odia review and

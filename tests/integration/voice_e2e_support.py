@@ -90,7 +90,9 @@ def stt_response(transcript: str, language: str | None) -> httpx.Response:
     return httpx.Response(200, content=json.dumps(payload).encode())
 
 
-def llm_response(content: str, *, prompt_tokens: int = 300, completion_tokens: int = 120) -> Any:
+def llm_response(
+    content: str, *, prompt_tokens: int = 300, completion_tokens: int = 120
+) -> httpx.Response:
     payload = {
         "id": "chat-synthetic",
         "object": "chat.completion",
@@ -131,6 +133,7 @@ class Wire:
             result = await result  # a responder may hold a call open to force a race
         if isinstance(result, BaseException):
             raise result
+        assert isinstance(result, httpx.Response)
         return result
 
     @property
