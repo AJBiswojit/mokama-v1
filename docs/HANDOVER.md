@@ -490,7 +490,7 @@ identity recovery decisions without the approvals documented in
 `docs/PROFILE_FILE_VERIFICATION.md`. Prompt 03 geography still requires a
 verified LGD manifest and import; no synthetic location is launch data.
 
-## Batch 19C-3 — voice-assisted job drafting (PARTIAL, checkpoint pending push)
+## Batch 19C-3 — voice-assisted job drafting (PARTIAL; checkpoint 3252dd8 pushed)
 
 Read first: `docs/ai/VOICE_JOB_DRAFTING.md` (client contract and honest acceptance table),
 `docs/DECISIONS.md` D-19-N to D-19-X, and `docs/ai/SARVAM_PROVIDER_CONTRACT.md` (job-parse v2).
