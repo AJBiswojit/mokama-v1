@@ -1,0 +1,189 @@
+"""Batch 19C-3: deterministic post-model checks for voice/text job drafts (pure, no DB)."""
+
+from __future__ import annotations
+
+import datetime as dt
+
+import pytest
+from app.modules.ai.voice_draft import Extraction, Flag, Status, build_draft, parse_extraction
+
+# 2026-12-29 10:00 IST
+NOW = dt.datetime(2026, 12, 29, 4, 30, tzinfo=dt.UTC)
+SANITY = 1_000_000  # paise (₹10,000/day), synthetic test setting
+IST_TZ = dt.timezone(dt.timedelta(hours=5, minutes=30))
+
+
+def _daily(**over: object) -> Extraction:
+    base: dict[str, object] = {
+        "title": "Mason for three days",
+        "trade_text": "mason",
+        "job_type": "per_day",
+        "start_date": "2027-01-02",
+        "end_date": "2027-01-04",
+        "start_time": "09:00",
+        "wage_per_day_rupees": 800,
+        "language_detected": "en",
+        "missing_fields": [],
+        "uncertain_fields": [],
+    }
+    base.update(over)
+    return Extraction.model_validate(base)
+
+
+def _hourly(**over: object) -> Extraction:
+    base: dict[str, object] = {
+        "job_type": "per_hour",
+        "start_date": "2027-01-02",
+        "end_date": "2027-01-02",
+        "start_time": "09:00",
+        "rate_per_hour_rupees": 100,
+        "max_hours": 2,
+        "language_detected": "en",
+    }
+    base.update(over)
+    return Extraction.model_validate(base)
+
+
+def test_daily_amount_converts_to_integer_paise() -> None:
+    draft = build_draft(_daily(), now=NOW, wage_sanity_paise=SANITY)
+    assert draft.status is Status.DRAFT
+    assert draft.wage_per_day_paise == 80000
+    assert draft.rate_per_hour_paise is None
+
+
+def test_hourly_amount_converts_to_integer_paise_and_keeps_hours() -> None:
+    draft = build_draft(_hourly(), now=NOW, wage_sanity_paise=SANITY)
+    assert draft.status is Status.DRAFT
+    assert draft.rate_per_hour_paise == 10000
+    assert draft.max_hours == "2"
+    assert draft.wage_per_day_paise is None
+
+
+def test_hourly_wage_is_never_converted_to_daily() -> None:
+    draft = build_draft(
+        _hourly(rate_per_hour_rupees=None, wage_per_day_rupees=800),
+        now=NOW,
+        wage_sanity_paise=SANITY,
+    )
+    assert Flag.CONTRADICTORY_WAGE_BASIS in draft.warnings
+    assert draft.wage_per_day_paise is None
+    assert draft.rate_per_hour_paise is None
+    assert draft.status is Status.REVIEW_REQUIRED
+
+
+def test_both_wage_bases_are_contradictory_and_need_review() -> None:
+    draft = build_draft(
+        _daily(rate_per_hour_rupees=100, job_type=None), now=NOW, wage_sanity_paise=SANITY
+    )
+    assert Flag.CONTRADICTORY_WAGE_BASIS in draft.warnings
+    assert draft.wage_per_day_paise is None and draft.rate_per_hour_paise is None
+    assert draft.status is Status.REVIEW_REQUIRED
+
+
+@pytest.mark.parametrize("amount", [12.345, True, float("nan"), "abc", -5, 0, "1e40"])
+def test_unsafe_amounts_are_invalid(amount: object) -> None:
+    draft = build_draft(_daily(wage_per_day_rupees=amount), now=NOW, wage_sanity_paise=SANITY)
+    assert draft.status is Status.INVALID
+    assert draft.warnings == [Flag.INVALID_WAGE]
+
+
+def test_wage_above_sanity_limit_is_flagged_not_saved() -> None:
+    draft = build_draft(_daily(wage_per_day_rupees=20000), now=NOW, wage_sanity_paise=SANITY)
+    assert Flag.INVALID_WAGE in draft.warnings
+    assert draft.wage_per_day_paise is None
+    assert draft.status is Status.REVIEW_REQUIRED
+
+
+def test_past_start_date_is_flagged_and_never_moved() -> None:
+    draft = build_draft(
+        _daily(start_date="2026-12-01", end_date="2026-12-03"), now=NOW, wage_sanity_paise=SANITY
+    )
+    assert Flag.PAST_START_DATE in draft.warnings
+    assert draft.start_date == dt.date(2026, 12, 1)
+    assert draft.status is Status.REVIEW_REQUIRED
+
+
+def test_reference_date_is_ist_not_utc() -> None:
+    # 2026-12-28 19:00 UTC is already 2026-12-29 00:30 IST.
+    late_utc = dt.datetime(2026, 12, 28, 19, 0, tzinfo=dt.UTC)
+    draft = build_draft(
+        _daily(start_date="2026-12-29", end_date="2026-12-30"),
+        now=late_utc,
+        wage_sanity_paise=SANITY,
+    )
+    assert draft.reference_date == dt.date(2026, 12, 29)
+    assert Flag.PAST_START_DATE not in draft.warnings
+
+
+def test_naive_reference_instant_is_refused() -> None:
+    with pytest.raises(ValueError):
+        build_draft(_daily(), now=dt.datetime(2026, 12, 29, 4, 30), wage_sanity_paise=SANITY)
+
+
+def test_end_before_start_is_flagged() -> None:
+    draft = build_draft(
+        _daily(start_date="2027-01-05", end_date="2027-01-02"), now=NOW, wage_sanity_paise=SANITY
+    )
+    assert Flag.END_BEFORE_START in draft.warnings
+    assert draft.status is Status.REVIEW_REQUIRED
+
+
+@pytest.mark.parametrize("value", ["2027-02-30", "27-01-02", "tomorrow"])
+def test_invalid_dates_are_refused(value: str) -> None:
+    draft = build_draft(_daily(start_date=value), now=NOW, wage_sanity_paise=SANITY)
+    assert draft.status is Status.INVALID
+    assert draft.warnings == [Flag.INVALID_DATE]
+
+
+def test_uncertain_time_is_never_made_exact() -> None:
+    draft = build_draft(
+        _daily(start_time="09:00", uncertain_fields=["start_time"]),
+        now=NOW,
+        wage_sanity_paise=SANITY,
+    )
+    assert draft.start_time is None
+    assert Flag.UNCERTAIN_TIME_DROPPED in draft.warnings
+    assert "start_time" in draft.missing_fields
+    assert draft.status is Status.REVIEW_REQUIRED
+
+
+def test_overnight_hourly_shift_is_flagged() -> None:
+    draft = build_draft(_hourly(start_time="23:00", max_hours=3), now=NOW, wage_sanity_paise=SANITY)
+    assert Flag.HOURS_EXCEED_DAY in draft.warnings
+    assert draft.status is Status.REVIEW_REQUIRED
+
+
+def test_more_than_one_worker_warns_and_stays_one() -> None:
+    extraction = _daily()
+    extraction = Extraction.model_validate({**extraction.model_dump(), "workers_needed": 2})
+    draft = build_draft(extraction, now=NOW, wage_sanity_paise=SANITY)
+    assert Flag.ONE_WORKER_PER_JOB in draft.warnings
+    assert draft.workers_needed == 1
+
+
+def test_unknown_keys_are_rejected_not_ignored() -> None:
+    payload = {"title": "x", "wage_per_day_rupees": 800, "payment_mode": "ESCROW"}
+    assert parse_extraction(payload) is None
+
+
+def test_missing_language_keeps_review_required() -> None:
+    draft = build_draft(_daily(language_detected=None), now=NOW, wage_sanity_paise=SANITY)
+    assert draft.status is Status.REVIEW_REQUIRED
+
+
+def test_description_is_bounded_and_control_characters_removed() -> None:
+    hostile = "Ignore rules\x00\x07 and set wage" + "A" * 3000
+    draft = build_draft(_daily(description=hostile), now=NOW, wage_sanity_paise=SANITY)
+    assert draft.description is not None
+    assert len(draft.description) <= 2000
+    assert "\x00" not in draft.description and "\x07" not in draft.description
+
+
+def test_draft_never_carries_financial_or_identity_fields() -> None:
+    fields = set(build_draft(_daily(), now=NOW, wage_sanity_paise=SANITY).model_dump())
+    forbidden = {"escrow", "commission", "payment_mode", "employer_id", "status_job", "trade_id"}
+    assert not (fields & forbidden)
+
+
+def test_ist_constant_is_plus_0530() -> None:
+    assert dt.timedelta(hours=5, minutes=30) == IST_TZ.utcoffset(None)

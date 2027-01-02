@@ -551,3 +551,19 @@ Coverage gaps: none demonstrated. Two items remain PARTIAL-by-limitation: D (Odi
 - The 24-hour physical-deletion target is not proven by a wall-clock run.
 - Job-summary TTS is a mandatory tracked follow-up and is not activated.
 - Production price provisioning, production activation, live provider calls and spend are out of scope and have not occurred.
+
+## Batch 19C-3 — voice-assisted employer job drafting (IN PROGRESS, PARTIAL)
+
+Status: **not accepted.** Only the deterministic post-model layer is implemented. Verdict for this checkpoint: `VOICE FLOW PARTIAL`.
+
+Implemented and tested:
+- `app/modules/ai/voice_draft.py`: pure checks from Part I I3 ("Backend checks after the model answers"). Strict extraction object (unknown keys rejected); rupees to integer paise via `Decimal` (₹800/day → 80000, ₹100/hour → 10000; fractional paisa refused); no hourly↔daily conversion; contradictory wage bases require review; wage sanity limit; IST reference date from the injected instant (no wall-clock fallback); past and inverted dates flagged and never moved; uncertain start times not made exact; no overnight hourly shifts; headcount above one warns "one_worker_per_job" and stays at one.
+- `tests/unit/test_ai_voice_draft.py`: 27 tests, all passing. `ruff`, `ruff format`, and strict `mypy` are clean on both files.
+
+Not yet implemented (blockers for `VOICE FLOW ACCEPTED`):
+- The employer job-parse contract still uses the four-field `JobDraft` (trade, city, headcount, hourly rate). Moving it to the I3 schema changes the Sarvam LLM schema and the job-parse regression, so it is not yet done.
+- Reference mapping of trade and location to authoritative IDs (`trade_id`, `state_id`, `district_id`, `block_id`) is not implemented. The draft cannot yet be submitted to `POST /jobs` without these.
+- The voice-specific draft route, the consent check for STT plus parse, the re-check of authorisation between STT and parse, and the client transcript-to-parse contract are not implemented.
+- Sixteen E2E workflows, the ≥20-scenario language dataset, privacy and accounting evidence for the combined flow, and the `mokama_app` restricted-runtime path are not started.
+- Documentation (SARVAM_PROVIDER_CONTRACT, API docs, HANDOVER, DECISIONS, PROGRESS) is not updated for 19C-3 beyond this section.
+- Expired introductory Sarvam-105B pricing (expires 2027-01-01T00:00:00+05:30) is not addressed. Nothing has been extended and no 2027 rate has been invented. Production price activation is out of scope.
